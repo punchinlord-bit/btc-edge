@@ -1235,6 +1235,52 @@ def main() -> int:
                 print("Shipmate lane enabled but credentials missing; lane inactive")
         else:
             print("Shipmate lane disabled (KALSHI_SHIPMATE_ENABLED not set)")
+        # Quartermaster Sentinel: bankroll-protection + endgame cashout for the
+        # allow-listed whale wallets (ADMIN + 1L1MAN). Reads each wallet's toggle
+        # and fires anti-shakeout bailouts / profit-locks / last-30s sweeps against
+        # their REAL open Kalshi positions. Dry-run by default (SENTINEL_DRY_RUN=true).
+        async def _sentinel_spot() -> float | None:
+            return engine_state.btc_price
+
+        async def _sentinel_strike(ticker: str) -> dict[str, Any] | None:
+            try:
+                m = await kalshi_client.get_market(ticker)
+            except Exception:  # noqa: BLE001
+                return None
+            if not isinstance(m, dict) or not m:
+                return None
+            stype = m.get("strike_type") or "greater"
+            strike = m.get("floor_strike") if stype == "greater" else m.get("cap_strike")
+            if strike is None:
+                strike = m.get("floor_strike") or m.get("cap_strike")
+            close_ts = (
+                m.get("close_time") or m.get("expiration_time")
+                or m.get("expected_expiration_time")
+            )
+            return {
+                "strike": float(strike) if strike is not None else None,
+                "strike_type": str(stype),
+                "close_ts": close_ts,
+            }
+
+        from btc_edge.quartermaster import QuartermasterConfigStore
+        from btc_edge.quartermaster.sentinel import QuartermasterSentinel
+        from btc_edge.web.app import _alerter
+
+        _sentinel_clients: dict[str, Any] = {"ADMIN": kalshi_client}
+        _shipmate_client = getattr(_dual_executor, "_shipmate_client", None)
+        if _shipmate_client is not None:
+            _sentinel_clients["1L1MAN"] = _shipmate_client
+        _sentinel = QuartermasterSentinel(
+            config_store=QuartermasterConfigStore(),
+            clients=_sentinel_clients,
+            alerter=_alerter,
+            spot_fn=_sentinel_spot,
+            strike_fn=_sentinel_strike,
+            spot_history_fn=lambda: list(engine_state.price_history or []),
+        )
+        loop.create_task(_sentinel.run())
+        print(f"Quartermaster Sentinel armed (dry-run={_sentinel.dry_run})")
         _kings_listener = DiscordKingsListener(
             _kings_config,
             executor=_dual_executor,
