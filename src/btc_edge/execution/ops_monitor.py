@@ -14,11 +14,23 @@ import asyncio
 import contextlib
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
+
+#: Default heartbeat budget for a supervised sub-component.  A component whose
+#: heartbeat is older than this is declared DEAD, its task is cancelled and its
+#: factory is re-invoked (respawn).  ``run_engine.py`` registers the feed, the
+#: Discord bridge and the Telegram poller against this budget.
+SUPERVISOR_DEAD_AFTER_SECONDS = 45.0
 
 DEFAULTS: dict[str, dict[str, Any]] = {
     "kalshi-feed": {"label": "Kalshi feed", "emoji": "🛰️", "staleSec": 5, "idleSec": 30},
     "polymarket-feed": {"label": "Polymarket feed", "emoji": "📡", "staleSec": 5, "idleSec": 30},
+    # Bridge + poller lanes.  ``staleSec`` is 15 so ``status_of`` reports DEAD at
+    # 45s (3 * staleSec) — exactly the ComponentSupervisor heartbeat budget, so the
+    # Command Deck tile turns red at the same instant the supervisor respawns.
+    "discord-bridge": {"label": "Discord bridge", "emoji": "🎧", "staleSec": 15, "idleSec": None},
+    "telegram-poller": {"label": "Telegram poller", "emoji": "📨", "staleSec": 15, "idleSec": None},
     "kalshi-exec": {"label": "Kalshi exec", "emoji": "⚔️", "staleSec": 30, "idleSec": None},
     "polymarket-exec": {"label": "Polymarket exec", "emoji": "🗡️", "staleSec": 30, "idleSec": None},
     "shadow-engine": {"label": "Shadow engine", "emoji": "👻", "staleSec": 30, "idleSec": 1200},
@@ -139,6 +151,19 @@ class OpsMonitor:
         if age > d["staleSec"]:
             return "STALE"
         return "ALIVE"
+
+    def age_seconds(self, name: str) -> float | None:
+        """Seconds since the last heartbeat for ``name`` (``None`` = never beat).
+
+        This is the heartbeat PROBE the :class:`ComponentSupervisor` reads. It is
+        deliberately raw age, not a status string: the supervisor needs a numeric
+        budget it can compare against its own 45s timeout, independent of the
+        display-only ``staleSec`` thresholds.
+        """
+        s = self._state.get(name)
+        if s is None:
+            return None
+        return max(0.0, self._now() - s["last"])
 
     def check(self) -> dict[str, str]:
         out: dict[str, str] = {}
@@ -370,4 +395,282 @@ async def supervise(
         task.cancel()
 
     return {"stop": stop, "restarts": lambda: restarts}
+
+
+# ---------------------------------------------------------------------------
+# Component supervision — auto-cancel + auto-respawn on a stale heartbeat
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class SupervisedComponent:
+    """Registration record for one supervised async sub-component."""
+
+    name: str
+    factory: Callable[[], Any]
+    heartbeat: Callable[[], float | None] | None = None
+    heartbeats: tuple[str, ...] = ()
+    dead_after: float = SUPERVISOR_DEAD_AFTER_SECONDS
+    restart_delay: float = 2.0
+    task: asyncio.Task | None = None
+    spawned_at: float = 0.0
+    spawns: int = 0
+    restarts: int = 0
+    last_error: str = ""
+    last_alert_at: float = 0.0
+
+
+class ComponentSupervisor:
+    """Keep long-running async sub-components alive with a 45s heartbeat budget.
+
+    ``run_engine.py`` starts the market feeds, the Discord bridge and the
+    Telegram poller as bare ``create_task`` calls. A bare task is never watched:
+    if its loop wedges (a dead socket, a hung ``await``, a cancelled child) the
+    task stays ``pending`` forever while its heartbeat silently stops — so the
+    engine keeps reporting healthy while the lane is dead. This supervisor closes
+    that gap for ``kalshi-feed``, ``polymarket-feed``, ``discord-bridge`` and
+    ``telegram-poller``.
+
+    A component is registered as a *factory*: a zero-argument callable returning
+    a fresh awaitable (or ``asyncio.Task``) that runs for the life of the
+    process. A *heartbeat probe* reports how many seconds have elapsed since the
+    last real tick. A component is declared DEAD when either
+
+    * its heartbeat is older than ``dead_after`` (45s by default), or
+    * its task finished without being asked to (a crash or a silent return).
+
+    A DEAD component is cancelled, awaited and re-invoked from its factory, so it
+    respawns on its own. ``on_dead`` fires once per death (rate-limited so a
+    crash loop cannot spam the operator) and ``on_respawn`` fires on every
+    respawn. Heartbeat ages are read from the :class:`OpsMonitor` table when no
+    explicit probe is supplied, so a lane that already beats the Command Deck is
+    supervised with zero extra wiring.
+
+    Read-only by design: it only restarts a wedged loop. It never places orders,
+    cancels orders, moves funds or changes risk.
+    """
+
+    def __init__(
+        self,
+        *,
+        monitor: OpsMonitor | None = None,
+        poll_seconds: float = 5.0,
+        dead_after: float = SUPERVISOR_DEAD_AFTER_SECONDS,
+        restart_delay: float = 2.0,
+        alert_interval_seconds: float = 300.0,
+        on_dead: Callable[[str, str], None] | None = None,
+        on_respawn: Callable[[str, int], None] | None = None,
+        on_error: Callable[[str, Exception], None] | None = None,
+    ) -> None:
+        self._monitor = monitor
+        self._poll_seconds = max(0.5, float(poll_seconds))
+        self._dead_after = max(1.0, float(dead_after))
+        self._restart_delay = max(0.0, float(restart_delay))
+        self._alert_interval = max(0.0, float(alert_interval_seconds))
+        self._on_dead = on_dead
+        self._on_respawn = on_respawn
+        self._on_error = on_error
+        self._components: dict[str, SupervisedComponent] = {}
+        self._watchdogs: list[asyncio.Task] = []
+        self._stopping = False
+        self._started = False
+
+    # -- registration -------------------------------------------------------
+
+    def register(
+        self,
+        name: str,
+        factory: Callable[[], Any],
+        *,
+        heartbeat: Callable[[], float | None] | None = None,
+        heartbeats: tuple[str, ...] | list[str] | None = None,
+        dead_after: float | None = None,
+        restart_delay: float | None = None,
+    ) -> SupervisedComponent:
+        """Register a component. Call before :meth:`start`."""
+        hbs = tuple(heartbeats or ())
+        if not hbs and heartbeat is None and self._monitor is not None:
+            # Default: the component beats its OWN monitor name, so anything
+            # already calling ``monitor.beat(name)`` needs no extra wiring.
+            hbs = (name,)
+        comp = SupervisedComponent(
+            name=name,
+            factory=factory,
+            heartbeat=heartbeat,
+            heartbeats=hbs,
+            dead_after=self._dead_after if dead_after is None else max(1.0, float(dead_after)),
+            restart_delay=(
+                self._restart_delay if restart_delay is None else max(0.0, float(restart_delay))
+            ),
+        )
+        self._components[name] = comp
+        return comp
+
+    # -- lifecycle ----------------------------------------------------------
+
+    async def start(self) -> None:
+        """Start one watchdog per registered component (idempotent)."""
+        if self._started:
+            return
+        self._started = True
+        self._stopping = False
+        for comp in self._components.values():
+            self._watchdogs.append(
+                asyncio.create_task(self._watch(comp), name=f"supervise-{comp.name}")
+            )
+
+    async def stop(self) -> None:
+        """Cancel every watchdog and every spawned component."""
+        self._stopping = True
+        watchdogs = list(self._watchdogs)
+        self._watchdogs.clear()
+        for w in watchdogs:
+            w.cancel()
+        for w in watchdogs:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await w
+        for comp in self._components.values():
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._kill(comp)
+        self._started = False
+
+    # -- introspection ------------------------------------------------------
+
+    def status(self) -> dict[str, Any]:
+        """Live supervisor state (safe for the dashboard / an operator command)."""
+        out: dict[str, Any] = {}
+        for name, comp in self._components.items():
+            task = comp.task
+            out[name] = {
+                "alive": bool(task is not None and not task.done()),
+                "heartbeatAgeSec": self._age(comp),
+                "deadAfterSec": comp.dead_after,
+                "spawns": comp.spawns,
+                "restarts": comp.restarts,
+                "lastError": comp.last_error,
+            }
+        return out
+
+    # -- heartbeat probing --------------------------------------------------
+
+    def _age(self, comp: SupervisedComponent) -> float | None:
+        """Seconds since this component's last heartbeat (``None`` = never)."""
+        if comp.heartbeat is not None:
+            try:
+                age = comp.heartbeat()
+            except Exception:  # noqa: BLE001 - a broken probe must never stop the watchdog
+                age = None
+            if age is not None:
+                return float(age)
+        elif comp.heartbeats and self._monitor is not None:
+            ages: list[float] = []
+            for hb in comp.heartbeats:
+                try:
+                    a = self._monitor.age_seconds(hb)
+                except Exception:  # noqa: BLE001
+                    a = None
+                if a is not None:
+                    ages.append(float(a))
+            if ages:
+                # A component is only as healthy as its STALEST heartbeat: a feed
+                # that ticks Kalshi but not Polymarket must still respawn.
+                return max(ages)
+        if comp.spawned_at > 0.0:
+            # No heartbeat has ever been reported -> burn the same budget from
+            # spawn, so a component that never ticks is still killed at 45s.
+            return max(0.0, time.monotonic() - comp.spawned_at)
+        return None
+
+    # -- watchdog loop ------------------------------------------------------
+
+    async def _watch(self, comp: SupervisedComponent) -> None:
+        """Keep one component alive: spawn, wait, respawn when it dies."""
+        try:
+            while not self._stopping:
+                self._spawn(comp)
+                reason = await self._wait_until_dead(comp)
+                if reason is None:
+                    return
+                comp.last_error = reason
+                await self._kill(comp)
+                self._notify_dead(comp, reason)
+                if self._stopping:
+                    return
+                await asyncio.sleep(comp.restart_delay)
+        finally:
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._kill(comp)
+
+    def _spawn(self, comp: SupervisedComponent) -> None:
+        """Invoke the factory once and record the new task."""
+        comp.spawned_at = time.monotonic()
+        comp.task = asyncio.ensure_future(self._invoke(comp.factory))
+        comp.spawns += 1
+        comp.restarts = comp.spawns - 1
+        if comp.restarts > 0:
+            self._notify_respawn(comp)
+
+    async def _wait_until_dead(self, comp: SupervisedComponent) -> str | None:
+        """Poll until the component dies or the supervisor stops."""
+        while True:
+            await asyncio.sleep(self._poll_seconds)
+            if self._stopping:
+                return None
+            task = comp.task
+            if task is not None and task.done():
+                if task.cancelled():
+                    return "task cancelled"
+                exc = task.exception()
+                if exc is not None:
+                    if self._on_error is not None:
+                        with contextlib.suppress(Exception):
+                            self._on_error(comp.name, exc)
+                    return f"crashed: {exc!r}"
+                return "exited without being asked to"
+            age = self._age(comp)
+            if age is not None and age > comp.dead_after:
+                return f"heartbeat stale {age:.0f}s (budget {comp.dead_after:.0f}s)"
+
+    async def _kill(self, comp: SupervisedComponent) -> None:
+        """Cancel the spawned task and wait briefly for it to unwind."""
+        task = comp.task
+        comp.task = None
+        if task is None or task.done():
+            return
+        task.cancel()
+        try:
+            await asyncio.wait({task}, timeout=5.0)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - the component's own error is already reported
+            pass
+
+    @staticmethod
+    async def _invoke(factory: Callable[[], Any]) -> None:
+        """Run the factory's awaitable to completion."""
+        result = factory()
+        if asyncio.iscoroutine(result):
+            await result
+        elif isinstance(result, asyncio.Future):
+            await result
+
+    # -- alerting -----------------------------------------------------------
+
+    def _notify_dead(self, comp: SupervisedComponent, reason: str) -> None:
+        if self._monitor is not None:
+            # Crash EVERY heartbeat name too, so each Command Deck tile whose
+            # probe went stale turns red — not just the lane's display name.
+            for name in {comp.name, *comp.heartbeats}:
+                with contextlib.suppress(Exception):
+                    self._monitor.crash(name, reason)
+        now = time.monotonic()
+        if self._on_dead is not None and (now - comp.last_alert_at) >= self._alert_interval:
+            comp.last_alert_at = now
+            with contextlib.suppress(Exception):
+                self._on_dead(comp.name, reason)
+
+    def _notify_respawn(self, comp: SupervisedComponent) -> None:
+        if self._on_respawn is not None:
+            with contextlib.suppress(Exception):
+                self._on_respawn(comp.name, comp.restarts)
 

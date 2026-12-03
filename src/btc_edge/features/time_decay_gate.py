@@ -33,6 +33,15 @@ PHASE3_ASK = 0.84
 PHASE3_EDGE = 0.0
 PHASE1_END = 0.0  # no early-window coinflip block (edge divergence is the signal)
 
+# Altcoin venues (KXETH15M / KXSOL15M) close the Phase 2 / Phase 3 zero-threshold
+# hole: a thin ETH/SOL book can hand the model a spurious 24c-vs-76c divergence, so
+# these lanes require a real zScore AND a real edge before they may fire in the
+# theta-crush / late-pin phases (BTC keeps the permissive 0.0 defaults above).
+ALT_PHASE2_MIN_Z = 1.25
+ALT_PHASE2_MIN_EDGE = 0.055
+ALT_PHASE3_MIN_Z = 1.75
+ALT_PHASE3_MIN_EDGE = 0.075
+
 
 @dataclass(slots=True)
 class GateResult:
@@ -56,11 +65,21 @@ class PreGraderGate:
         swarm_consensus: float,
         true_prob: float,
         recent_ticks: Sequence[float] = (),
+        *,
+        is_altcoin: bool = False,
     ) -> GateResult:
         if strike_price <= 0 or spot_price <= 0:
             return GateResult(False, "freeze", "invalid price/strike", 0.0, 0.0)
 
         move = abs(spot_price - strike_price) / strike_price
+
+        # Altcoin lanes (KXETH15M / KXSOL15M) close the zero-threshold hole in
+        # Phase 2 / Phase 3 by requiring a real zScore + edge instead of the
+        # permissive 0.0 defaults the BTC engine uses.
+        phase2_z = ALT_PHASE2_MIN_Z if is_altcoin else PHASE2_Z
+        phase2_edge = ALT_PHASE2_MIN_EDGE if is_altcoin else PHASE2_EDGE
+        phase3_z = ALT_PHASE3_MIN_Z if is_altcoin else PHASE3_Z
+        phase3_edge = ALT_PHASE3_MIN_EDGE if is_altcoin else PHASE3_EDGE
 
         # Phase 1 (0..240s): THE COINFLIP BLOCK.
         if elapsed_seconds < PHASE1_END:
@@ -84,16 +103,16 @@ class PreGraderGate:
 
         # Phase 2 (510..750s): PRIMARY THETA-CRUSH ZONE.
         if elapsed_seconds < 750.0:
-            if z_score >= PHASE2_Z and edge >= PHASE2_EDGE:
+            if z_score >= phase2_z and edge >= phase2_edge:
                 return GateResult(True, "theta", "theta-crush zone", z_score, edge)
             return GateResult(False, "theta", "insufficient zScore/edge", z_score, edge)
 
         # Phase 3 (750..825s): LATE PIN SNIPER.
         whipsaw = self._whipsaw(spot_price, strike_price, recent_ticks)
         if (
-            z_score >= PHASE3_Z
+            z_score >= phase3_z
             and market_ask <= PHASE3_ASK
-            and edge >= PHASE3_EDGE
+            and edge >= phase3_edge
             and not whipsaw
         ):
             return GateResult(True, "sniper", "late pin sniper", z_score, edge)

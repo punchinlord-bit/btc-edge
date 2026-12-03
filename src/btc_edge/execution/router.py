@@ -149,10 +149,12 @@ class Router:
         # deposits (e.g. buying a ~1%-chance leg with seconds left). Skip instead.
         if prob <= price:
             return 0.0
-        # Skip extreme longshots/shorthots (<2% or >98%): at those prices the
-        # model's edge estimate is unreliable. Widen past the old 5%/95% so the
-        # model can still act on a genuine edge at e.g. a 3.5c leg.
-        lo, hi = (0.005, 0.995)
+        # Skip longshots (below the pickable floor) and shorthots (>99.5c): a cheap
+        # contract is a "guaranteed-not-win" lottery ticket and the model's edge
+        # estimate is unreliable there. The floor is the live aggressiveness preset's
+        # ``min_contract_price`` so the operator can switch it from the dashboard.
+        lo = float(getattr(self.settings.trading, "min_contract_price", 0.10))
+        hi = 0.995
         if price < lo or price > hi:
             return 0.0
         if gusto_pm:
@@ -180,6 +182,26 @@ class Router:
             elif size * price > MAX_ORDER_USD + 0.10:
                 min_shares = fee_models.POLYMARKET_MIN_SHARES if v == "polymarket" else 1.0
                 size = max(min_shares, math.floor(MAX_ORDER_USD / price))
+        # BTC conviction sizing (Kalshi KXBTC15M) — the FINAL word on size: baseline 2
+        # integer contracts, stepping up to 3 (edge >= 5¢) or 4 (edge >= 10¢) when the
+        # model is highly confident. Velocity/spread alignment is enforced upstream by
+        # the directional consensus guard + risk gate, so ``edge = prob - price`` is the
+        # conviction signal. Applied AFTER the notional clamp so the step-up isn't
+        # silently re-clamped back down to 2 contracts.
+        if v == "kalshi" and not gusto_pm:
+            edge = prob - price
+            if edge >= 0.10:
+                size = 4.0
+            elif edge >= 0.05:
+                size = 3.0
+            else:
+                size = max(2.0, size)
+            size = float(int(size))  # strict integer contracts
+        # Hard micro-cap: the KXETH15M / KXSOL15M altcoin engines are locked to ONE
+        # integer contract per trade while they build their live win rate (never
+        # scale up on a market we haven't proven a real edge on).
+        if v in ("kalshi_eth", "kalshi_sol") and size > 0:
+            size = 1.0
         logger.info(
             "sizing %s: target_usd=%.2f price=%.4f shares=%.1f outlay=%.2f",
             v, target_usd, price, size, size * price,
@@ -222,12 +244,13 @@ class Router:
         is_maker: bool,
         token_id: str | None = None,
         kalshi_ticker: str | None = None,
-    ) -> None:
-        """Submit a real order to the exchange (awaited async)."""
-        if venue == "kalshi" and self.kalshi_client is not None:
-            # KXBTC15M settles on the crypto (BTC) exchange shard. The API does
-            # NOT auto-convert USD the way the web app does, so before placing an
-            # order we top up the crypto balance from USD (throttled to ~60s so we
+    ) -> dict[str, Any] | None:
+        """Submit a real order to the exchange (awaited async); returns the response."""
+        is_kalshi = venue in ("kalshi", "kalshi_eth", "kalshi_sol")
+        if is_kalshi and self.kalshi_client is not None:
+            # KXBTC15M (and KXETH15M/KXSOL15M) settle on the crypto exchange shard. The
+            # API does NOT auto-convert USD the way the web app does, so before placing
+            # an order we top up the crypto balance from USD (throttled to ~60s so we
             # don't hammer the rate-limited balance endpoint).
             if time.time() - self._last_kalshi_convert_ts >= 60.0:
                 self._last_kalshi_convert_ts = time.time()
@@ -237,20 +260,28 @@ class Router:
                         await asyncio.sleep(1.0)  # let the intra-account transfer settle
                 except Exception as exc:  # noqa: BLE001 - never block trading on funding
                     logger.warning("Kalshi crypto funding check failed: %s", exc)
-            # KXBTC15M is "BTC price up in next 15 mins?" — a pure up/down binary.
-            # "up" -> buy YES; "down" -> buy NO (sell YES).
+            # Pure up/down binary: "up" -> buy YES; "down" -> buy NO.
             side = "yes" if decision.side == "up" else "no"
-            # Taker orders use immediate-or-cancel (fills now); maker orders rest as
-            # good-till-canceled. IOC avoids the full resting-collateral requirement.
-            order_type = "limit" if is_maker else "market"
-            await self.kalshi_client.place_order(
-                ticker=kalshi_ticker or self.settings.kalshi.market_ticker,
+            ticker = kalshi_ticker or self.settings.kalshi.market_ticker
+            count_int = max(1, int(round(size)))
+            if decision.action == "buy":
+                # BUY: route through the 3-stage guaranteed submission so a resting
+                # maker order is polled, canceled-before-retry if it never fills, and
+                # only a verified filled_count > 0 is returned (no ghost positions).
+                return await self.kalshi_client.submit_guaranteed_order(
+                    ticker=ticker, side=side, action="buy",
+                    count=count_int, price=price,
+                )
+            # SELL (exit/close): immediate-or-cancel taker — we want out NOW, not a
+            # maker fill, so no post_only and no +1¢ slippage escalation.
+            return await self.kalshi_client.place_order(
+                ticker=ticker,
                 side=side,
                 action=decision.action,
-                count=max(1, int(round(size))),
+                count=count_int,
                 price=price,
-                order_type=order_type,
-                post_only=is_maker,
+                order_type="market",
+                post_only=False,
             )
         elif venue == "polymarket" and self.poly_client is not None:
             # Polymarket US places orders by market slug + intent (no token IDs).
@@ -265,6 +296,7 @@ class Router:
                 size=size,
                 is_maker=is_maker,
             )
+        return None
 
 
 def _venue(decision: StrategyDecision, settings: Settings) -> str:

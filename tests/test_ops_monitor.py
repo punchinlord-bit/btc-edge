@@ -61,7 +61,10 @@ def test_zombie_when_progress_frozen():
 
 def test_record_trade_and_grade():
     m, _ = _mono()
-    m.record_trade({"id": "t1", "venue": "kalshi", "mode": "shadow", "side": "UP", "qty": 5, "cents": 40, "ts": 1000})
+    m.record_trade(
+        {"id": "t1", "venue": "kalshi", "mode": "shadow", "side": "UP", "qty": 5,
+         "cents": 40, "ts": 1000}
+    )
     assert m.stats("shadow")["open"] == 1
     assert m.grade_trade("t1", {"result": "WIN", "pnl": 3.0})["result"] == "WIN"
     assert m.stats("shadow")["graded"] == 1
@@ -72,7 +75,7 @@ def test_record_trade_requires_valid_venue():
     m, _ = _mono()
     try:
         m.record_trade({"id": "x", "venue": "binance", "side": "UP"})
-        assert False, "expected TypeError"
+        raise AssertionError("expected TypeError")
     except TypeError:
         pass
 
@@ -80,9 +83,15 @@ def test_record_trade_requires_valid_venue():
 def test_snapshot_shape():
     m, _ = _mono()
     m.beat("kalshi-feed", {"progress": 1})
-    m.record_trade({"id": "s1", "venue": "polymarket", "mode": "shadow", "side": "DOWN", "qty": 2, "cents": 55, "ts": 1000})
+    m.record_trade(
+        {"id": "s1", "venue": "polymarket", "mode": "shadow", "side": "DOWN",
+         "qty": 2, "cents": 55, "ts": 1000}
+    )
     snap = m.snapshot()
-    assert set(snap) == {"serverTimeMs", "components", "alerts", "trades", "stats", "lastTradeAgeSec", "events"}
+    assert set(snap) == {
+        "serverTimeMs", "components", "alerts", "trades", "stats",
+        "lastTradeAgeSec", "events",
+    }
     assert {c["name"] for c in snap["components"]} == set(DEFAULTS)
     assert snap["stats"]["shadow"]["gateTarget"] == 150
     assert snap["trades"][0]["id"] == "s1"

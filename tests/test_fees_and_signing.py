@@ -8,9 +8,12 @@ import pytest
 
 from btc_edge.backtest import fee_models
 from btc_edge.connectors.kalshi_client import (
+    KalshiOrderBook,
     KalshiSigner,
+    OrderBookLevel,
     TokenBucket,
     _strip_query,
+    format_slippage_miss_diagnostic,
     parse_orderbook,
 )
 from btc_edge.connectors.poly_client import (
@@ -131,6 +134,7 @@ def test_token_bucket_rate_limit():
 # ------------------------------------------------------------ orderbook parse
 
 def test_parse_orderbook_uses_fp_sizes():
+    """LEGACY cents payload: prices normalize to dollars, fp sizes win."""
     payload = {
         "orderbook": {
             "yes_bid": [{"price": 60, "size": 100}, {"price": 59, "size": 50}],
@@ -140,10 +144,29 @@ def test_parse_orderbook_uses_fp_sizes():
         }
     }
     book = parse_orderbook(payload, "KXBTC15M")
-    assert book.best_bid == 60.0
-    assert book.best_ask == 62.0
+    # KalshiOrderBook quotes DOLLARS (consumers do ``1.0 - best_bid``), so the
+    # legacy integer-cents ladder is scaled down by 100 on the way in.
+    assert book.best_bid == 0.60
+    assert book.best_ask == 0.62
+    # The flat *_size_fp fields are authoritative when present.
     assert book.best_bid_size == 100.5
     assert book.best_ask_size == 80.25
+
+
+def test_parse_orderbook_v2_dollar_feed_derives_ask_from_no_side():
+    """CURRENT v2 feed: ``[price, count]`` dollars; NO bid at p == YES ask 1-p."""
+    payload = {
+        "orderbook_fp": {
+            "yes_dollars": [["0.8400", "175"], ["0.8300", "40"]],
+            "no_dollars": [["0.1400", "120"], ["0.1300", "90"]],
+        }
+    }
+    book = parse_orderbook(payload, "KXBTCD-26NOV0817-T75500")
+    assert book.best_bid == 0.84
+    assert round(book.best_ask, 2) == 0.86  # 1 - 0.14
+    assert book.bids[0].size == 175.0
+    assert len(book.bids) == 2
+    assert len(book.asks) == 2
 
 
 # ------------------------------------------------------------------ polymarket
@@ -158,6 +181,46 @@ def test_slug_for():
     assert slug_for(300, 1700000100) == "btc-updown-5m-1700000100"
     assert slug_for(600, 1700000100) == "btc-updown-10m-1700000100"
     assert slug_for(900, 1700000100) == "btc-updown-15m-1700000100"
+
+
+def test_format_slippage_miss_diagnostic_reports_spread_and_depth():
+    book = KalshiOrderBook(
+        market_ticker="KXBTC15M-26DEC011315-15",
+        best_bid=0.55,
+        best_ask=0.62,
+        best_bid_size=10.0,
+        best_ask_size=3.0,
+        bids=[OrderBookLevel(price=0.55, size=10.0)],
+        asks=[
+            OrderBookLevel(price=0.62, size=3.0),
+            OrderBookLevel(price=0.64, size=5.0),
+            OrderBookLevel(price=0.70, size=20.0),  # above the 9c ceiling -> excluded
+        ],
+    )
+    text = format_slippage_miss_diagnostic(
+        book, price=0.55, max_slippage_cents=9, lane="whale"
+    )
+    assert "spread=7.00c" in text  # 0.62 - 0.55
+    assert "ask_depth<=0.64=8.00" in text  # 3.0 + 5.0 (0.70 is above the cap)
+    assert "start=0.55" in text
+    assert "cap=0.64" in text
+    assert "lane=whale" in text
+
+
+def test_format_slippage_miss_diagnostic_empty_book_does_not_raise():
+    book = KalshiOrderBook(
+        market_ticker="EMPTY",
+        best_bid=0.0,
+        best_ask=1.0,
+        best_bid_size=0.0,
+        best_ask_size=0.0,
+        bids=[],
+        asks=[],
+    )
+    text = format_slippage_miss_diagnostic(book, price=0.55, max_slippage_cents=9)
+    assert "spread=100.00c" in text  # 1.0 - 0.0
+    assert "ask_depth<=0.64=0.00" in text
+
 
 
 def test_parse_json_list():

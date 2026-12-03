@@ -110,7 +110,7 @@ class LiveMarketFeed:
         }
         return out
 
-    async def fetch_kalshi(self) -> dict[str, Any]:
+    async def _fetch_kalshi_series(self, series_ticker: str) -> dict[str, Any]:
         from btc_edge.connectors.kalshi_client import (
             KalshiClient,
             _parse_ts,
@@ -118,7 +118,7 @@ class LiveMarketFeed:
         )
 
         client = KalshiClient(signer=None, base_url=self.kalshi_base_url)
-        markets = await client.get_btc_markets()
+        markets = await client.get_series_markets(series_ticker)
         if not markets:
             return {}
 
@@ -141,9 +141,38 @@ class LiveMarketFeed:
             "prob_down": (1.0 - prob) if prob is not None else None,
             "close_time": _parse_ts(m.get("close_time")),
             "open_time": _parse_ts(m.get("open_time")),
-            # The BRTI reference at window open (how KXBTC15M actually settles).
+            # The BRTI reference at window open (how the series actually settles).
             "floor_strike": m.get("floor_strike"),
+            # Top-of-book order-flow imbalance (bid depth - ask depth) for the
+            # ensemble's ``book_imbalance`` feature. Best-effort: a thin/empty book
+            # falls back to 0.0 so the model never reads a stale imbalance.
+            "book_imbalance": await self._fetch_book_imbalance(client, m.get("ticker")),
         }
+
+    async def _fetch_book_imbalance(self, client: Any, ticker: str | None) -> float:
+        """Fetch 3-level order-flow imbalance for a ticker (0.0 on any failure).
+
+        Runs under a tight 1.5s timeout so a slow/429 order-book call can never
+        spike the quote loop; a timeout or error degrades gracefully to 0.0 (the
+        model's pre-warmup neutral value).
+        """
+        if not ticker:
+            return 0.0
+        try:
+            from btc_edge.connectors.kalshi_client import parse_orderbook
+
+            raw = await asyncio.wait_for(client.get_orderbook(ticker), timeout=1.5)
+            book = parse_orderbook(raw if isinstance(raw, dict) else {}, ticker)
+            return float(book.imbalance(levels=3))
+        except asyncio.TimeoutError:
+            logger.debug("order-book fetch timed out (%s); using 0.0", ticker)
+            return 0.0
+        except Exception as exc:  # noqa: BLE001 - order flow is advisory, never fatal
+            logger.debug("order-book imbalance fetch failed (%s): %s", ticker, exc)
+            return 0.0
+
+    async def fetch_kalshi(self) -> dict[str, Any]:
+        return await self._fetch_kalshi_series("KXBTC15M")
 
     async def refresh_once(self) -> None:
         now = time.time()
@@ -169,9 +198,20 @@ class LiveMarketFeed:
             logger.debug("Polymarket fetch failed: %s", exc)
 
         try:
-            self.state.kalshi_market = await self.fetch_kalshi()
+            # BTC / ETH / SOL market books (incl. order-book depth) fetched
+            # CONCURRENTLY so a slow altcoin order-book call can't stall the BTC
+            # quote loop. Each leg is fault-isolated (exception -> empty dict).
+            btc, eth, sol = await asyncio.gather(
+                self.fetch_kalshi(),
+                self._fetch_kalshi_series("KXETH15M"),
+                self._fetch_kalshi_series("KXSOL15M"),
+                return_exceptions=True,
+            )
+            self.state.kalshi_market = {} if isinstance(btc, BaseException) else (btc or {})
+            self.state.kalshi_eth_market = {} if isinstance(eth, BaseException) else (eth or {})
+            self.state.kalshi_sol_market = {} if isinstance(sol, BaseException) else (sol or {})
         except Exception as exc:  # noqa: BLE001
-            logger.debug("Kalshi fetch failed: %s", exc)
+            logger.debug("Kalshi market fetch failed: %s", exc)
 
         self.state.feed_updated_at = now
 

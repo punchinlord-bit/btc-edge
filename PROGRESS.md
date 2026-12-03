@@ -14,6 +14,7 @@ Autonomous 7-phase execution tracker. Updated after each phase passes `pytest` +
 | Phase 8 | News intelligence & self-healing filter module | [x] COMPLETE |
 | Phase 9 | Always-on deployment, simple UX & safety hardening | [x] COMPLETE |
 | | Phase 10 | Dashboard auth (A1) + professional desktop console | [x] COMPLETE |
+| Phase 11 | Hourly Sniper lane (EST-window-gated, paper-first, isolated drawdown) | [x] COMPLETE |
 
 ## Verification Log
 
@@ -256,5 +257,159 @@ Tape Sniper archetype's micro-velocity features stop defaulting to 0.
   and relaunches it, and pushes a Telegram alert. Alerts on any DEAD Command Deck tile.
 - Engine + health-checker both running as separate processes; `ruff` clean; relevant
   test suites pass.
+
+
+### Phase 11 — Kalshi OMS orphan guard, 15m session narrator & BTC conviction sizing
+
+- **CRITICAL endpoint fix**: order placement moved from the v1 event endpoint
+  `/portfolio/events/orders` to the v2 market endpoint `/portfolio/orders`. The old
+  path returned order_ids in a DIFFERENT namespace — `GET` 404'd and `DELETE` 410'd,
+  orphaning every resting maker order on Kalshi.
+- **Strict payload**: `build_kalshi_order_body()` emits integer `count` (floor) and
+  integer-cent `yes_price`/`no_price` (single-side, 1..99), never float dollars.
+- **3-stage guaranteed submission** (`submit_guaranteed_order`): maker `post_only` →
+  poll `GET /portfolio/orders/{id}` every 400ms/2s → `DELETE` the resting order
+  BEFORE the taker fallback → taker `post_only:False` at +1¢..+3¢ → `DELETE` + raise
+  `KalshiUnfilledError` if still unfilled.
+- **Alert split**: `🚨 KALSHI API REJECTED` (HTTP 4xx/5xx) vs `🚫 ORDER
+  CANCELED/UNFILLED` (no liquidity). Verified-fill gating blocks ghost positions and
+  fake win/loss pings.
+- **15m session narrator**: `🟢 WINDOW START` + `🔍 SCANNER UPDATE` (dedup'd per
+  window), `🎯 ... FILLED` (verified, integer contracts + order_id), and `🏁 WINDOW
+  SETTLED` with session PnL + per-engine BTC/ETH/SOL ledgers + AI shadow W/L.
+- **BTC conviction sizing**: baseline 2 integer contracts, step up to 3 (edge ≥5¢) /
+  4 (edge ≥10¢), applied after the notional clamp.
+- Tests: `verify_kalshi_orders.py` (5 passed) + `verify_session_narrator.py`
+  (4 passed); full relevant suite 45 passed; `ruff` clean.
+
+
+### Phase 12 — KXETH15M / KXSOL15M parallel micro-engines (BTC lead-lag gated)
+
+- **BTC lead-lag confirmation gate** (`strategies/altcoin_gate.py`): pure
+  `btc_lead_lag_gate(side, btc_prices, spread_cents)` — ETH/SOL entries only fire
+  when BTC 1m AND 5m velocity align with the signal side AND the altcoin Kalshi
+  spread is `<= 3¢` (never fade BTC on an altcoin 15m window).
+- **Parallel engines**: added `(900, "kalshi_eth")` / `(900, "kalshi_sol")` to
+  `TRADING_WINDOWS`; `_build_context`/`_sync_window`/`_settle_window` now resolve
+  per-asset spot + 60s-TWAP history (BTC/ETH/SOL) via `_venue_spot`/`_venue_market`.
+- **Market discovery**: `KalshiClient.get_series_markets()` + `LiveMarketFeed`
+  now fetch KXETH15M/KXSOL15M books into `kalshi_eth_market`/`kalshi_sol_market`.
+- **Spot feeds**: Coinbase WS now subscribes `ETH-USD` + `SOL-USD`, writing
+  `eth_price`/`sol_price` + independent `eth_price_history`/`sol_price_history`.
+- **Hard micro-cap sizing**: `Router.size_for` locks `kalshi_eth`/`kalshi_sol` to
+  1 integer contract per trade; BTC keeps the 2/3/4 conviction step-up.
+- **Separate ledgers**: settlement routes per-engine W/L into `_engine_ledgers`
+  (BTC/ETH/SOL) and the settlement narrator shows `BTC: XW/YL | ETH: XW/YL | SOL: XW/YL`.
+- Tests: `verify_altcoin_engines.py` (5 passed); full suite 249 passed, 1 pre-existing
+  failure (`test_gate_integration.py` — stale promotion-gate assertion, unrelated to
+  this work); `ruff` clean.
+
+
+### Phase 13 — Active 1-Hour High-Conviction Sniper Engine (KXBTCD + PM 1h)
+
+- **New module** `execution/hourly_sniper_engine.py`: multi-horizon feature fusion
+  (`dist_from_1h_open`, `regime_5w`, `multi_exchange_cvd_15m/60m`, `q_phase`,
+  `T_rem_1h`) into an analytical drift-diffusion barrier model
+  (`compute_1h_prediction` -> `P_1h(BTC_T60 > Strike)`), de-rated by order-flow
+  toxicity and 15m momentum agreement.
+- **Anti-nickel-and-dime gate**: only fires when `abs(edge) >= 8.5c` AND
+  `confidence >= 0.66` AND the 15m model is not actively opposing (Tier-3 requires
+  unanimous 15m + trending-regime agreement); otherwise stays 100% FLAT.
+- **Strike ladder selector** `select_optimal_hourly_strike(markets, spot_price,
+  model_state)`: filters `±0.6%` of spot, `22<=yes_ask<=78`, `spread<=4c`, scores
+  by `EV/variance` (net of Kalshi taker fee).
+- **Conviction tiers**: 1.25x / 1.75x / 2.25x of the base 15m bet, capped by
+  `MAX_1H_DOLLAR_RISK` and a `PortfolioHeatGate` (cross-timeframe directional cap,
+  added to `execution/risk_gate.py`).
+- **Mid-hour profit lock**: `check_profit_lock` auto-exits a +18c winner when the
+  15m sub-model flips against the 1H side by >0.12 (guards the Q3/Q4 round-trip).
+- **Wired into `trading_loop.py`**: `HourlySniperEngine` runs every ~15s inside
+  `run()` (concurrent with the 15m engine), sharing the spot feed, 15m model
+  readout, and heat gate; logs JSONL (`logs/session_*.jsonl`) + Telegram
+  `[1H-SNIPER 🎯]` alerts (dedup'd).
+- Tests: `verify_hourly_sniper.py` (5 passed — States A/B/C + prediction/tier/heat
+  units); relevant suite 24 passed; `ruff` clean; `mypy` clean.
+
+
+### Phase 14 — Non-blocking Ollama desk narrator + bidirectional Telegram agent
+
+- **New module** `ml/ollama_telegram_agent.py` (`AutonomousDeskAgent` +
+  `build_desk_agent`): a local `qwen2.5-coder:7b` "desk co-pilot" that narrates the
+  15m engine over Telegram. Uses `httpx` (the project's client; `aiohttp` is not a
+  dependency).
+- **Zero execution blocking**: events are pushed via `asyncio.Queue.put_nowait()`
+  (maxsize=30); the caller thread never touches Ollama or Telegram. On queue-full,
+  the oldest `ROUND_PASS` is dropped to make room.
+- **Strict dedup**: `(window_id, asset, event_type)` tracker blocks repeat alerts
+  for the same 15m round.
+- **Anti-hallucination guardrail**: every outbound message = a deterministic
+  Python header (asset, action, stake, price, edge %, regime) + Ollama commentary
+  (`temperature=0.15`, `num_ctx=2048`, `num_predict=180`, `keep_alive=-1`).
+- **Graceful fallback**: >6s timeout / connection error -> deterministic telemetry
+  summary (alerts never lost).
+- **Bidirectional**: long-polls Telegram `getUpdates` (restricted to the configured
+  chat) so operators can ask "why did we size up BTC?" and get a data-backed reply;
+  outbound dispatch enforces a 1.1s gap + 429 `retry_after` backoff.
+- **Wired additively** into `trading_loop.py` (`TRADE_ENTRY` at `_maybe_alert_order`,
+  `ROUND_OUTCOME` at `_maybe_alert_settlement`, `ROUND_PASS` at
+  `_maybe_notify_round_skip`) and `scripts/run_engine.py` (`build_desk_agent` +
+  `desk_agent.start()` + `snapshot_fn` exposing session PnL / W-L streak). Existing
+  🎯/✅/❌ deterministic alerts are NOT removed — the narrator is strictly additive.
+- Tests: `verify_ollama_agent.py` (5 passed — ping / dedup+latency / fallback+header
+  / user-query / timeout fallback); relevant suite 17 passed; `ruff` clean; `mypy`
+  clean.
+
+
+### Phase 15 — Dynamic self-optimizing meta-orchestrator (kill -> mutate -> hot-swap)
+
+- **New module** `strategies/strategy_manager.py` (`StrategyManager` + `ManagedStrategy`
+  + `StrategyState`): the static "kill-and-halt" auto-kill is now a lifecycle machine
+  with `ACTIVE` / `QUARANTINED` / `MUTATING` states, a JSON post-mortem logger
+  (`logs/strategy_post_mortems.jsonl`), and a thread-safe `hot_swap_strategy()` that
+  unregisters a dead instance and registers a fresh variant without a restart.
+- **New module** `strategies/strategy_mutator.py` (`StrategyMutator`): interfaces with
+  local Ollama (`qwen2.5-coder:7b`) to synthesize an inverse/orthogonal hypothesis from
+  the post-mortem + a micro-structure tick snapshot; a static sandbox validates bounds +
+  a **min-edge floor >= 4.5%**; on failure it falls back to a conservative
+  trend-following template (never dead-ends).
+- **Wired into `trading_loop.py`**: on the 45% trailing-WR trip, `_mutation_cycle()`
+  fires (fire-and-forget) — quarantine -> post-mortem -> Ollama mutation -> hot-swap ->
+  re-enable, then broadcasts a `🧬 AUTO-KILL & MUTATION EVENT` card.
+- **Telegram** (`ollama_telegram_agent.py`): added `broadcast_status_card()` to send the
+  mutation card verbatim (no Ollama rephrase), rate-limited + 429-safe.
+- Tests: `verify_meta_orchestrator.py` (4 passed — lifecycle / post-mortem+hot-swap /
+  validation sandbox / mutation fallback); full suite 251 passed, 1 pre-existing failure
+  (`test_gate_integration.py`); `ruff` clean; `mypy` clean.
+
+
+### Phase 11 — Hourly Sniper lane (EST-window-gated, paper-first)
+
+Added a risk-bounded, isolated Hourly Sniper strategy lane that only activates on
+the 3 PM / 5 PM Eastern settlement windows for Kalshi hourly BTC contracts
+(`KXBTCD`). Reuses the shared feature stack, execution router, safety module, Kelly
+allocator, and kill-switch — nothing re-implemented.
+
+- **Config**: `config/config.yaml` `hourly:` section + `HourlyConfig` model
+  (`enabled`, `target_hours_est: [15, 17]`, `max_stake_usd: 0.40`,
+  `max_daily_drawdown_usd: 25.0`, `min_edge: 0.70`, `entry_window_minutes: 30`,
+  `force_flat_minutes_before_close: 10`).
+- **Discovery**: `KalshiClient.discover_hourly_markets()` — returns the active
+  hourly tickers for the next 1–2 hours, annotated with the DST-aware Eastern
+  settlement hour + `in_target_window` flag.
+- **Strategy**: `strategies/hourly_sniper.py` — DST-aware window detection
+  (`zoneinfo.America/New_York`), feature-fusion edge/confidence, isolated
+  `hourly_daily_pnl`/`hourly_drawdown` tracking, time-based exit (force-flat final
+  10 min unless confidence > 0.92 AND one-sided book). All decisions are
+  `shadow_only=True` (paper-first — never routes live).
+- **Integration**: registered in `_build_strategies` (independent quarantine via
+  `StrategyManager`), Telegram alerts prefixed `[HOURLY]`, and `/api/status`
+  exposes the lane's active-window/edge/PnL/drawdown.
+- **Tests**: `tests/test_hourly_sniper.py` (16 tests — window detection incl. DST
+  boundary, edge/confidence, sizing cap, drawdown isolation, entry/exit flow).
+  Full suite 268 passed; `ruff` clean; `mypy` clean (strategy + config).
+- **Validation**: see `HOURLY_LANE_VALIDATION.md`.
+
+
+
 
 

@@ -38,7 +38,10 @@ def test_oracle_unconfigured_query_is_noop():
 
 
 def test_build_prompt_includes_features():
+    """The compact prompt still carries delta, price and spot for the oracle."""
     snap = {"window_delta_pct": 0.1, "contract_price": 0.5, "btc_price": 100_000.0}
     prompt = DeepSeekOracle.build_prompt(snap)
-    assert "window_delta_pct" in prompt
+    # Rendered compactly as ``d=+0.10 | px=0.500 | spot=100000``.
+    assert "d=+0.10" in prompt
+    assert "px=0.500" in prompt
     assert "100000" in prompt

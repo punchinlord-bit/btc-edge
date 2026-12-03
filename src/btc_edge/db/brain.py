@@ -35,8 +35,72 @@ class BrainStore:
         with self.engine.begin() as conn:
             conn.execute(text("PRAGMA journal_mode=WAL"))
             conn.execute(text("PRAGMA synchronous=NORMAL"))
+            conn.execute(text("PRAGMA busy_timeout=5000"))
         Base.metadata.create_all(self.engine)
+        self._migrate()
         self._factory = sessionmaker(bind=self.engine, expire_on_commit=False)
+        # Startup reconciliation: resolve any fill orphaned by a prior restart
+        # (in-memory open positions are lost, but the fill rows persist).
+        self.reconcile_orphaned()
+
+    def reconcile_orphaned(self) -> int:
+        """Reconcile ``filled``/``settled_pnl_usd IS NULL`` trades (idempotent).
+
+        Matches each orphaned fill to its recorded settlement outcome in
+        ``window_outcomes`` and writes the true ``settled_pnl_usd`` + ``won``.
+        Returns the number of trades reconciled this pass.
+        """
+        col = {"kalshi": "kalshi_outcome", "kalshi_eth": "eth_outcome", "kalshi_sol": "sol_outcome"}
+        try:
+            with self.session() as s:
+                outcomes = {int(o.window_start_ts): o for o in s.query(WindowOutcome).all()}
+                orphaned = (
+                    s.query(BotTrade)
+                    .filter(BotTrade.status == "filled", BotTrade.settled_pnl_usd.is_(None))
+                    .all()
+                )
+                n = 0
+                for t in orphaned:
+                    wo = outcomes.get(int(t.window_start_ts))
+                    if wo is None:
+                        t.status = "unreconciled"  # no recorded settlement -> never guess
+                        continue
+                    outcome = getattr(wo, col.get(str(t.venue), ""), None)
+                    if outcome is None:
+                        t.status = "unreconciled"  # definitive settlement unavailable
+                        continue
+                    entry = float(t.entry_cents or 0) / 100.0
+                    payoff = 1.0 if str(t.dir).lower() == str(outcome).lower() else 0.0
+                    contracts = float(t.contracts or 0)
+                    pnl = (payoff - entry) * contracts - 0.015 * entry * contracts
+                    t.status = "settled"
+                    t.settled_pnl_usd = pnl
+                    t.won = 1 if pnl > 0 else 0
+                    n += 1
+                s.commit()
+                return n
+        except Exception as exc:  # noqa: BLE001 - reconciliation must never break startup
+            logger.warning("brain reconcile_orphaned failed: %s", exc)
+            return 0
+
+    def _migrate(self) -> None:
+        """Add ETH/SOL columns to an existing ``window_outcomes`` table (idempotent).
+
+        ``create_all`` only creates missing tables, never new columns, so existing
+        brain DBs need an explicit ALTER for the ETH/SOL learning lanes.
+        """
+        cols = (
+            "eth_strike FLOAT", "eth_close FLOAT", "eth_outcome VARCHAR(8)",
+            "sol_strike FLOAT", "sol_close FLOAT", "sol_outcome VARCHAR(8)",
+        )
+        try:
+            with self.engine.begin() as conn:
+                existing = {row[1] for row in conn.execute(text("PRAGMA table_info(window_outcomes)"))}
+                for col in cols:
+                    if col.split()[0] not in existing:
+                        conn.execute(text(f"ALTER TABLE window_outcomes ADD COLUMN {col}"))
+        except Exception as exc:  # noqa: BLE001 - migration is best-effort
+            logger.warning("brain migrate failed: %s", exc)
 
     def session(self):
         return self._factory()
@@ -74,6 +138,8 @@ class BrainStore:
                 for k in (
                     "kalshi_strike", "kalshi_close", "kalshi_outcome",
                     "poly_strike", "poly_close", "poly_outcome",
+                    "eth_strike", "eth_close", "eth_outcome",
+                    "sol_strike", "sol_close", "sol_outcome",
                     "model_prob_up", "brier_score", "regime",
                 ):
                     if k in outcome:

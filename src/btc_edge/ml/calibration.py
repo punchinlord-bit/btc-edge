@@ -190,3 +190,59 @@ def calibration_summary(preds: Iterable[float], outcomes: Iterable[float]) -> di
             })
 
     return {"n": n, "brier": brier, "skill": brier_skill(brier), "hit": hit, "calibration": calibration}
+
+
+class IsotonicCalibrator:
+    """Out-of-sample isotonic regression that maps a raw probability to its
+    empirical hit-rate.
+
+    Fit STRICTLY on a held-out calibration split (never on the training rows used
+    to fit the base model), so the emitted probability reflects the true historical
+    hit-rate rather than the market's coin-flip implied probability. Falls back to
+    the identity (raw) when there are too few samples to fit.
+    """
+
+    def __init__(self) -> None:
+        self._iso: Any = None
+        self._n: int = 0
+
+    def fit(self, probs: Iterable[float], outcomes: Iterable[float]) -> "IsotonicCalibrator":
+        from sklearn.isotonic import IsotonicRegression
+
+        pairs = sorted(
+            (float(p), float(y)) for p, y in zip(probs, outcomes, strict=False) if 0.0 <= float(p) <= 1.0
+        )
+        self._n = len(pairs)
+        if self._n >= 50:
+            xs = [p for p, _ in pairs]
+            ys = [y for _, y in pairs]
+            self._iso = IsotonicRegression(out_of_bounds="clip", increasing=True).fit(xs, ys)
+        else:
+            self._iso = None
+        return self
+
+    def predict(self, prob: float) -> float:
+        if self._iso is None:
+            return float(prob)
+        return float(self._iso.predict([float(prob)])[0])
+
+    def __call__(self, prob: float) -> float:
+        return self.predict(prob)
+
+
+def fit_isotonic(
+    probs: Iterable[float], outcomes: Iterable[float]
+) -> tuple[IsotonicCalibrator, dict[str, Any]]:
+    """Fit the calibrator + return it with its OOS Brier / log-loss summary."""
+    cal = IsotonicCalibrator().fit(probs, outcomes)
+    probs_l = list(probs)
+    outcomes_l = list(outcomes)
+    if not probs_l:
+        return cal, {"n": 0}
+    calib = [cal(p) for p in probs_l]
+    brier = sum((c - y) ** 2 for c, y in zip(calib, outcomes_l, strict=False)) / len(probs_l)
+    ll = sum(
+        -(y * math.log(max(c, 1e-9)) + (1 - y) * math.log(max(1 - c, 1e-9)))
+        for c, y in zip(calib, outcomes_l, strict=False)
+    ) / len(probs_l)
+    return cal, {"n": len(probs_l), "brier": brier, "log_loss": ll}

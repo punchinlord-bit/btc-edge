@@ -56,17 +56,22 @@ def test_kill_switch_reads_file_each_tick(tmp_path):
 def test_builds_all_strategies():
     loop, _ = _make_loop()
     names = {s.name for s in loop.strategies}
-    # market_maker and crowd_follow are config-gated off by default (market_maker's
-    # post-only maker orders rest unfilled on Kalshi and lock exposure; crowd_follow
-    # buys the popular side and ran 0% win). The other core strategies still build.
-    assert {"late_scalp", "iv_mispricing"} <= names
+    # market_maker, crowd_follow and iv_mispricing are config-gated off by default
+    # (market_maker's post-only orders rest unfilled; crowd_follow buys the popular
+    # side and ran 0% win; iv_mispricing's N(d2) signal kept buying cheap longshots).
+    # The other core strategies still build.
+    assert {"late_scalp"} <= names
     assert "crowd_follow" not in names
+    assert "iv_mispricing" not in names
 
 
 def test_trading_windows_are_15m():
     assert set(TRADING_WINDOWS) == {
         (900, "polymarket", "15m"),
         (900, "kalshi", "15m"),
+        (900, "kalshi_eth", "15m"),
+        (900, "kalshi_sol", "15m"),
+        (900, "kalshi_gld", "15m"),
     }
 
 

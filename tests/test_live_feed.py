@@ -49,7 +49,9 @@ def test_refresh_once_populates_state(monkeypatch):
 
     assert state.btc_price == 100_000.0
     assert state.brti_60s == 100_000.0
-    assert state.open_strike == 99_999.0
+    # open_strike is now owned by the trading loop's _sync_window (60s TWAP), not the
+    # live feed — assert the polymarket market's own open_strike field instead.
+    assert state.polymarket_markets["5m"]["open_strike"] == 99_999.0
     assert state.polymarket_markets["5m"]["prob_up"] == 0.55
     assert state.kalshi_market["prob_up"] == 0.6
     assert len(state.price_history) == 1

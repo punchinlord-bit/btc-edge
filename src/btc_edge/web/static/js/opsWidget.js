@@ -37,7 +37,20 @@
       ago: age(Math.max(0, nowSec - t.ts)) }));
     const sh = (snap.stats && snap.stats.shadow) || { graded: 0, gateTarget: 150, wins: 0, losses: 0, pnl: 0, n: 0 };
     const xp = { graded: sh.graded, target: sh.gateTarget || 150, pct: Math.min(100, (sh.graded / (sh.gateTarget || 150)) * 100), wins: sh.wins, losses: sh.losses, pnl: sh.pnl, unlocked: sh.graded >= (sh.gateTarget || 150) };
-    return { tiles, players, rows, xp, alerts: snap.alerts || [], events: snap.events || [] };
+    const tr = snap.trading || {};
+    const em = tr.entry_modes || {};
+    const rr = tr.rr_ratio;
+    const trading = {
+      makerFilled: em.maker_filled || 0,
+      makerCanceled: em.maker_ttl_canceled || 0,
+      makerAborted: em.maker_spot_aborted || 0,
+      rrTxt: rr == null ? '—' : rr.toFixed(2),
+      rrWin: tr.avg_win == null ? null : money(tr.avg_win),
+      rrLoss: tr.avg_loss == null ? null : money(tr.avg_loss),
+      rrClass: rr == null ? '' : (rr >= 1.0 ? 'good' : (rr > 0 ? 'bad' : '')),
+      skipped: !!tr.round_skipped,
+    };
+    return { tiles, players, rows, xp, trading, alerts: snap.alerts || [], events: snap.events || [] };
   }
 
   const CSS = `.ow{--g:#00f59b;--r:#ff3b69;--a:#f59e0b;--p:#a78bfa;--c:#38bdf8;position:relative;font:700 11px ui-monospace,"SF Mono",Menlo,Consolas,monospace;color:#cfe3ff;background:#080c15;border:1px solid #1d2a44;border-radius:14px;padding:10px;overflow:hidden;text-transform:uppercase;letter-spacing:.04em;box-shadow:0 0 24px #38bdf812}
@@ -61,6 +74,7 @@
 .ow-chip{font-size:9px;padding:2px 5px;border-radius:6px;border:1px solid}.ow-chip.pass{color:var(--g);border-color:#00f59b55;background:#00f59b12}.ow-chip.warn{color:var(--a);border-color:#f59e0b66;background:#f59e0b12}.ow-chip.fail{color:var(--r);border-color:#ff3b6977;background:#ff3b6914}
 .ow-xp{margin:10px 0 6px}.ow-xph{display:flex;justify-content:space-between;font-size:10px;margin-bottom:4px;color:#9fb4d6}
 .ow-bar{height:10px;border-radius:6px;background:#111b30;border:1px solid #223457;overflow:hidden}.ow-bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--c),var(--g));box-shadow:0 0 10px var(--g);transition:width .6s}.ow-bar.full i{animation:ow-pulse 1s infinite}
+.ow-trading{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:8px 0;font-size:9px}.ow-tbox{border:1px solid #223457;border-radius:8px;background:#0c1322;padding:5px 7px}.ow-tbox .k{color:#8aa0c4}.ow-tbox .v{color:#cfe3ff;font-size:11px;font-weight:900}.ow-rr.good{color:var(--g);text-shadow:0 0 8px var(--g)}.ow-rr.bad{color:var(--a)}.ow-skip{border-color:#ff3b6988;color:var(--r);background:#ff3b6914;animation:ow-blink 1.4s infinite;padding:5px 8px;border-radius:8px;font-weight:900}
 .ow-log{display:flex;flex-direction:column;gap:3px;margin-top:6px}.ow-lh{font-size:10px;color:#9fb4d6;margin-top:8px}
 .ow-row{display:grid;grid-template-columns:62px 18px 18px 56px 1fr auto;gap:6px;align-items:center;padding:4px 6px;border-radius:7px;background:#0c1322;border-left:3px solid #223457;font-size:10px}
 .ow-row.win{border-left-color:var(--g)}.ow-row.loss{border-left-color:var(--r)}.ow-row.open{border-left-color:var(--c)}.ow-row.cancel{opacity:.5}.ow-row.shadow{background:#0d1426}.ow-row.new{animation:ow-flash 3s}
@@ -78,6 +92,7 @@
     host.innerHTML = `<div class="ow"><div class="ow-title"><span>🎮 COMMAND DECK</span><span class="ow-sp"></span><span class="ow-demo" hidden>DEMO</span><span class="ow-tag" data-k="clock"></span><span class="ow-led" data-k="led"></span></div>
 <div class="ow-banner" data-k="banner" hidden></div><div class="ow-tiles" data-k="tiles"></div><div class="ow-players" data-k="players"></div>
 <div class="ow-xp"><div class="ow-xph"><span data-k="xpl"></span><span data-k="xpr"></span></div><div class="ow-bar" data-k="bar"><i></i></div></div>
+<div class="ow-trading" data-k="trading"></div>
 <div class="ow-lh">⚡ QUEST LOG · LATEST TRADES</div><div class="ow-log" data-k="log"></div></div>`;
     const q = (k) => host.querySelector(`[data-k="${k}"]`), api = (opts.api || '') + '/api/btc-15m/ops';
     const els = { tiles: {}, rows: {}, cards: {} };
@@ -113,6 +128,14 @@
       q('xpl').textContent = '👻 SHADOW XP · GRADED ' + m.xp.graded + '/' + m.xp.target + (m.xp.unlocked ? ' · 🔓 GATE UNLOCKED' : ' · 🔒 GATE');
       q('xpr').textContent = m.xp.wins + 'W-' + m.xp.losses + 'L ' + money(m.xp.pnl);
       q('bar').firstChild.style.width = m.xp.pct + '%'; q('bar').className = 'ow-bar' + (m.xp.unlocked ? ' full' : '');
+      const t = m.trading, tKey = JSON.stringify(t);
+      if (els.trading !== tKey) { els.trading = tKey;
+        const rrWin = t.rrWin == null ? '—' : t.rrWin, rrLoss = t.rrLoss == null ? '—' : t.rrLoss;
+        q('trading').innerHTML =
+          `<span class="ow-tbox"><span class="k">🎯 MAKER</span> <span class="v">${t.makerFilled}✓ ${t.makerCanceled}⏱ ${t.makerAborted}🚫</span></span>` +
+          `<span class="ow-tbox"><span class="k">📐 R:R</span> <span class="v ow-rr ${t.rrClass}">${t.rrTxt}</span> <span class="k">${rrWin} / ${rrLoss}</span></span>` +
+          (t.skipped ? `<span class="ow-skip">⏸️ ROUND SKIPPED</span>` : '');
+      }
       const log = q('log'), seen = {};
       if (!m.rows.length && !log.children.length) log.innerHTML = '<div class="ow-empty">NO TRADES YET 🎯</div>';
       else if (m.rows.length && log.firstChild && log.firstChild.className === 'ow-empty') log.innerHTML = '';

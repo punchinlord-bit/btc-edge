@@ -1,0 +1,79 @@
+{
+  "version": 1,
+  "generated": "2026-11-10",
+  "series": "KXGOLD15M",
+  "purpose": "Section 2 data capture. No live orders. Paper/shadow only.",
+
+  "pyth": {
+    "hermes_base": "https://hermes.pyth.network",
+    "benchmarks_base": "https://benchmarks.pyth.network",
+    "api_key_env": "PYTH_API_KEY",
+    "verified_without_key": {
+      "price_feeds_list": 200,
+      "updates_price_latest": 401,
+      "benchmarks_shims_tradingview_history": 404
+    },
+    "feeds": {
+      "gold": {
+        "id": "fa0f57505be633c026896e15afef2c7ce2cf8ff9a45349d1da737f4f01266b01",
+        "symbol": "Metal.Index.GOLD/USD"
+      },
+      "ozgold": {
+        "id": "0x7fd2c87083dd8fd5af2486a43f40b8e444acd77fda4e96263a53421cd079c387",
+        "symbol": "Metal.Index.1OZGOLD/USD",
+        "note": "Kalshi's settlement source URL names THIS feed. VERIFIED keyless via GET /v2/price_feeds?query=gold&asset_type=metal -> 200"
+      }
+    },
+    "record": {
+      "poll_seconds": 1,
+      "store": "data/raw/pyth/{date}.jsonl",
+      "fields": ["recv_ts_ns", "feed_id", "price", "conf", "expo", "publish_time"]
+    }
+  },
+
+  "kalshi": {
+    "base": "https://api.elections.kalshi.com/trade-api/v2",
+    "record_public_trades": true,
+    "trades_store": "data/raw/kalshi_trades/{date}.jsonl",
+    "book_endpoint": "/markets/{ticker}/orderbook?depth=10",
+    "candles_endpoint": "/markets/candlesticks?market_tickers={t}&start_ts={s}&end_ts={e}&period_interval=1"
+  },
+
+  "book_snapshots": {
+    "offset_seconds": [0, 60, 300, 600, 840],
+    "labels": ["t0", "t60", "t5m", "t10m", "t14m"],
+    "depth": 10,
+    "store": "data/raw/book/{date}.jsonl"
+  },
+
+  "maker_sim": {
+    "fill_rule": "fill only when a public trade prints THROUGH the resting price",
+    "through_definition": "a trade at price p fills a resting YES bid b iff p <= b (and a resting NO bid n iff p >= 1-n)",
+    "queue_position": "behind all resting size at that price",
+    "fee_multiplier": 0,
+    "tick": {"small": 0.001, "wide": 0.01, "small_below": 0.10, "small_above": 0.90},
+    "store": "data/raw/shadow_fills/{date}.jsonl"
+  },
+
+  "shadow_fill_ledger_schema": {
+    "file": "data/raw/shadow_fills/{date}.jsonl",
+    "append_only": true,
+    "record": {
+      "fill_id": "sha256(ticker|side|price|submit_ts_ns|seq)",
+      "ticker": "KXGOLD15M-...",
+      "side": "yes|no",
+      "limit_price": "float, dollars",
+      "submit_ts_ns": "int",
+      "fill_ts_ns": "int|null",
+      "fill_price": "float|null",
+      "queue_ahead": "float|null",
+      "through_trade_id": "string|null",
+      "window_open_ts": "int",
+      "window_close_ts": "int",
+      "outcome": "yes|no|null",
+      "expiration_value": "float|null",
+      "floor_strike": "float|null",
+      "adverse": "bool|null"
+    }
+  }
+}

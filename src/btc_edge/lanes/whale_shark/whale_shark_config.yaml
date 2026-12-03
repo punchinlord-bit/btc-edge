@@ -1,0 +1,43 @@
+# Whale Shark — ISOLATED lane config. This file is owned ENTIRELY by the Whale
+# Shark lane and is NEVER read or written by shark_bot, whale_bot, 1h_sniper, or
+# any tenant. Editing config/config.yaml has no effect on this lane.
+
+# Lifecycle: UNDER_DEVELOPMENT -> PAPER_TESTING -> LIVE (default UNDER_DEVELOPMENT)
+lane_status: UNDER_DEVELOPMENT
+
+# Hard execution guard. While True (the default), live Kalshi order placement is
+# PHYSICALLY blocked at the execution adapter — never merely hidden in the UI.
+paper_mode: true
+
+# --- Wallet % sizing + risk guards -----------------------------------------
+# Fraction of the allocated bankroll risked per trade.
+wallet_risk_pct: 2.0
+# Hard ceiling; wallet_risk_pct is clamped to this.
+max_wallet_risk_pct: 5.0
+# Max total exposure across all open positions (fraction of bankroll).
+max_open_exposure_pct: 10.0
+# Isolated daily-loss kill-switch (fraction of day-start equity).
+daily_max_loss_pct: 0.15
+# One position per 15m window.
+max_positions_per_window: 1
+
+# --- Kalshi fees (API-verified) --------------------------------------------
+# Taker: ceil(0.07 * C * P * (1-P)) cents. Maker: post-only = $0 (verify the
+# exact KXBTC15M maker multiplier against the live API before Edge 2 goes paper).
+taker_fee_rate: 0.07
+maker_fee_rate: 0.0
+
+# --- Structural edges under test (all OFF until Phase 2 ranks them) ---------
+edges:
+  latency_lead_lag: false
+  maker_spread_capture: false
+  options_implied_fair_value: false
+  cross_exchange_discrepancy: false
+  late_window_asymmetry: false
+
+# Stale-feed kill-switch: cancel all quotes if any spot feed is older than this.
+# NOTE: the production spot anchor is a ~1s REST poll (engine_state.btc_price), NOT
+# a sub-second WebSocket tick — so a 500ms cap would abstain EVERY tick and the lane
+# would never take a single paper wager. Raised to 3000ms so the live REST anchor is
+# accepted (with margin) while a genuinely dead feed still fails closed.
+max_spot_staleness_ms: 3000

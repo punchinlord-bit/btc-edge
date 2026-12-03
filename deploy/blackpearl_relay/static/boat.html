@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>The Black Pearl — BTC 15m</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#050b12;color:#efe5cc;font-family:Georgia,serif}
+canvas{width:100%;height:100%;display:block}
+#hud{position:fixed;left:16px;top:12px;text-shadow:0 2px 8px #000}
+#price{font-size:30px;font-weight:700}#sub,#net{font:13px system-ui,sans-serif;color:#c9bd9d}
+#net{position:fixed;left:16px;right:16px;bottom:30px;color:#ff9aa8}
+</style></head><body>
+<canvas id="cv" aria-label="Bitcoin price as the sea, with a pirate ship at the latest price"></canvas>
+<div id="hud"><div id="price">—</div><div id="sub"></div></div>
+<div id="net" role="status"></div>
+<script>
+window.onerror=m=>{document.getElementById("net").textContent="Page error: "+m};
+const $=i=>document.getElementById(i),cv=$('cv'),g=cv.getContext('2d');
+const API=new URLSearchParams(location.search).get('api')||'';
+const _aqs=new URLSearchParams(location.search);const AUTHQ=(_aqs.get('initData')?'initData='+encodeURIComponent(_aqs.get('initData')):_aqs.get('token')?'token='+encodeURIComponent(_aqs.get('token')):'');
+let lastWhy='',polled=0,pts=[],lastMsg=0,tele=null,teleAt=0,boatY=null,ws;
+const money=v=>'$'+v.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
+const num=v=>v===null||v===undefined||v===''||typeof v==='boolean'||!isFinite(v)?null:+v;
+const win=()=>Math.floor(Date.now()/900000)*900000;
+function add(t,p){if(!(p>0)||!isFinite(t))return;const s=Math.floor(t/1000)*1000,l=pts[pts.length-1];if(l&&s<l.t)return;if(l&&l.t===s)l.p=p;else pts.push({t:s,p})}
+async function history(){try{const r=await fetch('https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=60');if(!r.ok)return;
+ const old=(await r.json()).map(c=>({t:c[0]*1000,p:c[3]})); // each minute's open at its start time
+ const m=new Map(old.concat(pts).map(x=>[x.t,x]));pts=[...m.values()].sort((a,b)=>a.t-b.t)}catch{}}
+function connect(){ws=new WebSocket('wss://ws-feed.exchange.coinbase.com');
+ ws.onopen=()=>ws.send(JSON.stringify({type:'subscribe',product_ids:['BTC-USD'],channels:['ticker','heartbeat']}));
+ ws.onmessage=e=>{const m=JSON.parse(e.data);if(m.product_id!=='BTC-USD')return;lastMsg=Date.now();if(m.type==='ticker')add(Date.parse(m.time),+m.price)};
+ ws.onclose=()=>setTimeout(()=>{history();connect()},3000)}
+async function engine(){const url=API+'/api/btc-15m/telemetry?symbol=BTC&market=BTC&timeframe=15m'+(AUTHQ?'&'+AUTHQ:'');tele=null;let why;
+ if(location.protocol==='file:'&&!API)why='This page was opened as a file, so it cannot reach your engine.\nPut boat.html in your web folder and open it from your app\'s own address.';
+ else try{const r=await fetch(url,{cache:'no-store',signal:AbortSignal.timeout(4000),headers:{'X-API-Key':localStorage.getItem('btcApiKey')||'btcmoney'}});
+  if(!r.ok)why=`Engine request failed: HTTP ${r.status} from ${url}`+(r.status===404?'\nThe server answering has no telemetry route at this address.':'');
+  else{const text=await r.text();let j;try{j=JSON.parse(text)}catch{why='Engine replied, but not with JSON. It starts: '+text.slice(0,120)}
+   if(j){const d=j.data||j.telemetry||j,f=(...k)=>{for(const n of k){const v=num(d[n]);if(v!==null)return v}return null};
+    const t={up:f('probabilityUp','model_prob_up','modelProbUp','model_probability_up','p_up'),hi:f('predictionHigh','rangeHigh'),lo:f('predictionLow','rangeLow'),strike:f('strike','strike_price','strikePrice','lineToBeat')};
+    if(t.up!==null){if(t.up>0&&t.up<=1)t.up*=100;if(t.up<0||t.up>100)t.up=null};if(!(t.lo>0&&t.hi>t.lo))t.hi=t.lo=null;
+    if(t.up===null&&t.hi===null)why='Engine replied, but has no usable prediction.\nNeeds probabilityUp (0-100), or predictionHigh and predictionLow.\nFields received: '+Object.keys(d).join(', ');
+    else why='Prediction received from your engine. This page cannot tell how old it is or how accurate it is.';
+    tele=t;teleAt=Date.now()}}}
+ catch(e){why=`Could not reach ${url}\n${e.message}. Check the engine is running and on the same address as this page.`}
+ if(why!==lastWhy)console.info(lastWhy=why);setTimeout(engine,5000)}
+
+const still=matchMedia('(prefers-reduced-motion: reduce)').matches;
+// Ship is painted once to an offscreen canvas. A transparent ship.png beside this file replaces it.
+const art=document.createElement('canvas');art.width=900;art.height=760;
+(function paint(){const c=art.getContext('2d');c.translate(450,600);
+ const path=(f,fill,stroke,w=2)=>{c.beginPath();f();if(fill){c.fillStyle=fill;c.fill()}if(stroke){c.strokeStyle=stroke;c.lineWidth=w;c.stroke()}};
+ const grad=(x1,y1,x2,y2,...cols)=>{const q=c.createLinearGradient(x1,y1,x2,y2);cols.forEach((k,i)=>q.addColorStop(i/(cols.length-1),k));return q};
+ let seed=7;const rnd=()=>(seed=seed*16807%2147483647)/2147483647;
+ const line=(x1,y1,x2,y2,col,w)=>path(()=>{c.moveTo(x1,y1);c.lineTo(x2,y2)},null,col,w);
+ const masts=[[-170,-430],[10,-540],[185,-410]];
+ // standing rigging behind sails
+ for(const [x,t] of masts)for(let i=-4;i<=4;i++)line(x,t+40,x+i*24,-95,'#8d7a5a66',1);
+ line(-170,-430,10,-540,'#8d7a5a',1.5);line(10,-540,185,-410,'#8d7a5a',1.5);line(185,-410,400,-215,'#8d7a5a',1.5);line(-170,-430,-320,-175,'#8d7a5a',1.5);
+ // bowsprit and jibs
+ line(250,-110,410,-218,'#2a1a0e',10);
+ for(const [a,b,d] of [[[195,-380],[395,-208],[225,-170]],[[192,-300],[340,-170],[220,-140]]])path(()=>{c.moveTo(...a);c.quadraticCurveTo(300,-270,...b);c.quadraticCurveTo(285,-175,...d);c.closePath()},grad(190,-380,380,-150,'#a99c7e','#55493a'),'#2d251b');
+ for(const [x,t] of masts)line(x,-80,x,t,grad(x-7,0,x+7,0,'#170d06','#6b4a2a','#1d1007'),13);
+ function sail(x,y,w,h){const q=()=>{c.moveTo(x-w/2,y);c.quadraticCurveTo(x,y+12,x+w/2,y);c.bezierCurveTo(x+w/2+34,y+h*.35,x+w/2+28,y+h*.75,x+w/2+6,y+h);
+   c.quadraticCurveTo(x+w*.2,y+h-30,x,y+h-8);c.quadraticCurveTo(x-w*.25,y+h-34,x-w/2+4,y+h+3);c.bezierCurveTo(x-w/2+26,y+h*.65,x-w/2+30,y+h*.3,x-w/2,y)};
+  path(q,grad(x-w/2,y,x+w/2+30,y+h,'#26231f','#5a5247','#171512'),'#0c0b0a');
+  c.save();path(q);c.clip();
+  for(let i=1;i<7;i++){const sx=x-w/2+i*w/7;path(()=>{c.moveTo(sx,y);c.quadraticCurveTo(sx+30,y+h/2,sx+5,y+h)},null,'#00000055',1.5)}
+  for(let i=0;i<260;i++){c.fillStyle=rnd()>.5?'#ffffff0b':'#0000002e';c.beginPath();c.ellipse(x-w/2+rnd()*w*1.15,y+rnd()*h,1+rnd()*9,1+rnd()*4,rnd(),0,7);c.fill()}
+  for(let i=0;i<5;i++){const px=x-w*.4+rnd()*w*.85,py=y+h*.3+rnd()*h*.6;path(()=>{c.moveTo(px,py);c.lineTo(px+4+rnd()*10,py+5+rnd()*12);c.lineTo(px+2,py+16+rnd()*14);c.lineTo(px-3-rnd()*8,py+8);c.closePath()},'#07101a')}
+  c.restore();line(x-w/2-12,y,x+w/2+12,y,'#2a1a0e',7);line(x-w/2-12,y,x,y-24,'#8d7a5a88',1);line(x+w/2+12,y,x,y-24,'#8d7a5a88',1)}
+ sail(-170,-405,110,75);sail(-170,-315,150,100);sail(-170,-200,165,95);
+ sail(10,-515,115,80);sail(10,-420,170,120);sail(10,-285,215,160);
+ sail(185,-388,95,70);sail(185,-304,132,95);sail(185,-194,150,90);
+ // flag with skull
+ line(10,-540,10,-588,'#2a1a0e',4);
+ path(()=>{c.moveTo(8,-586);c.bezierCurveTo(-25,-598,-45,-570,-92,-580);c.lineTo(-78,-562);c.lineTo(-95,-545);c.bezierCurveTo(-50,-537,-28,-562,8,-546)},'#0b0b0c','#3a3a3a',1);
+ path(()=>c.arc(-34,-571,8,0,7),'#d8d2c0');c.fillStyle='#d8d2c0';c.fillRect(-39,-566,10,6);path(()=>{c.arc(-37,-572,2.2,0,7);c.arc(-31,-572,2.2,0,7)},'#0b0b0c');line(-47,-560,-21,-551,'#d8d2c0',2.5);line(-21,-560,-47,-551,'#d8d2c0',2.5);
+ // hull
+ const hull=()=>{c.moveTo(-345,-185);c.lineTo(-245,-172);c.lineTo(-235,-122);c.lineTo(-95,-108);c.quadraticCurveTo(60,-75,185,-98);c.lineTo(205,-125);c.lineTo(290,-135);c.quadraticCurveTo(300,-110,345,-118);c.quadraticCurveTo(290,-80,262,-20);c.quadraticCurveTo(225,35,150,45);c.lineTo(-240,45);c.quadraticCurveTo(-305,25,-318,-55);c.closePath()};
+ path(hull,grad(0,-180,0,45,'#5b3c22','#341f10','#0e0804'),'#0a0603',3);
+ c.save();path(hull);c.clip();
+ for(let y=-180;y<50;y+=9){path(()=>{c.moveTo(-350,y-14);c.quadraticCurveTo(0,y+30,350,y-22)},null,'#00000088',1.6);path(()=>{c.moveTo(-350,y-12);c.quadraticCurveTo(0,y+32,350,y-20)},null,'#c9955a18',1)}
+ for(let i=0;i<700;i++){c.fillStyle=rnd()>.5?'#d9a76a14':'#00000040';c.fillRect(-340+rnd()*680,-185+rnd()*230,2+rnd()*16,1.5)}
+ for(const y of [-72,-22])path(()=>{c.moveTo(-340,y-18);c.quadraticCurveTo(0,y+24,340,y-34)},null,'#150c05',9);
+ c.restore();
+ for(const [y,n] of [[-47,9],[-4,8]])for(let i=0;i<n;i++){const x=-230+i*54,yy=y+14*(1-Math.pow((x-20)/290,2))-8;c.fillStyle='#8a6a38';c.fillRect(x-11,yy-11,22,21);c.fillStyle='#050302';c.fillRect(x-8,yy-8,16,15);line(x,yy,x+11,yy+4,'#26282b',7)}
+ // gilded rails
+ for(const q of [[-345,-185,-245,-172],[-235,-122,-95,-108],[205,-125,290,-135]]){line(...q,'#b58a45',4);const [x1,y1,x2,y2]=q;line(x1,y1-14,x2,y2-14,'#6d5129',3);for(let t=0;t<=1;t+=.12)line(x1+(x2-x1)*t,y1+(y2-y1)*t,x1+(x2-x1)*t,y1+(y2-y1)*t-14,'#6d5129',3)}
+ path(()=>{c.moveTo(-95,-108);c.quadraticCurveTo(60,-75,185,-98)},null,'#b58a45',4);
+ // stern windows and lanterns
+ for(let r=0;r<2;r++)for(let i=0;i<4-r;i++){const x=-312+i*20+r*14,y=-158+r*32;c.shadowColor='#ffb347';c.shadowBlur=14;c.fillStyle='#ffc766';c.fillRect(x,y,11,17);c.shadowBlur=0;line(x+5.5,y,x+5.5,y+17,'#3a230f',1.5)}
+ for(const [x,y] of [[-342,-215],[-258,-203],[285,-165]]){line(x,y,x,y+28,'#2a1a0e',3);c.shadowColor='#ffae3b';c.shadowBlur=26;path(()=>c.arc(x,y,6,0,7),'#ffd27d');c.shadowBlur=0}
+})();
+let img=art,anchor=[450,600];const png=new Image();png.onload=()=>{img=png;anchor=[png.width/2,png.height*.86]};png.src='ship.png';
+function ship(x,y,a,W){const w=Math.max(170,Math.min(380,W*.28)),k=w/(img===art?760:img.width);g.save();g.translate(x,y);g.rotate(a);g.scale(k,k);g.shadowColor='#000';g.shadowBlur=18;g.drawImage(img,-anchor[0],-anchor[1]);g.restore();return w}
+function sky(W,H,ms){let q=g.createLinearGradient(0,0,0,H);q.addColorStop(0,'#050a14');q.addColorStop(.55,'#1b2d40');q.addColorStop(1,'#33434c');g.fillStyle=q;g.fillRect(0,0,W,H);
+ const mx=W*.8,my=H*.17;q=g.createRadialGradient(mx,my,10,mx,my,H*.45);q.addColorStop(0,'#cfdbe566');q.addColorStop(1,'#cfdbe500');g.fillStyle=q;g.fillRect(0,0,W,H);
+ g.fillStyle='#e8e6d8';g.beginPath();g.arc(mx,my,Math.min(34,W*.05),0,7);g.fill();
+ for(let i=0;i<26;i++){const x=((i*197+(still?0:ms*.004*(1+i%3)))%(W+500))-250,y=H*(.03+(i*37%40)/100),r=90+i*29%130;q=g.createRadialGradient(x,y,0,x,y,r);q.addColorStop(0,i%3?'#0a111c99':'#51657840');q.addColorStop(1,'#0a111c00');g.save();g.translate(x,y);g.scale(1,.34);g.translate(-x,-y);g.fillStyle=q;g.beginPath();g.arc(x,y,r,0,7);g.fill();g.restore()}}
+function water(W,H,level,ms,amp,len,speed,top,bottom,foam){const t=still?0:ms*speed,pts2=[];for(let x=0;x<=W+6;x+=6)pts2.push([x,level(x)+Math.sin(x/len+t)*amp+Math.sin(x/(len*.43)-t*1.6)*amp*.45]);
+ let q=g.createLinearGradient(0,Math.min(...pts2.map(p=>p[1])),0,H);q.addColorStop(0,top);q.addColorStop(1,bottom);g.fillStyle=q;g.beginPath();g.moveTo(0,H);pts2.forEach(p=>g.lineTo(...p));g.lineTo(W,H);g.fill();
+ g.strokeStyle=foam;g.lineWidth=1.5;g.beginPath();pts2.forEach((p,i)=>i?g.lineTo(...p):g.moveTo(...p));g.stroke();return pts2}
+function draw(ms){requestAnimationFrame(draw);const W=cv.clientWidth,H=cv.clientHeight,d=devicePixelRatio||1;
+ if(cv.width!==Math.round(W*d)||cv.height!==Math.round(H*d)){cv.width=Math.round(W*d);cv.height=Math.round(H*d)}
+ g.setTransform(d,0,0,d,0,0);sky(W,H,ms);
+ const start=win(),from=start-900000,end=start+900000,v=pts.filter(p=>p.t>=from),PW=W-62;
+ const before=pts.filter(p=>p.t<=start).pop(),open=before&&start-before.t<=60000?before.p:null;
+ const t=tele&&Date.now()-teleAt<15000?tele:null,strike=t&&t.strike>0?t.strike:null,ref=strike||open,last=v[v.length-1];
+ let Y=null,level=()=>H*.66,sx=W*.55,lo,hi;
+ if(last){const all=v.map(p=>p.p).concat(ref?[ref]:[],t&&t.hi?[t.hi,t.lo]:[]);lo=Math.min(...all);hi=Math.max(...all);const pad=Math.max((hi-lo)*.12,last.p*.0003);lo-=pad;hi+=pad;
+  Y=p=>H*.5+(hi-p)/(hi-lo)*H*.36;const X=q=>(q-from)/(end-from)*PW;sx=Math.max(90,X(last.t));
+  level=x=>{if(x>=X(last.t))return Y(last.p);if(x<=X(v[0].t))return Y(v[0].p);let i=1;while(X(v[i].t)<x)i++;const a=v[i-1],b=v[i],f=(x-X(a.t))/(X(b.t)-X(a.t)||1);return Y(a.p+(b.p-a.p)*f)}}
+ water(W,H,x=>level(x)-26,ms,5,46,.0008,'#27485acc','#0b1c29','#7fa6b033');
+ const ahead=level(sx+20),behind=level(sx-45),target=level(sx);boatY=boatY===null||still?target:boatY+(target-boatY)*.07;
+ const w=ship(sx,boatY+(still?0:Math.sin(ms/700)*4),Math.max(-.16,Math.min(.16,Math.atan2(ahead-behind,65)*.5))+(still?0:Math.sin(ms/950)*.025),W);
+ water(W,H,x=>level(x)+4,ms,3,31,.0017,'#14566bdd','#03101a','#9fd0d855');
+ // spray around the hull
+ for(let i=0;i<46;i++){const f=still?.5:(ms/900+i*.137)%1,x=sx+w*(.38-f*.9)+Math.sin(i*7)*9,y=level(x)+3-Math.sin(f*3.14)*(4+i%5*3);g.fillStyle=`rgba(225,242,245,${.65*(1-f)})`;g.beginPath();g.arc(x,y,1+i%3,0,7);g.fill()}
+ water(W,H,x=>level(x)+H*.09,ms,7,70,.0012,'#0a2c3dcc','#02080e','#5b8e9a44');
+ if(!Y)return;
+ // exact price line, drawn on top of the decorative waves
+ const X=q=>(q-from)/(end-from)*PW;g.beginPath();v.forEach((p,i)=>i?g.lineTo(X(p.t),Y(p.p)):g.moveTo(X(p.t),Y(p.p)));g.strokeStyle='#7ef0ff';g.lineWidth=2.5;g.shadowColor='#39d9ff';g.shadowBlur=10;g.stroke();g.shadowBlur=0;
+ g.fillStyle='#fff';g.beginPath();g.arc(X(last.t),Y(last.p),4,0,7);g.fill();
+ if(t&&t.hi){g.beginPath();g.moveTo(X(last.t),Y(last.p));g.lineTo(PW,Y(t.hi));g.lineTo(PW,Y(t.lo));g.closePath();g.fillStyle='#c98cf033';g.fill();g.strokeStyle='#c98cf0';g.lineWidth=1;g.stroke()}
+ g.font='12px system-ui';g.lineWidth=1;
+ if(ref){g.setLineDash([7,6]);g.strokeStyle='#e8c476';g.beginPath();g.moveTo(0,Y(ref));g.lineTo(PW,Y(ref));g.stroke();g.setLineDash([]);g.fillStyle='#e8c476';g.fillText(strike?'Line to beat':'15m open',8,Y(ref)-6)}
+ g.fillStyle='#c9d6da';for(let i=0;i<=3;i++){const p=lo+(hi-lo)*i/3;g.fillText(p.toFixed(0),W-52,Y(p)+4)}
+ for(let q=from;q<=end;q+=W<600?900000:300000)g.fillText(new Date(q).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}),Math.max(4,Math.min(PW-52,X(q)-22)),H-8)}
+setInterval(()=>{const now=Date.now(),s=Math.ceil((win()+900000-now)/1000),last=pts[pts.length-1];
+ const fresh=lastMsg&&now-lastMsg<15000,backup=!fresh&&now-polled<10000,t=tele&&now-teleAt<15000?tele:null;
+ $('price').textContent=last?money(last.p):'Waiting for price';
+ $('sub').textContent=`BTC · ${fresh?'live':backup?'backup feed':last?'STALE':'not connected'} · ${Math.floor(s/60)}:${String(s%60).padStart(2,'0')} left`+(t&&t.up!==null?` · engine P(up) ${t.up.toFixed(0)}%`:t&&t.hi?' · engine range shown':' · no prediction')},500);
+// backup: plain requests when the live stream is quiet
+async function poll(){if(Date.now()-lastMsg>5000){try{const r=await fetch('https://api.exchange.coinbase.com/products/BTC-USD/ticker',{signal:AbortSignal.timeout(4000)});if(!r.ok)throw new Error('HTTP '+r.status);const j=await r.json();add(Date.parse(j.time),+j.price);polled=Date.now();$('net').textContent='';if(pts.length<5)history()}
+ catch(e){$('net').textContent='Cannot get Bitcoin price from Coinbase ('+e.message+'). Open this file in Chrome or Edge, not a file preview. Check VPN, firewall or ad blocker.'}}else $('net').textContent='';setTimeout(poll,3000)}
+history();connect();engine();poll();requestAnimationFrame(draw);
+</script></body></html>

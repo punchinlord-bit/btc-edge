@@ -1,767 +1,199 @@
-<!DOCTYPE html>
+﻿<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
-  <meta http-equiv="Pragma" content="no-cache" />
-  <meta http-equiv="Expires" content="0" />
-  <title>⚡ BTC-Edge Dashboard</title>
-  <link rel="icon" type="image/png" href="/static/favicon.png" />
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
-  <style>
-    :root {
-      --bg: #070a12;
-      --panel: rgba(19, 26, 42, 0.62);
-      --panel-border: rgba(56, 189, 248, 0.14);
-      --tx: #e7ecf5;
-      --mu: #8b96a8;
-      --accent: #38bdf8;
-      --green: #00f59b;
-      --red: #ff3b69;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      background:
-        radial-gradient(1100px 550px at 12% -8%, rgba(56, 189, 248, 0.10), transparent 60%),
-        radial-gradient(900px 480px at 88% -4%, rgba(0, 245, 155, 0.07), transparent 55%),
-        var(--bg);
-      color: var(--tx);
-      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-      -webkit-font-smoothing: antialiased;
-      text-rendering: optimizeLegibility;
-    }
-    header.site { position: sticky; top: 0; z-index: 50; backdrop-filter: blur(14px); background: rgba(7, 10, 18, 0.75); border-bottom: 1px solid var(--panel-border); }
-    .card {
-      background: var(--panel);
-      border: 1px solid var(--panel-border);
-      border-radius: 1rem;
-      padding: 1.1rem;
-      backdrop-filter: blur(12px);
-      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
-      transition: border-color .2s ease, transform .15s ease;
-    }
-    .card:hover { border-color: rgba(56, 189, 248, 0.3); }
-    .widget-title {
-      display: flex; align-items: center; gap: 0.5rem;
-      font-size: 0.72rem; letter-spacing: 0.08em; text-transform: uppercase;
-      color: var(--mu); margin-bottom: 0.6rem; font-weight: 700;
-    }
-    .pill { padding: 0.28rem 0.65rem; border-radius: 9999px; font-size: 0.72rem; font-weight: 700; white-space: nowrap; }
-    .stat-big { font-size: 1.75rem; font-weight: 800; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
-    .banner { border: 1px solid var(--panel-border); border-radius: 0.9rem; overflow: hidden; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.3); }
-    button { cursor: pointer; transition: filter .15s ease, transform .08s ease; }
-    button:active { transform: translateY(1px); }
-    button:hover { filter: brightness(1.08); }
-    table { border-collapse: collapse; }
-    .live-dot { display: inline-block; width: 8px; height: 8px; border-radius: 9999px; background: var(--green); box-shadow: 0 0 0 0 rgba(0,245,155,.6); animation: pulse 1.8s infinite; }
-    @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(0,245,155,.5); } 70% { box-shadow: 0 0 0 7px rgba(0,245,155,0); } 100% { box-shadow: 0 0 0 0 rgba(0,245,155,0); } }
-    .ollama-dot { display: inline-block; width: 9px; height: 9px; border-radius: 9999px; margin-right: 5px; vertical-align: middle; }
-    .ollama-ready { background: var(--green); animation: ollama-blink 1.2s infinite; }
-    .ollama-loading { background: #f59e0b; animation: ollama-blink 0.55s infinite; }
-    .ollama-offline { background: var(--red); }
-    .ollama-disabled { background: #475569; }
-    @keyframes ollama-blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.15; } }
-  </style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#080d13">
+  <title>The Black Pearl â€” Kalshi Market Command</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@500;600;700;800&family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/css/black-pearl.css">
 </head>
-<body class="min-h-screen p-4 md:p-6 max-w-7xl mx-auto">
-
-  <div class="banner mb-6">
-    <img src="/static/banner.png" alt="BTC-Edge" class="w-full h-auto block" />
-  </div>
-
-  <!-- Command Deck: live watchdog + readiness + shadow trade log (full width, above panels). -->
-  <div id="ops-deck" class="mb-6"></div>
-
-  <header class="site mb-6 rounded-b-2xl">
-    <div class="flex flex-wrap items-center justify-between gap-3 py-3">
-      <div>
-        <h1 class="text-xl font-bold tracking-tight flex items-center gap-2">⚡ BTC-Edge <span class="text-xs font-normal text-gray-500 align-middle">v3.2 · premium</span></h1>
-        <p id="greeting" class="text-xs text-gray-400 cursor-pointer hover:text-gray-200" title="Click to set your name">👋 Good day, Trader</p>
-      </div>
-      <div class="flex items-center gap-2 flex-wrap">
-        <span class="pill bg-gray-800 font-mono"><span class="live-dot"></span> BTC <b id="header-btc">--</b></span>
-        <span id="engine-status" class="pill bg-gray-700">⏳ checking…</span>
-        <span id="mode-badge" class="pill bg-red-700">🔴 LIVE</span>
-        <span id="trade-only" class="pill bg-gray-700">🔐 trade-only</span>
-        <span id="ollama-status" class="pill bg-gray-700">🤖 OLLAMA loading…</span>
-        <select id="ollama-model-select" class="bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-200 font-mono max-w-64"></select>
-        <button id="ollama-switch-btn" class="px-2 py-1 rounded bg-cyan-700 hover:bg-cyan-600 text-white text-xs font-semibold">SWITCH</button>
-      </div>
-    </div>
-  </header>
-
-  <section class="mb-6">
-    <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
-      <div class="card border-indigo-700/40">
-        <div class="widget-title"><span>💰</span> Kalshi Wallet <span>💵</span></div>
-        <div class="stat-big text-indigo-300" id="wallet-kalshi-balance">--</div>
-        <div class="text-xs text-gray-400 mt-1">balance</div>
-        <div class="mt-3 flex justify-between text-sm">
-          <span class="text-gray-400">P&amp;L <b id="wallet-kalshi-pnl" class="text-gray-300">$0.00</b></span>
-          <span class="text-gray-400"><b id="wallet-kalshi-trades">0</b> trades</span>
+<body>
+  <div class="app-shell">
+    <header class="topbar panel-frame">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 64 64" role="img">
+            <g fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M11 13 53 51M53 13 11 51M7 18l7-7 7 7M43 46l7 7 7-7M7 46l7 7 7-7M43 18l7-7 7 7"/>
+              <path d="M32 7c-12 0-20 8-20 19 0 14 9 26 20 31 11-5 20-17 20-31C52 15 44 7 32 7Z"/>
+              <path d="M20 27c3-5 7-7 12-7s9 2 12 7M21 32h8m6 0h8M25 43c4 3 10 3 14 0"/>
+              <path d="M29 32v7m6-7v7"/>
+            </g>
+            <path d="M22 29c2-3 5-4 10-4s8 1 10 4" fill="none" stroke="#e7bd70" stroke-width="2"/>
+            <circle cx="25" cy="32" r="2.4" fill="#e7bd70"/><circle cx="39" cy="32" r="2.4" fill="#e7bd70"/>
+          </svg>
         </div>
-        <div class="mt-1 text-xs text-gray-400">Win <b id="wallet-kalshi-win" class="text-green-400">0%</b> · Loss <b id="wallet-kalshi-loss" class="text-red-400">0%</b></div>
-      </div>
-      <div class="card border-purple-700/40">
-        <div class="widget-title"><span>💵</span> Polymarket Wallet <span>🏦</span></div>
-        <div class="stat-big text-purple-300" id="wallet-poly-balance">--</div>
-        <div class="text-xs text-gray-400 mt-1">balance</div>
-        <div class="mt-3 flex justify-between text-sm">
-          <span class="text-gray-400">P&amp;L <b id="wallet-poly-pnl" class="text-gray-300">$0.00</b></span>
-          <span class="text-gray-400"><b id="wallet-poly-trades">0</b> trades</span>
+        <div class="brand-copy">
+          <span class="brand-kicker">KALSHI MARKET COMMAND</span>
+          <strong>THE BLACK PEARL</strong>
+          <span class="brand-subtitle">SOVEREIGN MARKET INTELLIGENCE</span>
         </div>
-        <div class="mt-1 text-xs text-gray-400">Win <b id="wallet-poly-win" class="text-green-400">0%</b> · Loss <b id="wallet-poly-loss" class="text-red-400">0%</b></div>
-        <div class="mt-3 pt-3 border-t border-purple-700/30">
-          <div class="flex items-center gap-2">
-            <input id="gusto-keyword" type="password" autocomplete="off" placeholder="keyword" class="flex-1 min-w-0 bg-gray-900 border border-gray-700 rounded px-2 py-1 text-sm text-gray-200" />
-            <button id="gusto-btn" class="px-3 py-1 rounded bg-purple-700 hover:bg-purple-600 text-white text-sm font-semibold whitespace-nowrap">GUSTO</button>
+      </div>
+
+      <div class="ship-vignette" aria-hidden="true">
+        <svg viewBox="0 0 440 90">
+          <defs><linearGradient id="seaGlow" x1="0" x2="0" y1="0" y2="1"><stop stop-color="#b28a4b" stop-opacity=".22"/><stop offset="1" stop-color="#b28a4b" stop-opacity="0"/></linearGradient></defs>
+          <path d="M0 69 Q70 59 130 68 T260 66 T440 64V90H0Z" fill="url(#seaGlow)"/>
+          <circle cx="330" cy="24" r="15" fill="#d9d4c0" opacity=".8"/><circle cx="324" cy="20" r="3" fill="#a9a595"/><path d="M85 66h250l-28 13H112Z" fill="#070a0d" stroke="#8f713f" stroke-width="1"/>
+          <path d="M207 13v53M258 24v42M160 30v36" stroke="#c2a16a" stroke-width="2"/>
+          <path d="M203 17 203 57 169 54Z M211 20 211 58 246 54Z M254 28 254 57 226 55Z M262 30 262 57 288 55Z M156 34 156 58 136 56Z" fill="#17232b" stroke="#b58d51" stroke-width="1"/>
+          <path d="M198 9h18M250 20h17M151 26h12" stroke="#d0b27b" stroke-width="1.5"/>
+          <path d="M100 81q28-5 56 0t56 0t56 0t56 0t56 0" fill="none" stroke="#7c9aa0" stroke-opacity=".35"/>
+        </svg>
+      </div>
+
+      <div class="top-controls">
+        <label class="select-wrap"><span class="sr-only">Market</span>
+          <select id="symbolSelect" aria-label="Market">
+            <option value="BTC">â‚¿ BTC</option><option value="ETH">â—† ETH</option><option value="SOL">â—Ž SOL</option>
+          </select>
+        </label>
+        <div class="timeframes" role="group" aria-label="Chart timeframe">
+          <button class="tf-btn active" data-timeframe="15m">15m</button>
+          <button class="tf-btn" data-timeframe="1h">1H</button>
+          <button class="tf-btn" data-timeframe="4h">4H</button>
+          <button class="tf-btn" data-timeframe="1d">1D</button>
+        </div>
+        <div class="live-pill"><i class="pulse-dot"></i><b id="liveLabel">CONNECTING</b><span id="utcClock">--:--:-- UTC</span><span class="block-number">BLOCK <b id="blockNumber">â€”</b></span></div>
+      </div>
+    </header>
+
+    <main>
+      <section class="chart-panel panel-frame">
+        <div class="chart-heading"><div><span class="section-emblem">âš“</span><span class="section-title">BTC 15 MINUTE VOYAGE (BITCOIN ONLY Â· COINBASE PRICE)</span></div><a class="tool-button" href="./boat.html" target="_blank" rel="noopener">OPEN FULL SCREEN</a></div>
+        <iframe class="voyage" src="/static/boat.html" title="Pirate ship riding the live Bitcoin price"></iframe>
+      </section>
+      <section class="chart-panel panel-frame">
+        <div class="chart-heading"><div><span class="section-emblem">🚀</span><span class="section-title">15M BTC AI ROCKET — LIVE PRICE VS STRIKE</span></div><a class="tool-button" href="/rocket" target="_blank" rel="noopener">OPEN FULL SCREEN</a></div>
+        <iframe class="voyage" src="/static/rocketChart.html" title="Rocket riding the live BTC price against the 15m strike"></iframe>
+      </section>
+      <section class="chart-panel panel-frame">
+        <div class="chart-heading">
+          <div><span class="section-emblem">â˜ </span><span class="section-title" id="chartTitle">BTC / USD â€” 15 MINUTE CANDLESTICKS</span></div>
+          <div class="chart-tools">
+            <span class="feed-chip" id="candleFeedState">â— CONNECTING</span>
+            <button id="toggleCross" class="tool-button active" aria-pressed="true">CROSSHAIR</button>
+            <button id="zoomIn" class="icon-button" aria-label="Zoom in">ï¼‹</button>
+            <button id="zoomOut" class="icon-button" aria-label="Zoom out">ï¼</button>
+            <button id="fullscreen" class="tool-button">FULLSCREEN</button>
+            <button id="resetZoom" class="icon-button" title="Latest candles" aria-label="Reset to latest">âŸ²</button>
+            <button id="toggleForecast" class="tool-button active" aria-pressed="true">FORECAST</button>
+            <button id="toggleVolume" class="tool-button active" aria-pressed="true">VOLUME</button>
           </div>
-          <div id="gusto-status" class="text-xs text-gray-500 mt-1">OFF</div>
         </div>
-      </div>
-      <div class="card border-emerald-700/40">
-        <div class="widget-title"><span>🏦</span> Total Wallet <span>🤑</span></div>
-        <div class="stat-big text-emerald-300" id="wallet-total-bankroll">--</div>
-        <div class="text-xs text-gray-400 mt-1">live balance (Kalshi + Polymarket)</div>
-        <div class="mt-3 flex justify-between text-sm">
-          <span class="text-gray-400">Net P&amp;L <b id="wallet-total-pnl" class="text-gray-300">$0.00</b></span>
-          <span class="text-gray-400">📉 <b id="wallet-total-atrisk">$0.00</b> at risk</span>
+        <div class="chart-wrap" id="chartWrap">
+          <canvas id="priceChart" aria-label="Interactive candlestick chart with moving averages, forecast cone and volume"></canvas>
+          <div class="chart-tooltip" id="chartTooltip" hidden></div>
+          <div class="chart-legend">
+            <span class="legend-ema9">â” EMA 9</span><span class="legend-ema21">â” EMA 21</span><span class="legend-ema50">â” EMA 50</span>
+            <span class="legend-target">â”„ TARGET</span><span class="legend-entry">â”„ ENTRY</span><span class="legend-support">â”„ SUPPORT</span><span id="emaValues"></span>
+          </div>
+          <div class="chart-watermark">THE BLACK PEARL <small>MARKET COMMAND</small></div>
         </div>
+        <div class="chart-statusline"><span id="chartStatus">Waiting for candle streamâ€¦</span><span id="chartLastUpdated">LAST UPDATE â€”</span></div>
+      </section>
+
+      <section class="bottom-grid" aria-label="Market intelligence">
+        <article class="intel-card panel-frame">
+          <div class="card-heading"><span>01</span> MARKET INSIGHTS</div>
+          <dl class="data-list">
+            <div><dt>Trend</dt><dd id="insightTrend">â€”</dd></div>
+            <div><dt>Momentum</dt><dd id="insightMomentum">â€”</dd></div>
+            <div><dt>Volatility</dt><dd id="insightVolatility">â€”</dd></div>
+            <div><dt>Liquidity</dt><dd id="insightLiquidity">â€”</dd></div>
+          </dl>
+        </article>
+        <article class="intel-card panel-frame">
+          <div class="card-heading"><span>02</span> KEY LEVELS</div>
+          <dl class="data-list">
+            <div><dt>Resistance</dt><dd id="levelResistance">â€”</dd></div>
+            <div><dt>Strike</dt><dd id="levelStrike">â€”</dd></div>
+            <div><dt>Support</dt><dd id="levelSupport">â€”</dd></div>
+            <div><dt>Entry</dt><dd id="levelEntry">â€”</dd></div>
+          </dl>
+        </article>
+        <article class="intel-card panel-frame">
+          <div class="card-heading"><span>03</span> PREDICTION RANGE</div>
+          <dl class="data-list">
+            <div><dt>High</dt><dd id="rangeHigh">â€”</dd></div>
+            <div><dt>Low</dt><dd id="rangeLow">â€”</dd></div>
+            <div><dt>Model P(up)</dt><dd id="rangeProbability">â€”</dd></div>
+            <div><dt>Horizon</dt><dd id="rangeHorizon">15m</dd></div>
+          </dl>
+        </article>
+        <article class="intel-card panel-frame strength-card">
+          <div class="card-heading"><span>04</span> SIGNAL STRENGTH</div>
+          <div class="gauge-layout">
+            <svg class="strength-gauge" viewBox="0 0 180 112" aria-label="Signal strength gauge">
+              <path class="gauge-track" d="M18 94 A72 72 0 0 1 162 94" pathLength="100"/>
+              <path class="gauge-value" id="gaugeArc" d="M18 94 A72 72 0 0 1 162 94" pathLength="100"/>
+              <text x="90" y="79" text-anchor="middle" id="gaugePercent">â€”%</text>
+              <text x="90" y="98" text-anchor="middle" class="gauge-caption">ENGINE CONFIDENCE</text>
+            </svg>
+            <div class="gauge-verdict"><strong id="signalVerdict">AWAITING MODEL</strong><span id="signalDetail">No engine telemetry attached</span></div>
+          </div>
+        </article>
+        <article class="intel-card panel-frame">
+          <div class="card-heading"><span>05</span> FEED STATUS</div>
+          <dl class="data-list feed-list">
+            <div><dt>Spot</dt><dd id="feedSpot"><i class="feed-dot"></i> FALLBACK</dd></div>
+            <div><dt>Kalshi</dt><dd id="feedKalshi"><i class="feed-dot"></i> WAITING</dd></div>
+            <div><dt>Rocket</dt><dd id="feedRocket"><i class="feed-dot"></i> WAITING</dd></div>
+            <div><dt>Age</dt><dd id="feedAge">â€”</dd></div>
+          </dl>
+        </article>
+      </section>
+    </main>
+
+    <section class="personality-grid panel-frame" aria-label="Shark personalities">
+      <div class="chart-heading">
+        <div><span class="section-emblem">🦈</span><span class="section-title">SHARK PERSONALITIES</span></div>
+        <span class="feed-chip" id="personalityScorecard">—</span>
       </div>
+      <div class="personality-cards" id="personalityCards"><!-- 4 cards injected by JS --></div>
+    </section>
+
+    <div class="ticker-bar panel-frame">
+      <span class="ticker-icon">âš“</span>
+      <span class="ticker-title">KALSHI CHARTS &amp; MARKET COMMAND</span>
+      <span class="ticker-divider">â—†</span><span class="ticker-status" id="connectionHeadline">INITIALIZING FEEDS</span>
+      <span class="ticker-latency" id="latencyValue">PING â€”</span>
     </div>
-  </section>
 
-  <section class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
-    <div class="card">
-      <div class="widget-title"><span>🚀</span> Kalshi 15m</div>
-      <iframe src="/rocket?venue=kalshi&v=6" class="w-full" style="height:380px;border:0;border-radius:8px" title="Kalshi rocket"></iframe>
-    </div>
-    <div class="card">
-      <div class="widget-title"><span>🚀</span> Polymarket 15m</div>
-      <iframe src="/rocket?venue=polymarket&v=6" class="w-full" style="height:380px;border:0;border-radius:8px" title="Polymarket rocket"></iframe>
-    </div>
-  </section>
+    <section class="hero-metrics" aria-label="Market summary">
+      <article class="metric-card spot-card">
+        <div class="metric-label"><span id="spotName">BTC SPOT</span> <span class="live-mini" id="spotMode">â€”</span></div>
+        <div class="metric-value gold-value" id="spotPrice">$â€”</div>
+        <div class="metric-foot positive" id="spotDelta">Waiting for feed</div>
+      </article>
+      <article class="metric-card">
+        <div class="metric-label">24H HIGH</div><div class="metric-value" id="high24">$â€”</div><div class="metric-foot" id="highFoot">Awaiting statistics</div>
+      </article>
+      <article class="metric-card">
+        <div class="metric-label">24H LOW</div><div class="metric-value" id="low24">$â€”</div><div class="metric-foot" id="lowFoot">Awaiting statistics</div>
+      </article>
+      <article class="metric-card">
+        <div class="metric-label">24H VOL</div><div class="metric-value" id="volume24">â€”</div><div class="metric-foot">Underlying spot volume</div>
+      </article>
+      <article class="metric-card sentiment-card">
+        <div class="metric-label">MARKET SENTIMENT <span id="sentimentLabel">NEUTRAL</span></div>
+        <div class="sentiment-track"><span id="sentimentFill"></span></div>
+        <div class="sentiment-scale"><span>BEARISH</span><span id="sentimentValue">â€”</span><span>BULLISH</span></div>
+        <div class="metric-foot" id="sentimentFoot">Awaiting data</div>
+      </article>
+      <article class="metric-card signal-card">
+        <div class="metric-label">SIGNAL STATUS</div><div class="signal-status"><i class="status-light" id="systemLight"></i><strong id="signalStatus">CONNECTING</strong></div>
+        <div class="metric-foot" id="signalFoot">Checking market services</div>
+      </article>
+    </section>
 
+    
 
-  <section class="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
-    <div class="card">
-      <div class="flex items-center justify-between mb-1">
-        <div class="widget-title" style="margin-bottom:0"><span>📈</span> BTC Price</div>
-        <span id="feed-age" class="text-xs text-gray-500">connecting…</span>
-      </div>
-      <div class="stat-big text-green-400 font-mono" id="btc-price">--</div>
-      <div id="btc-delta" class="text-sm font-mono text-gray-400">—</div>
-      <canvas id="price-chart" height="90"></canvas>
-    </div>
-    <div class="card">
-      <div class="widget-title"><span>🎯</span> Polymarket Markets</div>
-      <div id="poly-markets" class="space-y-3"></div>
-    </div>
-    <div class="card">
-      <div class="widget-title"><span>🧿</span> Kalshi Market</div>
-      <div id="kalshi-meter"></div>
-      <div class="text-xs text-gray-500 mt-3 pt-3 border-t border-gray-800">KXBTC15M · 15-minute window</div>
-      <canvas id="prob-chart" height="70"></canvas>
-      <div class="text-xs text-gray-500 mt-1">Up-probability · <span class="text-blue-400">Kalshi</span> vs <span class="text-green-400">Polymarket 15m</span></div>
-    </div>
-  </section>
-
-  <section class="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
-    <div class="card">
-      <div class="widget-title"><span>⏱️</span> Window Countdown</div>
-      <div id="countdowns" class="space-y-1 font-mono"></div>
-    </div>
-    <div class="card">
-      <div class="widget-title"><span>🎯</span> Strike vs Price</div>
-      <div class="stat-big font-mono" id="brti">--</div>
-      <div class="text-sm text-gray-400 mt-1">Strike: <b id="strike" class="text-gray-200">--</b></div>
-    </div>
-    <div class="card">
-      <div class="widget-title"><span>⚡</span> Signals</div>
-      <ul id="signals" class="text-sm space-y-1 list-disc list-inside text-yellow-300"></ul>
-    </div>
-  </section>
-
-  <section class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
-    <div class="card">
-      <div class="widget-title"><span>🤖</span> Strategy Performance</div>
-      <table class="w-full text-sm">
-        <thead>
-          <tr class="text-gray-400 border-b border-gray-700">
-            <th class="text-left py-1">Strategy</th><th class="text-right">Net EV</th><th class="text-right">Win / Loss</th><th class="text-right">Notional</th><th class="text-right">P&amp;L</th>
-          </tr>
-        </thead>
-        <tbody id="strategy-table"></tbody>
-      </table>
-    </div>
-    <div class="card">
-      <div class="widget-title"><span>📊</span> Equity Curve</div>
-      <canvas id="equity-chart" height="180"></canvas>
-    </div>
-  </section>
-
-  <section class="card mb-6">
-    <div class="widget-title"><span>🧭</span> Strategy Guide <span class="normal-case text-gray-500 font-normal">(what each model does autonomously)</span></div>
-    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
-      <div class="p-3 rounded-lg bg-gray-900/50 border border-gray-800">
-        <div class="font-semibold text-amber-300">⚡ late_scalp</div>
-        <p class="text-gray-400 text-xs mt-1">Scalps the final seconds when the contract is near-certain (93–98%) and the window has already moved its way — sells into certainty for a small, low-risk edge.</p>
-      </div>
-      <div class="p-3 rounded-lg bg-gray-900/50 border border-gray-800">
-        <div class="font-semibold text-cyan-300">📊 market_maker</div>
-        <p class="text-gray-400 text-xs mt-1">Quotes a bid and ask around the market mid every cycle (3 levels) and earns the spread. The hedged base that keeps the bot always active.</p>
-      </div>
-      <div class="p-3 rounded-lg bg-gray-900/50 border border-gray-800">
-        <div class="font-semibold text-emerald-300">👥 crowd_follow</div>
-        <p class="text-gray-400 text-xs mt-1">In the final 5 minutes, rides a breakout when price momentum, orderbook imbalance and acceleration all confirm the same direction.</p>
-      </div>
-      <div class="p-3 rounded-lg bg-gray-900/50 border border-gray-800">
-        <div class="font-semibold text-violet-300">🎯 iv_mispricing</div>
-        <p class="text-gray-400 text-xs mt-1">Arbitrages the gap between the options-implied probability (Deribit vol) and the market price, entering only when orderflow confirms.</p>
-      </div>
-    </div>
-  </section>
-
-  <section class="card mb-6">
-    <div class="widget-title"><span>📦</span> Open Positions <span class="normal-case text-gray-500 font-normal">(live exchange data)</span></div>
-    <div id="open-positions" class="text-sm text-gray-400">--</div>
-  </section>
-
-  <section class="card mb-6">
-    <div class="widget-title"><span>🧾</span> Trade Activity <span class="normal-case text-gray-500 font-normal">(real fills)</span></div>
-    <div class="flex flex-wrap gap-2 text-sm mb-3">
-      <span class="pill bg-gray-800">Trades: <b id="total-trades">0</b></span>
-      <span class="pill bg-gray-800">Notional: <b id="total-notional">$0.00</b></span>
-      <span class="pill bg-gray-800">P&amp;L: <b id="total-pnl">$0.00</b></span>
-      <span class="pill bg-gray-800">Fees: <b id="total-fees">$0.00</b></span>
-    </div>
-    <div class="overflow-x-auto">
-      <table class="w-full text-sm">
-        <thead>
-          <tr class="text-gray-400 border-b border-gray-700">
-            <th class="text-left py-1">Time</th><th class="text-left">Venue</th><th class="text-left">Strategy</th><th class="text-left">Side</th><th class="text-right">Price</th><th class="text-right">Notional</th><th class="text-right">P&amp;L</th>
-          </tr>
-        </thead>
-        <tbody id="recent-trades"></tbody>
-      </table>
-    </div>
-  </section>
-
-  <section class="card mb-6">
-    <div class="flex items-center justify-between mb-2">
-      <div class="widget-title" style="margin-bottom:0"><span>🤖</span> AI Assistant <span class="normal-case text-gray-500 font-normal">(read-only)</span></div>
-      <button id="ask-ai" class="px-4 py-1 rounded-lg bg-blue-700 hover:bg-blue-600 text-white text-sm font-semibold">Ask</button>
-    </div>
-    <div id="ai-output" class="text-sm whitespace-pre-wrap text-gray-200">Press "Ask" for a plain-English read of what the bot is doing.</div>
-  </section>
-
-  <section class="flex justify-center gap-4 mb-6">
-    <button id="resume-btn" class="px-10 py-4 rounded-xl bg-green-700 hover:bg-green-600 text-white text-xl font-bold">▶ RESUME</button>
-    <button id="halt-btn" class="px-10 py-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xl font-bold shadow-lg shadow-red-900/50">■ HALT (KILL SWITCH)</button>
-  </section>
-
-
-  <script>
-    let chart = null;
-    let priceChart = null;
-    let probChart = null;
-    let probHist = [];
-    let rocketChart = null;
-    let rocketBaseline = null;
-    let rocketModelSeries = null;
-    let rocketStrike = null;
-    let apiKey = localStorage.getItem('btcApiKey') || 'btcmoney';
-    let name = localStorage.getItem('btcName') || '';
-    let gustoArmed = false;
-    // Monotonic win counter from the backend; when it bumps, play the "yeaaa" sound.
-    let lastSellWinSeq = null;
-    function playWinSound() {
-      try {
-        const a = new Audio('/static/yeaaa_yeaaa.mp3');
-        a.play().catch(() => {});
-      } catch (e) { /* ignore */ }
-    }
-    function apiHeaders() { return apiKey ? { 'X-API-Key': apiKey } : {}; }
-    function ensureKey() {
-      if (apiKey) return;
-      const k = prompt('Enter the dashboard API key (DASHBOARD_API_KEY):');
-      if (k) { apiKey = k.trim(); localStorage.setItem('btcApiKey', apiKey); }
-    }
-    function toast(msg) {
-      let el = document.getElementById('toast');
-      if (!el) {
-        el = document.createElement('div');
-        el.id = 'toast';
-        el.style.cssText = 'position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#1f2937;color:#fff;padding:10px 20px;border-radius:10px;border:1px solid #374151;z-index:9999;font-weight:600;box-shadow:0 10px 25px rgba(0,0,0,.5);';
-        document.body.appendChild(el);
-      }
-      el.textContent = msg;
-      el.style.display = 'block';
-      clearTimeout(el._t);
-      el._t = setTimeout(() => { el.style.display = 'none'; }, 3000);
-    }
-    function money(v) { return (v == null || isNaN(v)) ? '--' : '$' + Number(v).toFixed(2); }
-    function signedMoney(v) {
-      if (v == null || isNaN(v)) return '$0.00';
-      const n = Number(v);
-      return (n >= 0 ? '$' : '-$') + Math.abs(n).toFixed(2);
-    }
-    function pnlClass(v) { return v > 0 ? 'text-green-400' : (v < 0 ? 'text-red-400' : 'text-gray-300'); }
-    function greeting() {
-      const h = new Date().getHours();
-      const tod = h < 12 ? 'Good morning' : (h < 18 ? 'Good afternoon' : 'Good evening');
-      return '👋 ' + tod + (name ? ', ' + name : ', Trader');
-    }
-    document.getElementById('greeting').addEventListener('click', () => {
-      const n = prompt('What should I call you?', name);
-      if (n != null) { name = n.trim(); localStorage.setItem('btcName', name); document.getElementById('greeting').textContent = greeting(); }
-    });
-    function initChart() {
-      const el = document.getElementById('equity-chart');
-      if (typeof Chart === 'undefined' || !el) return;
-      const ctx = el.getContext('2d');
-      chart = new Chart(ctx, { type: 'line', data: { labels: [], datasets: [{ label: 'Equity', data: [], borderColor: '#34d399', tension: 0.2, fill: false }] }, options: { responsive: true, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: false } } } });
-    }
-    function initPriceChart() {
-      const el = document.getElementById('price-chart');
-      if (typeof Chart === 'undefined' || !el) return;
-      const ctx = el.getContext('2d');
-      priceChart = new Chart(ctx, { type: 'line', data: { labels: [], datasets: [{ label: 'BTC', data: [], borderColor: '#4ade80', tension: 0.2, fill: false, pointRadius: 0 }] }, options: { responsive: true, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: false } } } });
-    }
-    function initProbChart() {
-      const el = document.getElementById('prob-chart');
-      if (typeof Chart === 'undefined' || !el) return;
-      const ctx = el.getContext('2d');
-      probChart = new Chart(ctx, {
-        type: 'line',
-        data: {
-          labels: [],
-          datasets: [
-            { label: 'Kalshi', data: [], borderColor: '#60a5fa', tension: 0.2, fill: false, pointRadius: 0, borderWidth: 2 },
-            { label: 'Poly 15m', data: [], borderColor: '#4ade80', tension: 0.2, fill: false, pointRadius: 0, borderWidth: 1 }
-          ]
-        },
-        options: { responsive: true, plugins: { legend: { display: false } }, scales: { y: { min: 0, max: 1, ticks: { callback: v => Math.round(v * 100) + '%' } }, x: { display: false } } }
-      });
-    }
-    function toRocketData(hist) {
-      let last = -Infinity;
-      const out = [];
-      for (const e of hist) {
-        const t = Math.floor(e[0]);
-        if (t <= last) continue;
-        last = t;
-        out.push({ time: t, value: e[1] });
-      }
-      return out;
-    }
-    function initRocketChart() {
-      if (typeof LightweightCharts === 'undefined') {
-        document.getElementById('rocket-chart').innerHTML = '<div class="text-gray-500 text-sm p-6 text-center">Rocket chart unavailable — lightweight-charts CDN did not load (offline or blocked).</div>';
-        return;
-      }
-      const el = document.getElementById('rocket-chart');
-      rocketChart = LightweightCharts.createChart(el, {
-        layout: { background: { type: 'solid', color: 'transparent' }, textColor: '#64748b' },
-        grid: { vertLines: { visible: false }, horzLines: { color: 'rgba(255,255,255,0.03)' } },
-        rightPriceScale: { borderVisible: false, scaleMargins: { top: 0.2, bottom: 0.2 } },
-        timeScale: { borderVisible: false, timeVisible: true, secondsVisible: true, rightOffset: 8 },
-      });
-      rocketBaseline = rocketChart.addSeries(LightweightCharts.BaselineSeries, {
-        baseValue: { type: 'price', price: 0 },
-        topLineColor: '#00f59b', topFillColor1: 'rgba(0,245,155,0.25)', topFillColor2: 'rgba(0,245,155,0.0)',
-        bottomLineColor: '#ff3b69', bottomFillColor1: 'rgba(255,59,105,0.0)', bottomFillColor2: 'rgba(255,59,105,0.25)',
-        lineWidth: 3, lineType: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
-      });
-      rocketModelSeries = rocketChart.addSeries(LightweightCharts.LineSeries, {
-        color: 'rgba(56,189,248,0.7)', lineWidth: 2, lineStyle: LightweightCharts.LineStyle.Dashed,
-        priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
-      });
-    }
-    function updateRocketTimer() {
-      const nowSec = Math.floor(Date.now() / 1000);
-      const winEnd = (Math.floor(nowSec / 900) + 1) * 900;
-      const rem = winEnd - nowSec;
-      const m = String(Math.floor(rem / 60)).padStart(2, '0');
-      const s = String(rem % 60).padStart(2, '0');
-      const el = document.getElementById('rocket-timer');
-      el.textContent = m + ':' + s;
-      el.className = 'pill bg-gray-800 font-mono ' + (rem <= 30 ? 'text-red-400' : (rem <= 120 ? 'text-amber-400' : 'text-amber-400'));
-    }
-    function regimeMinText(rw) {
-      if (!rw) return '--';
-      const entries = Object.entries(rw).filter(e => e[1] > 0);
-      if (!entries.length) return '--';
-      const min = entries.reduce((a, b) => (a[1] < b[1] ? a : b));
-      return (min[1] * 100).toFixed(0) + '% min (' + min[0] + ')';
-    }
-    function renderGate(t) {
-      document.getElementById('gate-champion').textContent = t.champion_version_id || 'none';
-      if (t.oos_window_count != null) document.getElementById('gate-oos').textContent = t.oos_window_count;
-      const r = t.last_result || {};
-      const c = r.checks || {};
-      const badge = (p) => p === true ? '<span class="text-green-400 font-bold">PASS</span>' : (p === false ? '<span class="text-red-400 font-bold">FAIL</span>' : '<span class="text-gray-500">--</span>');
-      const evEdge = (r.challenger_net_ev != null && r.champion_net_ev != null) ? r.challenger_net_ev - r.champion_net_ev : null;
-      const cells = [
-        { k: 'Brier Calibration', v: r.challenger_brier != null ? Number(r.challenger_brier).toFixed(3) + ' vs ' + Number(r.champion_brier || 0).toFixed(3) : '--', p: c.brier },
-        { k: 'Net EV Edge', v: evEdge != null ? (evEdge >= 0 ? '+' : '') + (evEdge * 100).toFixed(0) + ' bps' : '--', p: c.net_ev },
-        { k: '3-Regime Floor', v: regimeMinText(r.regime_win_rates), p: c.regime_floor },
-        { k: '±10% Jitter', v: r.jitter_retention != null ? (r.jitter_retention * 100).toFixed(0) + '%' : '--', p: c.jitter },
-      ];
-      document.getElementById('gate-checks').innerHTML = cells.map(x =>
-        '<div class="bg-gray-900 border border-gray-800 rounded p-2"><div class="text-gray-500 mb-1">' + x.k + ' ' + badge(x.p) + '</div><div class="font-semibold text-gray-200">' + x.v + '</div></div>'
-      ).join('');
-      const verdict = document.getElementById('gate-verdict');
-      if (r.passed === true) { verdict.textContent = '✅ PROMOTED — challenger is now CHAMPION.'; verdict.className = 'text-xs text-green-400 mt-2'; }
-      else if (r.passed === false) { verdict.textContent = '❌ REJECTED — ' + ((r.reasons && r.reasons[0]) || 'gate failed'); verdict.className = 'text-xs text-red-400 mt-2'; }
-      else { verdict.textContent = 'Submit a challenger config to run the 5-gate promotion check.'; verdict.className = 'text-xs text-gray-500 mt-2'; }
-    }
-    async function pollGate() {
-      try {
-        const r = await fetch('/api/btc-15m/telemetry', { headers: apiHeaders() });
-        if (r.ok) renderGate(await r.json());
-      } catch (e) { /* ignore */ }
-    }
-    function pctBar(p, color) {
-      if (p == null || isNaN(p)) return '<div class="text-gray-500">--</div>';
-      const w = Math.max(0, Math.min(100, p * 100));
-      return '<div class="w-full bg-gray-800 rounded-full h-3"><div class="h-3 rounded-full ' + color + '" style="width:' + w + '%"></div></div>';
-    }
-    function fmtCountdown(sec) {
-      sec = Math.max(0, Math.round(sec));
-      if (sec >= 3600) {
-        const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60);
-        return h + 'h ' + m + 'm';
-      }
-      const m = Math.floor(sec / 60), s = sec % 60;
-      return m + ':' + String(s).padStart(2, '0');
-    }
-
-    function render(s) {
-      document.getElementById('greeting').textContent = greeting();
-      document.getElementById('mode-badge').textContent = s.mode === 'live' ? '🔴 LIVE 💰' : '⚪ PAPER';
-      document.getElementById('mode-badge').className = 'pill ' + (s.mode === 'live' ? 'bg-red-700 text-white' : 'bg-gray-700');
-      document.getElementById('trade-only').className = 'pill ' + (s.trade_only_keys ? 'bg-emerald-900 text-emerald-300' : 'bg-red-900 text-red-300');
-      document.getElementById('trade-only').textContent = s.trade_only_keys ? '🔐 trade-only ✓' : '⚠️ withdrawal possible';
-
-      const se = document.getElementById('engine-status');
-      if (s.kill_switch) { se.textContent = '🛑 HALTED'; se.className = 'pill bg-red-900 text-red-300'; }
-      else { se.textContent = s.mode === 'live' ? '🟢 LIVE' : '🟢 PAPER'; se.className = 'pill bg-emerald-900 text-emerald-300'; }
-
-      const os = document.getElementById('ollama-status');
-      if (os) {
-        const o = s.ollama_status || {};
-        const state = o.state || 'disabled';
-        let dot = 'ollama-disabled', label = 'OLLAMA off';
-        if (state === 'ready') { dot = 'ollama-ready'; label = 'OLLAMA ready'; }
-        else if (state === 'loading') { dot = 'ollama-loading'; label = 'OLLAMA loading…'; }
-        else if (state === 'offline') { dot = 'ollama-offline'; label = 'OLLAMA offline'; }
-        const lat = o.last_latency_ms ? ' · ' + o.last_latency_ms + 'ms' : '';
-        const v = o.last_verdict ? ' · ' + o.last_verdict : '';
-        os.innerHTML = '<span class="ollama-dot ' + dot + '"></span>🤖 ' + label + lat + v;
-        os.title = '7B gate · ' + (o.num_verdicts || 0) + ' verdicts · ' + (o.num_vetoes || 0) +
-          ' vetoes · ' + (o.num_timeouts || 0) + ' timeouts' + (o.model ? ' · ' + o.model : '');
-      }
-
-      const vb = s.wallet_balances || {};
-      document.getElementById('wallet-kalshi-balance').textContent = money(vb.kalshi);
-      document.getElementById('wallet-poly-balance').textContent = money(vb.polymarket);
-      const vs = s.venue_stats || {};
-      const k = vs.kalshi || {}, pm = vs.polymarket || {};
-      const kp = document.getElementById('wallet-kalshi-pnl');
-      kp.textContent = signedMoney(k.pnl_usd); kp.className = pnlClass(k.pnl_usd || 0);
-      const pp = document.getElementById('wallet-poly-pnl');
-      pp.textContent = signedMoney(pm.pnl_usd); pp.className = pnlClass(pm.pnl_usd || 0);
-      document.getElementById('wallet-kalshi-trades').textContent = k.trades || 0;
-      document.getElementById('wallet-poly-trades').textContent = pm.trades || 0;
-      const kw = k.wins || 0, kl = k.losses || 0, ktot = kw + kl;
-      document.getElementById('wallet-kalshi-win').textContent = (ktot > 0 ? Math.round(kw / ktot * 100) : 0) + '%';
-      document.getElementById('wallet-kalshi-loss').textContent = (ktot > 0 ? Math.round(kl / ktot * 100) : 0) + '%';
-      const pw = pm.wins || 0, pl = pm.losses || 0, ptot = pw + pl;
-      document.getElementById('wallet-poly-win').textContent = (ptot > 0 ? Math.round(pw / ptot * 100) : 0) + '%';
-      document.getElementById('wallet-poly-loss').textContent = (ptot > 0 ? Math.round(pl / ptot * 100) : 0) + '%';
-      gustoArmed = !!s.gusto_mode;
-      const gb = document.getElementById('gusto-btn');
-      const gs = document.getElementById('gusto-status');
-      if (gb) {
-        gb.textContent = gustoArmed ? 'DISARM' : 'GUSTO';
-        gb.className = gustoArmed
-          ? 'px-3 py-1 rounded bg-red-700 hover:bg-red-600 text-white text-sm font-semibold whitespace-nowrap'
-          : 'px-3 py-1 rounded bg-purple-700 hover:bg-purple-600 text-white text-sm font-semibold whitespace-nowrap';
-      }
-      if (gs) {
-        gs.textContent = gustoArmed ? '🔥 ARMED — aggressive recovery' : 'OFF';
-        gs.className = gustoArmed ? 'text-xs text-red-400 mt-1' : 'text-xs text-gray-500 mt-1';
-      }
-      const totalBal = Number(vb.kalshi || 0) + Number(vb.polymarket || 0);
-      document.getElementById('wallet-total-bankroll').textContent = money(totalBal);
-      const tp = document.getElementById('wallet-total-pnl');
-      const totalPnl = Number((s.trade_totals || {}).total_pnl_usd || 0);
-      tp.textContent = signedMoney(totalPnl); tp.className = pnlClass(totalPnl);
-      const atRisk = (s.risk && s.risk.at_risk_usd) != null
-        ? s.risk.at_risk_usd
-        : (s.open_positions || []).reduce((sum, p) => sum + (Number(p.current_value) || Number(p.yes) || 0), 0);
-      document.getElementById('wallet-total-atrisk').textContent = money(atRisk);
-
-      const btcEl = document.getElementById('btc-price');
-      const newBtc = s.btc_price;
-      btcEl.textContent = newBtc != null ? '$' + Number(newBtc).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '--';
-      const hdrEl = document.getElementById('header-btc');
-      if (hdrEl) hdrEl.textContent = newBtc != null ? '$' + Number(newBtc).toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 0 }) : '--';
-      const hist = s.price_history || [];
-      const deltaEl = document.getElementById('btc-delta');
-      if (hist.length >= 2) {
-        const cur = hist[hist.length - 1][1];
-        const refIdx = Math.max(0, hist.length - 11);
-        const ref = hist[refIdx][1];
-        const d = cur - ref;
-        const pct = ref ? (d / ref) * 100 : 0;
-        const span = hist[hist.length - 1][0] - hist[refIdx][0];
-        const perSec = span > 0 ? d / span : 0;
-        const dir = d >= 0 ? '▲' : '▼';
-        const color = d >= 0 ? 'text-green-400' : 'text-red-400';
-        deltaEl.textContent = dir + ' $' + Math.abs(d).toFixed(2) + ' (' + (d >= 0 ? '+' : '') + pct.toFixed(3) + '%) · ' + (perSec >= 0 ? '+' : '') + '$' + Math.abs(perSec).toFixed(2) + '/s';
-        deltaEl.className = 'text-sm font-mono ' + color;
-        btcEl.className = 'stat-big font-mono ' + color;
-      } else {
-        deltaEl.textContent = '—';
-      }
-      if (s.feed_updated_at) {
-        const age = Math.max(0, Math.round((Date.now() / 1000) - s.feed_updated_at));
-        document.getElementById('feed-age').textContent = '🔄 ' + age + 's ago';
-      } else { document.getElementById('feed-age').textContent = 'connecting…'; }
-      if (priceChart) {
-        const hist = s.price_history || [];
-        priceChart.data.labels = hist.map((_, i) => i);
-        priceChart.data.datasets[0].data = hist.map(e => e[1]);
-        priceChart.update();
-      }
-
-      const poly = s.polymarket_markets || {};
-      document.getElementById('poly-markets').innerHTML = ['15m'].map(tf => {
-        const m = poly[tf];
-        if (!m) return '<div><div class="text-xs text-gray-400 mb-1">' + tf + ' window</div>' + pctBar(null, '') + '</div>';
-        const up = (m.prob_up ?? m.up ?? 0) * 100;
-        return '<div><div class="flex justify-between text-xs text-gray-400 mb-1"><span>' + tf + ' Up</span><span class="text-green-400">▲ ' + up.toFixed(0) + '%</span></div>' + pctBar(m.prob_up ?? m.up, 'bg-green-500') + '<div class="text-xs text-gray-500 mt-1">Down ' + (100 - up).toFixed(0) + '%</div></div>';
-      }).join('') || '<div class="text-gray-500">No Polymarket data</div>';
-
-      const kal = s.kalshi_market || {};
-      const yes = kal.prob_up != null ? kal.prob_up * 100 : null;
-      document.getElementById('kalshi-meter').innerHTML = '<div class="flex justify-between text-xs text-gray-400 mb-1"><span>Yes</span><span class="text-green-400">' + (yes != null ? yes.toFixed(0) + '%' : '--') + '</span></div>' + pctBar(kal.prob_up, 'bg-blue-500') + '<div class="text-xs text-gray-500 mt-1">No ' + (yes != null ? (100 - yes).toFixed(0) : '--') + '%</div>';
-
-      if (probChart) {
-        const now = Date.now() / 1000;
-        const poly15 = (s.polymarket_markets || {})['15m'];
-        const pu = poly15 ? (poly15.prob_up ?? poly15.up ?? null) : null;
-        const ku = kal.prob_up ?? null;
-        probHist.push({ k: ku, p: pu });
-        if (probHist.length > 120) probHist = probHist.slice(-120);
-        probChart.data.labels = probHist.map((_, i) => i);
-        probChart.data.datasets[0].data = probHist.map(h => h.k);
-        probChart.data.datasets[1].data = probHist.map(h => h.p);
-        probChart.update();
-      }
-
-      if (rocketBaseline) {
-        const hist = s.price_history || [];
-        const data = toRocketData(hist);
-        const strike = s.open_strike != null ? s.open_strike : (hist.length ? hist[hist.length - 1][1] : null);
-        if (data.length) {
-          if (strike != null && strike !== rocketStrike) {
-            rocketStrike = strike;
-            rocketBaseline.applyOptions({ baseValue: { type: 'price', price: strike } });
-            document.getElementById('rocket-strike').textContent = '$' + Number(strike).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-          }
-          rocketBaseline.setData(data);
-          const probUp = s.kalshi_market && s.kalshi_market.prob_up;
-          if (probUp != null && strike != null) {
-            const fair = strike + (probUp - 0.5) * 120;
-            rocketModelSeries.setData(data.map(d => ({ time: d.time, value: fair })));
-            document.getElementById('rocket-prob').textContent = (probUp * 100).toFixed(0) + '%';
-          }
-          const lastPrice = hist[hist.length - 1][1];
-          const dist = strike != null ? lastPrice - strike : 0;
-          const dEl = document.getElementById('rocket-delta');
-          dEl.textContent = (dist >= 0 ? '▲ UP ' : '▼ DOWN ') + (dist >= 0 ? '+' : '-') + '$' + Math.abs(dist).toFixed(2);
-          dEl.style.color = dist >= 0 ? '#00f59b' : '#ff3b69';
-        }
-        updateRocketTimer();
-      }
-
-      const cd = s.window_countdowns || {};
-      const winTotals = { '5m': 300, '15m': 900, '1d': 86400 };
-      document.getElementById('countdowns').innerHTML = Object.keys(cd).map(k => {
-        const total = winTotals[k] || 300;
-        const remaining = cd[k];
-        const elapsed = Math.max(0, Math.min(1, 1 - remaining / total));
-        return '<div class="mb-2"><div class="flex justify-between text-xs text-gray-400 mb-1"><span>' + k + '</span><b class="text-gray-200">' + fmtCountdown(remaining) + '</b></div><div class="w-full bg-gray-800 rounded-full h-2"><div class="h-2 rounded-full ' + (elapsed > 0.8 ? 'bg-red-500' : 'bg-yellow-500') + '" style="width:' + (elapsed * 100) + '%"></div></div></div>';
-      }).join('') || '<div class="text-gray-500">--</div>';
-
-      document.getElementById('brti').textContent = s.brti_60s != null ? '$' + Number(s.brti_60s).toFixed(2) : '--';
-      document.getElementById('strike').textContent = s.open_strike != null ? '$' + Number(s.open_strike).toFixed(2) : '--';
-      document.getElementById('signals').innerHTML = (s.signals || []).map(x => '<li>' + x + '</li>').join('') || '<li class="text-gray-500">Waiting for a setup…</li>';
-
-
-      document.getElementById('strategy-table').innerHTML = Object.entries(s.strategy_metrics || {}).map(([nm, m]) => {
-        const p = m.pnl_usd ?? 0;
-        const w = m.wins ?? 0, l = m.losses ?? 0, tot = w + l;
-        const wp = tot > 0 ? Math.round(w / tot * 100) : 0;
-        const lp = tot > 0 ? Math.round(l / tot * 100) : 0;
-        return '<tr class="border-b border-gray-800"><td class="py-1">' + nm + '</td><td class="text-right">' + (m.net_ev ?? 0).toFixed(4) + '</td><td class="text-right"><span class="text-green-400">' + wp + '%</span> <span class="text-gray-500">/</span> <span class="text-red-400">' + lp + '%</span></td><td class="text-right">$' + (m.notional_usd ?? 0).toFixed(2) + '</td><td class="text-right ' + pnlClass(p) + '">' + signedMoney(p) + '</td></tr>';
-      }).join('') || '<tr><td colspan="5" class="text-gray-500">--</td></tr>';
-
-      const tt = s.trade_totals || {};
-      document.getElementById('total-trades').textContent = tt.total_trades ?? 0;
-      document.getElementById('total-notional').textContent = money(tt.total_notional_usd);
-      const tpn = document.getElementById('total-pnl');
-      tpn.textContent = signedMoney(tt.total_pnl_usd); tpn.className = pnlClass(tt.total_pnl_usd || 0);
-      document.getElementById('total-fees').textContent = money(tt.total_fees_usd);
-
-      const positions = s.open_positions || [];
-      document.getElementById('open-positions').innerHTML = positions.length ? positions.map(p => {
-        const ven = p.venue || '';
-        const title = p.title || p.ticker || '';
-        const size = p.size ?? p.yes ?? 0;
-        const pnl = p.floating_pnl ?? p.unrealized_pnl ?? 0;
-        const val = p.current_value ?? ((p.avg_price != null && size) ? p.avg_price * size : 0);
-        return '<div class="flex justify-between py-1 border-b border-gray-800"><span>' + ven + ' · ' + title + (p.outcome ? ' <span class="text-gray-500">' + p.outcome + '</span>' : '') + '</span><span class="text-right">' + (size != null ? Number(size).toFixed(2) + ' ct · ' : '') + money(val) + ' <span class="' + pnlClass(pnl) + '">' + signedMoney(pnl) + '</span></span></div>';
-      }).join('') : '<div class="text-gray-500">No open positions.</div>';
-
-      document.getElementById('recent-trades').innerHTML = (s.recent_trades || []).slice().reverse().slice(0, 25).map(t => {
-        const p = t.pnl ?? 0;
-        const when = t.ts ? new Date(t.ts * 1000).toLocaleTimeString() : '--';
-        const ven = (t.venue || '') + (t.tf ? ' ' + (t.tf / 60) + 'm' : '');
-        return '<tr class="border-b border-gray-800"><td class="py-1 text-gray-500">' + when + '</td><td class="text-gray-400">' + ven + '</td><td>' + (t.strategy || '') + '</td><td>' + (t.action || '') + ' ' + (t.side || '') + '</td><td class="text-right">' + (t.price ?? 0).toFixed(3) + '</td><td class="text-right">$' + (t.notional ?? 0).toFixed(2) + '</td><td class="text-right ' + pnlClass(p) + '">' + signedMoney(p) + '</td></tr>';
-      }).join('') || '<tr><td colspan="7" class="text-gray-500 py-2">No trades settled yet — waiting for a window to close.</td></tr>';
-
-      if (chart) {
-        const eq = s.equity_curve || [];
-        chart.data.labels = eq.map((_, i) => i);
-        chart.data.datasets[0].data = eq.map(e => e[1]);
-        chart.update();
-      }
-      document.getElementById('halt-btn').className = s.kill_switch
-        ? 'px-10 py-4 rounded-xl bg-red-900 text-white text-xl font-bold ring-2 ring-red-500'
-        : 'px-10 py-4 rounded-xl bg-red-700 hover:bg-red-600 text-white text-xl font-bold shadow-lg shadow-red-900/50';
-    }
-
-    async function poll() {
-      try {
-        const rs = await Promise.all([
-          fetch('/api/metrics', { headers: apiHeaders() }),
-          fetch('/api/overview', { headers: apiHeaders() }),
-          fetch('/api/status', { headers: apiHeaders() }),
-        ]);
-        // A stale/wrong cached API key returns 401; re-prompt instead of showing
-        // a silently-empty dashboard.
-        if (rs.some(r => r.status === 401)) {
-          localStorage.removeItem('btcApiKey');
-          apiKey = '';
-          const k = prompt('Dashboard API key rejected. Enter DASHBOARD_API_KEY:');
-          if (k) { apiKey = k.trim(); localStorage.setItem('btcApiKey', apiKey); }
-          return;
-        }
-        const [m, o, st] = await Promise.all(rs.map(r => r.json()));
-        // Play the celebration sound when the backend bumps the profitable-sell
-        // counter (fires once per win; the counter is monotonic).
-        const seq = (m && m.sell_win_seq) || 0;
-        if (lastSellWinSeq === null) {
-          lastSellWinSeq = seq;
-        } else if (seq > lastSellWinSeq) {
-          lastSellWinSeq = seq;
-          playWinSound();
-        }
-        render(Object.assign({}, m, o, st));
-      } catch (e) { /* ignore */ }
-    }
-
-    document.getElementById('halt-btn').addEventListener('click', async () => {
-      ensureKey();
-      const r = await fetch('/api/halt', { method: 'POST', headers: apiHeaders() });
-      const d = await r.json().catch(() => ({}));
-      toast(d.message || '🛑 Kill switch engaged');
-      poll();
-    });
-    document.getElementById('resume-btn').addEventListener('click', async () => {
-      ensureKey();
-      const r = await fetch('/api/start', { method: 'POST', headers: apiHeaders() });
-      const d = await r.json().catch(() => ({}));
-      toast(d.message || '▶ Engine resumed');
-      poll();
-    });
-    document.getElementById('gusto-btn').addEventListener('click', async () => {
-      ensureKey();
-      const arming = !gustoArmed;
-      const keyword = arming ? (document.getElementById('gusto-keyword').value || '').trim() : '';
-      try {
-        const r = await fetch('/api/gusto-mode', {
-          method: 'POST',
-          headers: { ...apiHeaders(), 'Content-Type': 'application/json' },
-          body: JSON.stringify({ enabled: arming, keyword }),
-        });
-        const d = await r.json().catch(() => ({}));
-        if (r.status === 403) { toast(d.detail || '❌ Wrong keyword'); return; }
-        gustoArmed = !!d.gusto_mode;
-        toast(arming ? '🔥 GUSTO armed' : 'Gusto disarmed');
-        document.getElementById('gusto-keyword').value = '';
-        poll();
-      } catch (e) { toast('Gusto toggle failed'); }
-    });
-    document.getElementById('ask-ai').addEventListener('click', async () => {
-      ensureKey();
-      const out = document.getElementById('ai-output');
-      out.textContent = 'Thinking…';
-      try {
-        const r = await fetch('/api/assistant', { method: 'POST', headers: apiHeaders() });
-        const d = await r.json();
-        out.textContent = d.text;
-      } catch (e) { out.textContent = 'The AI assistant is unavailable right now.'; }
-    });
-
-    async function loadOllamaModels() {
-      try {
-        const r = await fetch('/api/ollama/models', { headers: apiHeaders() });
-        if (r.status === 401) return;
-        const d = await r.json();
-        const sel = document.getElementById('ollama-model-select');
-        if (!sel) return;
-        const current = d.current || '';
-        sel.innerHTML = (d.models || []).map(m =>
-          '<option value="' + m.name + '"' + (m.name === current ? ' selected' : '') + '>' + m.name + ' (' + m.size_gb + 'GB)</option>'
-        ).join('') || '<option value="">(no models)</option>';
-      } catch (e) { /* ignore */ }
-    }
-
-    document.getElementById('ollama-switch-btn').addEventListener('click', async () => {
-      ensureKey();
-      const model = document.getElementById('ollama-model-select').value;
-      if (!model) return;
-      try {
-        const r = await fetch('/api/ollama/switch', {
-          method: 'POST',
-          headers: { ...apiHeaders(), 'Content-Type': 'application/json' },
-          body: JSON.stringify({ model }),
-        });
-        const d = await r.json();
-        toast(d.ok ? '🔄 Switching to ' + model + '…' : (d.error || 'Switch failed'));
-      } catch (e) { toast('Switch failed'); }
-    });
-
-    ensureKey();
-    initChart();
-    initPriceChart();
-    initProbChart();
-    loadOllamaModels();
-    poll();
-    setInterval(poll, 1000);
-    setInterval(loadOllamaModels, 30000);
-  </script>
-
-  <script src="/static/js/opsWidget.js"></script>
-  <script>OpsWidget.mount(document.getElementById('ops-deck'), {});</script>
-
+    <footer class="footer"><span>THE BLACK PEARL TRADING TERMINAL</span><span class="footer-motto">SAIL SMART <b>â€¢</b> TRADE STRONG</span><span id="footerMode">CONNECTING</span></footer>
+  </div>
+  <script type="module" src="/static/js/app.js"></script>
+</body>
 </html>
-

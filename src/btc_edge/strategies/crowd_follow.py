@@ -56,3 +56,40 @@ class CrowdFollowStrategy(Strategy):
             ev_estimate=ctx.prob_estimate - ctx.best_ask,
             rule_snapshot=snapshot,
         )]
+
+
+class CrowdFadeStrategy(CrowdFollowStrategy):
+    """crowd_fade — the exact inverse of crowd_follow, shadow-only.
+
+    crowd_follow ran 0W/42L (-$84) in shadow because buying the popular/retail side in
+    the final 5 minutes is anti-predictive. crowd_fade flips the signal side
+    (up <-> down) and re-prices to the faded contract's own ask, so the shadow engine
+    can track whether FADING that retail flow is profitable — without ever routing it
+    to live capital (``shadow_only=True``).
+    """
+
+    name = "crowd_fade"
+
+    def evaluate(self, ctx: MarketContext) -> list[StrategyDecision]:
+        snapshot = self.rule.snapshot(ctx.features())
+        if not snapshot["result"]:
+            return []
+        follow_side = "up" if ctx.window_delta_pct > 0 else "down"
+        side = "down" if follow_side == "up" else "up"
+        # Price to the faded contract's own ask: YES ask for "up", NO ask (1 - YES bid)
+        # for "down". Prob mirrors the held side.
+        price = ctx.best_ask if side == "up" else (1.0 - ctx.best_bid)
+        prob_for_side = ctx.prob_estimate if side == "up" else (1.0 - ctx.prob_estimate)
+        return [StrategyDecision(
+            strategy=self.name,
+            side=side,
+            action="buy",
+            price=price,
+            size=5.0,
+            order_type="taker",
+            reason="fade retail crowd (inverted)",
+            prob_estimate=prob_for_side,
+            ev_estimate=prob_for_side - price,
+            rule_snapshot=snapshot,
+            shadow_only=True,
+        )]

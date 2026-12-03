@@ -1,0 +1,176 @@
+"""Whale Shark execution adapter — the HARD paper-mode guard (Option 2).
+
+This adapter WRAPS the shared :meth:`KalshiClient.place_order` (confirmed pure
+transport: it only mutates its own instance cache + the Kalshi HTTP endpoint and
+writes to NO shared bot DB) while completely BYPASSING ``execution/router.py``.
+
+The paper guard is physical, not cosmetic:
+
+* While ``paper_mode=True`` OR ``lane_status != LIVE``, :meth:`submit` returns a
+  simulated paper fill and the wrapped ``place_order`` is NEVER awaited.
+* :meth:`_live_submit` is the ONLY method that can call Kalshi. It re-checks the
+  guard with an explicit ``raise RuntimeError`` (NOT ``assert`` — so ``python -O``
+  can never strip the tripwire).
+* ``kalshi_client`` may be ``None`` while ``paper_mode=True``; a live submit then
+  fails closed with a clear error instead of a ``NoneType`` crash.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import Any
+
+from btc_edge.lanes.whale_shark.config import WhaleSharkConfig
+from btc_edge.lanes.whale_shark.labels import log_prefix
+from btc_edge.lanes.whale_shark.ledger import WhaleSharkLedger
+from btc_edge.lanes.whale_shark.paper_fill_simulator import (
+    PaperFill,
+    PaperFillSimulator,
+)
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(slots=True)
+class WhaleSharkOrder:
+    ticker: str
+    asset: str
+    side: str  # yes | no
+    contracts: int
+    limit_price_cents: int
+    post_only: bool = True
+    edge_name: str = ""
+    book_snapshot: dict[str, Any] | None = None
+
+
+class LiveExecutionBlocked(RuntimeError):
+    """Raised when a live submit is attempted while the lane is not LIVE+real."""
+
+
+class WhaleSharkExecutionAdapter:
+    """Routes a Whale Shark order to paper simulation or (only when LIVE) Kalshi."""
+
+    def __init__(
+        self,
+        config: WhaleSharkConfig,
+        *,
+        ledger: WhaleSharkLedger | None = None,
+        kalshi_client: Any | None = None,
+    ) -> None:
+        self.config = config
+        self.ledger = ledger or WhaleSharkLedger()
+        # May be None while paper_mode=True — live submit fails closed if so.
+        self.kalshi_client = kalshi_client
+        self.paper_sim = PaperFillSimulator(config)
+
+    async def submit(self, order: WhaleSharkOrder) -> dict[str, Any]:
+        """Submit one order. Blocks live placement unless LIVE AND not paper."""
+        if not self.config.live_execution_allowed:
+            return await self._paper_submit(order, reason="paper_guard")
+        return await self._live_submit(order)
+
+    async def _paper_submit(self, order: WhaleSharkOrder, *, reason: str) -> dict[str, Any]:
+        fill: PaperFill = self.paper_sim.simulate(
+            side=order.side,
+            contracts=order.contracts,
+            limit_price_cents=order.limit_price_cents,
+            book_snapshot=order.book_snapshot or {},
+            post_only=order.post_only,
+        )
+        fill_id = -1
+        if fill.status == "filled":
+            fill_id = self.ledger.record_fill(
+                ticker=order.ticker,
+                asset=order.asset,
+                side=order.side,
+                contracts=fill.filled_contracts,
+                entry_price_cents=fill.fill_price_cents,
+                fee_cents=fill.fee_cents,
+                is_paper=True,
+                edge_name=order.edge_name,
+                order_id=f"paper-{reason}",
+            )
+        logger.info(
+            "%s paper fill: %s %s %sx @ %sc (fee %sc) status=%s",
+            log_prefix(self.config.lane_status, self.config.paper_mode),
+            order.ticker,
+            order.side,
+            fill.filled_contracts,
+            fill.fill_price_cents,
+            fill.fee_cents,
+            fill.status,
+        )
+        return {
+            "mode": "paper",
+            "is_paper": True,
+            "status": fill.status,
+            "filled_contracts": fill.filled_contracts,
+            "fill_price_cents": fill.fill_price_cents,
+            "fee_cents": fill.fee_cents,
+            "ledger_id": fill_id,
+            "reason": reason,
+        }
+
+    async def _live_submit(self, order: WhaleSharkOrder) -> dict[str, Any]:
+        # DEFENSE-IN-DEPTH TRIPWIRE. Explicit raise (not assert) so -O keeps it.
+        if self.config.paper_mode or not self.config.lane_status.is_live:
+            raise LiveExecutionBlocked(
+                "Whale Shark live submit blocked: "
+                f"lane_status={self.config.lane_status.value} paper_mode={self.config.paper_mode}"
+            )
+        if self.kalshi_client is None:
+            raise LiveExecutionBlocked(
+                "Whale Shark live submit blocked: no kalshi_client bound"
+            )
+        resp = await self.kalshi_client.place_order(
+            ticker=order.ticker,
+            side=order.side,
+            action="buy",
+            count=int(order.contracts),
+            price=order.limit_price_cents / 100.0,
+            order_type="limit",
+            post_only=order.post_only,
+            lane="whale_shark",
+        )
+        acked = (resp.get("order") or resp) if isinstance(resp, dict) else {}
+        order_id = str(acked.get("order_id") or "")
+        filled = int(acked.get("filled_count") or acked.get("filled_contracts") or 0)
+        fill_id = -1
+        if filled > 0:
+            fill_id = self.ledger.record_fill(
+                ticker=order.ticker,
+                asset=order.asset,
+                side=order.side,
+                contracts=filled,
+                entry_price_cents=order.limit_price_cents,
+                fee_cents=0,
+                is_paper=False,
+                edge_name=order.edge_name,
+                order_id=order_id,
+            )
+        logger.info(
+            "%s LIVE fill: %s %s %sx status=%s order_id=%s",
+            log_prefix(self.config.lane_status, self.config.paper_mode),
+            order.ticker,
+            order.side,
+            filled,
+            acked.get("status"),
+            order_id,
+        )
+        return {
+            "mode": "live",
+            "is_paper": False,
+            "status": str(acked.get("status") or ""),
+            "filled_contracts": filled,
+            "order_id": order_id,
+            "ledger_id": fill_id,
+        }
+
+
+__all__ = [
+    "LiveExecutionBlocked",
+    "WhaleSharkExecutionAdapter",
+    "WhaleSharkOrder",
+]
+

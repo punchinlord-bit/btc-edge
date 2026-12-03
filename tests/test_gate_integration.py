@@ -55,15 +55,15 @@ def test_record_and_gate_records_window_and_learns():
     assert ens.logreg.fitted is True
 
 
-def test_record_and_gate_gates_after_champion_exists():
+def test_record_and_gate_records_without_gate_scorecard():
     loop, registry = _make_loop()
     loop._last_registry_save = time.time()
     ens = ProbabilityEnsemble()
 
-    # Fit the ensemble once so champion weights exist before gating.
+    # Fit the ensemble once so it already carries learned history.
     ens.update(_features(), 1.0, 900)
 
-    # Seed enough windows so the gate has OOS data (regime floor requires all 3).
+    # Seed enough resolved windows into the OOS ledger.
     for i in range(10):
         regime = ("chop", "trend", "spike")[i % 3]
         x1 = 1.0 if i % 2 == 0 else -1.0
@@ -80,9 +80,9 @@ def test_record_and_gate_gates_after_champion_exists():
 
     loop._record_and_gate(ens, 900, "kalshi", _features(), 1.0, 90000.0, 90100.0)
 
-    # A window was still recorded regardless of the gate verdict.
+    # A window was still recorded regardless of the (now direct) learning path.
     assert len(registry.windows) == 11
     assert ens.logreg.fitted is True
-    # The gate produced a scorecard (sample_floor will be False at only 11 windows,
-    # which allows warmup learning — but the scorecard must be populated).
-    assert "checks" in registry.last_result
+    # The trading loop performs direct online learning (no champion/challenger
+    # gate), so no scorecard is emitted from this code path.
+    assert registry.last_result == {}

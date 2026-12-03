@@ -1,0 +1,98 @@
+"""Verification (b): paper_mode=True PHYSICALLY blocks live Kalshi order calls."""
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from btc_edge.lanes.whale_shark.config import WhaleSharkConfig
+from btc_edge.lanes.whale_shark.execution_adapter import (
+    LiveExecutionBlocked,
+    WhaleSharkExecutionAdapter,
+    WhaleSharkOrder,
+)
+from btc_edge.lanes.whale_shark.lane_status import LaneStatus
+from btc_edge.lanes.whale_shark.ledger import WhaleSharkLedger
+
+
+class _ExplodingKalshiClient:
+    """Any call to place_order means the paper guard FAILED — blow up loudly."""
+
+    def __init__(self) -> None:
+        self.called = False
+
+    async def place_order(self, **kwargs):  # noqa: ANN003
+        self.called = True
+        raise AssertionError("LIVE place_order was reached under paper mode!")
+
+
+def _adapter(tmp_path, *, lane_status, paper_mode, client):
+    cfg = WhaleSharkConfig(lane_status=lane_status, paper_mode=paper_mode)
+    ledger = WhaleSharkLedger(path=tmp_path / "ws_ledger.db")
+    return WhaleSharkExecutionAdapter(cfg, ledger=ledger, kalshi_client=client)
+
+
+def _order():
+    return WhaleSharkOrder(
+        ticker="KXBTC15M-TEST", asset="BTC", side="yes", contracts=3,
+        limit_price_cents=55, post_only=True,
+        book_snapshot={"best_bid": 54, "best_ask": 60},
+    )
+
+
+def test_paper_mode_blocks_live_and_records_paper(tmp_path):
+    client = _ExplodingKalshiClient()
+    adapter = _adapter(tmp_path, lane_status=LaneStatus.UNDER_DEVELOPMENT, paper_mode=True, client=client)
+    res = asyncio.run(adapter.submit(_order()))
+    assert client.called is False, "paper mode must NEVER reach the live client"
+    assert res["is_paper"] is True
+    assert res["mode"] == "paper"
+    # And a paper row was recorded (is_paper tagged).
+    assert adapter.ledger.paper_stats()["n"] == 1
+    assert adapter.ledger.live_stats()["n"] == 0
+
+
+def test_lane_status_not_live_blocks_even_if_paper_false(tmp_path):
+    """Both conditions required: paper_mode=False but PAPER_TESTING still blocks live."""
+    client = _ExplodingKalshiClient()
+    adapter = _adapter(tmp_path, lane_status=LaneStatus.PAPER_TESTING, paper_mode=False, client=client)
+    res = asyncio.run(adapter.submit(_order()))
+    assert client.called is False
+    assert res["is_paper"] is True
+
+
+def test_live_submit_tripwire_raises_under_paper(tmp_path):
+    """Directly calling _live_submit under paper mode raises (not a silent pass)."""
+    client = _ExplodingKalshiClient()
+    adapter = _adapter(tmp_path, lane_status=LaneStatus.UNDER_DEVELOPMENT, paper_mode=True, client=client)
+    with pytest.raises(LiveExecutionBlocked):
+        asyncio.run(adapter._live_submit(_order()))
+    assert client.called is False
+
+
+def test_live_submit_without_client_fails_closed(tmp_path):
+    """kalshi_client=None is allowed in paper mode; a live submit fails closed."""
+    cfg = WhaleSharkConfig(lane_status=LaneStatus.LIVE, paper_mode=False)
+    ledger = WhaleSharkLedger(path=tmp_path / "ws_ledger.db")
+    adapter = WhaleSharkExecutionAdapter(cfg, ledger=ledger, kalshi_client=None)
+    with pytest.raises(LiveExecutionBlocked):
+        asyncio.run(adapter._live_submit(_order()))
+
+
+def test_live_path_reachable_only_when_live_and_not_paper(tmp_path):
+    """Sanity: with LIVE + paper_mode=False + a real-ish client, live path is taken."""
+    calls = {}
+
+    class _OkClient:
+        async def place_order(self, **kwargs):  # noqa: ANN003
+            calls.update(kwargs)
+            return {"order": {"order_id": "ok-1", "status": "executed", "filled_count": 3}}
+
+    cfg = WhaleSharkConfig(lane_status=LaneStatus.LIVE, paper_mode=False)
+    ledger = WhaleSharkLedger(path=tmp_path / "ws_ledger.db")
+    adapter = WhaleSharkExecutionAdapter(cfg, ledger=ledger, kalshi_client=_OkClient())
+    res = asyncio.run(adapter.submit(_order()))
+    assert res["is_paper"] is False
+    assert res["mode"] == "live"
+    assert calls.get("lane") == "whale_shark"
+    assert adapter.ledger.live_stats()["n"] == 1

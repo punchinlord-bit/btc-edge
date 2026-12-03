@@ -24,6 +24,8 @@ htmlcov/
 data/raw/
 data/historical/
 data/archive/
+# 🐬 DOLPH 🐬 state (SQLite WAL + storage_state.json session tokens — sensitive)
+data/dolph/
 data/*.db
 data/*.db-shm
 data/*.db-wal
@@ -43,4 +45,40 @@ Thumbs.db
 # Runtime logs (server output, never committed)
 *.log
 server_*.txt
+
+# Secrets (never commit — VPS/relay credentials)
+*.env.remote
+deploy/**/.env*
+
+# Local databases + backups + logs + caches (production data / regenerated)
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+*.db.bak*
+*.jsonl
+backups/
+logs/
+data/cache/
+_handoff_ref/
+src/btc_edge/web_backup_*/
+
+# Runtime error dumps
+hc_out.txt
+hc_err.txt
+telemetry_out.txt
+telemetry_err.txt
+
+# Ad-hoc root screenshots (web static assets are tracked separately)
+BLACK_PEARL_*_SCREENSHOT.png
+
+# Backups + runtime state + generated tuning snapshots (never commit)
+*.bak
+*.pid
+data/calibration_history/
+data/tuning_snapshots/
+data/fee_schedule.*
+
+
 

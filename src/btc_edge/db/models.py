@@ -238,6 +238,12 @@ class WindowOutcome(Base):
     poly_strike: Mapped[float | None] = mapped_column(Float, nullable=True)
     poly_close: Mapped[float | None] = mapped_column(Float, nullable=True)
     poly_outcome: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    eth_strike: Mapped[float | None] = mapped_column(Float, nullable=True)
+    eth_close: Mapped[float | None] = mapped_column(Float, nullable=True)
+    eth_outcome: Mapped[str | None] = mapped_column(String(8), nullable=True)  # up | down
+    sol_strike: Mapped[float | None] = mapped_column(Float, nullable=True)
+    sol_close: Mapped[float | None] = mapped_column(Float, nullable=True)
+    sol_outcome: Mapped[str | None] = mapped_column(String(8), nullable=True)  # up | down
     model_prob_up: Mapped[float | None] = mapped_column(Float, nullable=True)
     brier_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     regime: Mapped[str] = mapped_column(String(8), default="trend")

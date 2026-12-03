@@ -1,7 +1,7 @@
 """The swarm "Brain": 20-agent dynamic-shrinkage consensus."""
 from btc_edge.brain.swarm import (
-    ARCHETYPES,
     AGENTS_PER_ARCHETYPE,
+    ARCHETYPES,
     FEATURES,
     NUM_AGENTS,
     NUM_FEATURES,

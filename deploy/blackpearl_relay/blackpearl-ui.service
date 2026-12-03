@@ -1,0 +1,21 @@
+[Unit]
+Description=Black Pearl Telegram Mini App Relay (headless display server)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=blackpearl
+Group=blackpearl
+WorkingDirectory=/opt/blackpearl_relay
+EnvironmentFile=/opt/blackpearl_relay/.env
+ExecStart=/opt/blackpearl_relay/venv/bin/uvicorn server:app --host 127.0.0.1 --port 8080 --no-access-log
+Restart=always
+RestartSec=3
+# Security hardening: read-only filesystem, no new privileges.
+ProtectSystem=full
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

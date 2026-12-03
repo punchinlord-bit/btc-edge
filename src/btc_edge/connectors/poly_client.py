@@ -433,7 +433,6 @@ class PolymarketUSClient:
 
         up_price: float | None = None
         down_price: float | None = None
-        token_ids: list[str] = []
         condition_id = ""
         outcomes: list[str] = []
         end_date = ""
@@ -441,7 +440,6 @@ class PolymarketUSClient:
         question = ""
         if resolution is not None:
             condition_id = resolution.condition_id
-            token_ids = resolution.token_ids
             outcomes = resolution.outcomes
             end_date = resolution.end_date
             reference_source = resolution.resolution_source

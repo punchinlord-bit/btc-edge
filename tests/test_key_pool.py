@@ -32,6 +32,7 @@ def test_cooldown_expires():
 
 
 def test_from_env_comma_separated(monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)  # isolate from a real .env key
     monkeypatch.setenv("DEEPSEEK_API_KEYS", "sk-a, sk-b,sk-c")
     pool = KeyPoolManager.from_env("DEEPSEEK")
     assert pool.keys == ["sk-a", "sk-b", "sk-c"]
@@ -54,6 +55,7 @@ def test_from_env_single_fallback(monkeypatch):
 
 
 def test_from_env_deduplicates(monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)  # isolate from a real .env key
     monkeypatch.setenv("DEEPSEEK_API_KEYS", "x, y")
     monkeypatch.setenv("DEEPSEEK_API_KEY_1", "x")  # duplicate of "x"
     pool = KeyPoolManager.from_env("DEEPSEEK")

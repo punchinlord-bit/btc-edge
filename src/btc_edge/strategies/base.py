@@ -78,6 +78,9 @@ class StrategyDecision:
     # close against the window outcome as if it were a fresh short.
     entry_price: float | None = None
     entry_fee: float = 0.0
+    # Shadow-only: the decision is evaluated + logged for learning (e.g. crowd_fade)
+    # but must NEVER be routed to a live exchange order.
+    shadow_only: bool = False
 
 
 class Strategy(ABC):

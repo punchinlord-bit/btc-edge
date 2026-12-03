@@ -86,6 +86,13 @@ class MomentumBreakStrategy(Strategy):
         side = "up" if ctx.brti_lead > 0 else "down"
         p = ctx.prob_estimate
         prob_for_side = p if side == "up" else (1.0 - p)
+        # Directional consensus guard: the BRTI lead and the (calibrated) model
+        # probability must AGREE on the side. A lead that says "down" while the model
+        # says "up" is a conflicting signal (the lead has been systematically inverted
+        # in live trading) — skip instead of buying the wrong side.
+        model_side = "up" if p >= 0.5 else "down"
+        if model_side != side:
+            return []
         price = ctx.best_ask if side == "up" else (1.0 - ctx.best_bid)
         edge = prob_for_side - price
         if edge < self.min_edge:

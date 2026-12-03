@@ -9,13 +9,26 @@ trading:
   polymarket_exposure_pct: 20.0  # total Polymarket open notional cap, % of live balance (frugal: PM never drunk-bets the bankroll)
   polymarket_max_contract_price: 0.60  # Polymarket hard price ceiling (60c): only enter cheap, never 70-90c
   min_ev_threshold: 0.02        # minimum expected-value edge (net of fees) before firing
+  min_net_edge: 0.045          # SINGLE SOURCE OF TRUTH for the fee-adjusted net-edge floor
+                               # (read by both risk_gate.py and gating.py; the aggressiveness
+                               # preset can still lower it, e.g. aggressive -> 0.015)
   chase_guard_pct: 0.1          # don't buy a side that already moved >0.1% this window (anti-chase)
+  longshot_guard_pct: 0.15      # never buy the FAR side once BTC ran >0.15% (~$115) the other way (blocks last-second lottery tickets)
   entry_warmup_seconds: 90.0    # hard entry block: stay flat for the first 90s of a window
   take_profit_pct: 85.0         # auto-sell a position once it's up 85% (then re-enter if edge remains)
   certainty_all_in_pct: 50.0    # near-certain all-in: when the late-scalp fires at 93-97c with the
                                 # model >=97% confident, size up to this % of the live balance
                                 # (NOT 100% — a single tail loss must never wipe the bankroll)
   llm_gates: false              # false = skip Ollama+DeepSeek (they add ~2s/tick AND veto everything); deterministic gates keep safety
+  aggressiveness: moderate      # conservative (20c/+4.5%) | moderate (10c/+4.5%) | aggressive (3c/+2%) — also switchable live in the dashboard
+
+baseline:
+  # Baseline 15m engine hard price ceiling (0..1). Distinct from the whale lane.
+  max_contract_price: 0.72
+
+whale:
+  # Kings Picks / whale lane hard price ceiling (0..1). Distinct from baseline.
+  max_contract_price: 0.90
 
 polymarket:
   gamma_api_url: "https://gamma-api.polymarket.com"
@@ -44,7 +57,7 @@ connectors:
     index: "btc_usd"
 
 features:
-  window_delta_weight: 6.0      # Window Delta weighted 5x-7x standard TA
+  window_delta_weight: 12.0      # Window Delta weighted 5x-7x standard TA
   regime_lookback_seconds: 300
   book_imbalance_levels: 3
   vol_rv_iv_threshold: 1.0      # realized vol > implied vol -> amplifying
@@ -71,10 +84,48 @@ strategies:
     min_time_remaining: 180
     max_time_remaining: 300
     min_contract_price: 0.55
+  crowd_fade:
+    enabled: false   # shadow-only inverse of crowd_follow (fade the retail crowd), never routes live
+    shadow_only: true
+    min_time_remaining: 180
+    max_time_remaining: 300
+    min_contract_price: 0.55
   iv_mispricing:
-    enabled: true
-    min_divergence: 0.02   # keep above the ~2-4% Kalshi taker fee so entries stay net-EV
+    enabled: false   # disabled: N(d2) is overconfident on 15m BTC and kept buying cheap "guaranteed-not-win" longshots
+    min_divergence: 0.02
 
+hourly:
+  enabled: true                       # isolated hourly sniper lane (paper-first)
+  target_hours_est: [15, 17]          # 3 PM, 5 PM Eastern (settlement hours)
+  max_stake_usd: 0.40                 # hard per-trade cap on the hourly lane
+  max_daily_drawdown_usd: 25.0        # lane-only daily drawdown circuit breaker
+  min_edge: 0.70                      # fused directional edge floor before any signal
+  entry_window_minutes: 30            # only enter in the first 30 min of the window
+  force_flat_minutes_before_close: 10 # flatten / no new entries in the final 10 min
+
+altcoin_guard:
+  # _build_context log-odds shrinkage (ETH/SOL thin-book calibration)
+  w_base: 0.50                        # structural book-anchor weight (higher than BTC)
+  time_decay_start_sec: 240.0         # ramp w_book up below this many seconds left
+  time_decay_max_penalty: 0.35        # max extra w_book at ~60s remaining
+  velocity_relief: 0.20               # w_book reduction on a real BTC lead-lag impulse
+  velocity_threshold_bps: 12.0        # BTC 15s velocity (bps) needed for relief
+  velocity_relief_min_remaining_sec: 180.0  # only fire into stale quotes before this
+  # Unified 4-asset entry guard (BTC / ETH / SOL / XRP) - identical boundaries
+  min_prob: 0.55                      # directional conviction floor (raised post leak-audit)
+  min_edge: 0.0661                      # fee-adjusted edge floor (raised post leak-audit)
+  early_min_entry_price: 0.4         # lower bound of the accepted price band
+  max_entry_price: 0.69               # upper bound of the accepted price band
+  max_edge: 0.425                      # cap model-vs-book divergence (anti-overconfidence)
+  late_window_sec: 90.0               # final 90s = late window
+  late_min_prob: 0.78                 # late window needs stronger conviction
+  fee_rate: 0.07                      # Kalshi V2 taker fee coefficient: p*(1-p)*rate
+  final_min_entry_price: 0.55
+  final_min_prob: 0.72
+
+  confluence_boost: 1.6
+  confluence_penalty: 0.25
+  block_negative_ev_above_frozen: true
 ml:
   trailing_window: 200
   lgbm_num_leaves: 31
@@ -93,9 +144,15 @@ news:
   promote_threshold: 0.55
 
 ai:
-  enabled: false   # no LLM token spend by default (offline fallback used)
-  base_url: "https://api.deepseek.com/v1"   # ChatGPT: https://api.openai.com/v1
-  model: "deepseek-chat"                    # ChatGPT: gpt-4o-mini
+  # LOCAL OLLAMA — the paid DeepSeek endpoint returned HTTP 402 Payment Required
+  # and silently degraded the oracle on every tick. This is an OpenAI-compatible
+  # local endpoint: no spend, no rate limit, no 402.
+  enabled: true
+  # 127.0.0.1 not "localhost": Windows resolves localhost to IPv6 ::1 first and
+  # Ollama listens on IPv4 only, which cost ~350ms per call in a failed retry.
+  base_url: "http://127.0.0.1:11434/v1"
+  # 3B fits 100% in VRAM on the 6GB RTX 3060; the 7B spilled 13% to CPU.
+  model: "qwen2.5-coder:3b"
 
 telegram:
   enabled: true
@@ -113,13 +170,14 @@ web:
 
 ollama:
   endpoint: "http://127.0.0.1:11434/api/chat"
-  model: "qwen2.5-coder:7b-instruct-q4_K_M"
-  num_ctx: 512
-  num_predict: 3
-  temperature: 0.0
-  num_gpu: 99            # 99 = offload every layer to GPU
-  keep_alive: "-1"       # -1 = keep resident forever; "0" = unload; or "5m"/"30s"
-  timeout_seconds: 2.0   # hard cap per verdict (7B needs ~0.7-2.0s)
+  # 3B: 1.9GB -> loads 100% on the GPU (0% CPU spill) on the 6GB RTX 3060.
+  model: "qwen2.5-coder:3b"
+  num_ctx: 1024
+  num_predict: 180         # oracle needs ~180 tokens for the JSON verdict
+  temperature: 0.1         # deterministic: same snapshot must give the same p_up
+  num_gpu: 99              # 99 = offload every layer to RTX 2080 VRAM
+  keep_alive: "24h"        # pinned in VRAM for 24h so the first call is not a cold load
+  timeout_seconds: 1.5     # hard cap -> deterministic microstructure fallback
 
 logging:
   level: "INFO"

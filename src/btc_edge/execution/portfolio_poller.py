@@ -154,7 +154,9 @@ async def poll_kalshi(client: Any, ticker: str | None = None, limit: int = 200) 
         yes_cost = s.get("yes_total_cost_dollars")
         no_cost = s.get("no_total_cost_dollars")
         if yes_cost is None and no_cost is None:
-            cost = _dollars(s.get("yes_total_cost"), cents=True) + _dollars(s.get("no_total_cost"), cents=True)
+            cost = _dollars(s.get("yes_total_cost"), cents=True) + _dollars(
+                s.get("no_total_cost"), cents=True
+            )
         else:
             cost = _dollars(yes_cost) + _dollars(no_cost)
         if cost <= 0:

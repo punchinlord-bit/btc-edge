@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 
 import httpx
 
@@ -44,7 +45,7 @@ def test_chat_fails_safe_to_hold(monkeypatch):
         async def __aexit__(self, *a):
             return False
 
-        async def post(self, url, json=None, headers=None):
+        def stream(self, method, url, json=None):
             raise httpx.TimeoutException("timeout")
 
     monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
@@ -54,12 +55,31 @@ def test_chat_fails_safe_to_hold(monkeypatch):
 
 
 def test_chat_parses_y(monkeypatch):
+    import json as _json
+
+    def _line(tok):
+        return _json.dumps({"message": {"content": tok}, "done": False})
+
     class FakeResp:
+        def __init__(self, lines):
+            self._lines = lines
+
         def raise_for_status(self):
             pass
 
-        def json(self):
-            return {"message": {"content": "Y"}}
+        async def aiter_lines(self):
+            for line in self._lines:
+                yield line
+
+    class FakeCM:
+        def __init__(self, resp):
+            self._resp = resp
+
+        async def __aenter__(self):
+            return self._resp
+
+        async def __aexit__(self, *a):
+            return False
 
     class FakeClient:
         def __init__(self, timeout=None):
@@ -71,8 +91,9 @@ def test_chat_parses_y(monkeypatch):
         async def __aexit__(self, *a):
             return False
 
-        async def post(self, url, json=None, headers=None):
-            return FakeResp()
+        def stream(self, method, url, json=None):
+            # "Y|" lands as the first token -> verdict fires immediately.
+            return FakeCM(FakeResp([_line("Y|"), _line("bulls eating up the ask wall")]))
 
     monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
     gate = OllamaGate()
@@ -83,23 +104,90 @@ def test_chat_parses_y(monkeypatch):
     assert gate.stats["ready"] is True
 
 
+def test_extract_prefix_and_strip() -> None:
+    assert OllamaGate._extract_prefix("Y|bulls eating") == "Y"
+    assert OllamaGate._extract_prefix("N|sellers dumping") == "N"
+    assert OllamaGate._extract_prefix("H|keep the bread tucked") == "H"
+    assert OllamaGate._extract_prefix("  n|floor caving") == "N"
+    assert OllamaGate._extract_prefix("Yo check the tape") is None
+    assert OllamaGate._strip_prefix("Y|bulls eating") == "bulls eating"
+    assert OllamaGate._strip_prefix("H|keep bread tucked") == "keep bread tucked"
+
+
+def test_inflight_guard_returns_hold(monkeypatch):
+    import json as _json
+
+    class FakeCM:
+        def __init__(self, resp):
+            self._resp = resp
+
+        async def __aenter__(self):
+            return self._resp
+
+        async def __aexit__(self, *a):
+            return False
+
+    class FakeResp:
+        def raise_for_status(self):
+            pass
+
+        async def aiter_lines(self):
+            # Block forever to simulate a slow in-flight generation.
+            await asyncio.sleep(60)
+            yield _json.dumps({"message": {"content": "Y|"}, "done": False})
+
+    class FakeClient:
+        def __init__(self, timeout=None):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        def stream(self, method, url, json=None):
+            return FakeCM(FakeResp())
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+    gate = OllamaGate()
+
+    async def _run():
+        first = asyncio.create_task(gate.chat("SIGNAL_STATE: [ALIGNED_BULL] | TAPE: [x]"))
+        await asyncio.sleep(0.05)  # let the first call grab the in-flight flag
+        # Second call while the first is still streaming -> immediate HOLD.
+        verdict = await gate.chat("SIGNAL_STATE: [ALIGNED_BULL] | TAPE: [x]")
+        first.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await first
+        return verdict
+
+    assert asyncio.run(_run()) == "H"
+    assert gate.stats["num_busy_holds"] == 1
+
+
 def test_payload_options_and_keep_alive():
     gate = OllamaGate()
     payload = gate._payload("SIGNAL_STATE: [ALIGNED_BULL] | TAPE: [x]")
     assert payload["keep_alive"] == -1  # never unload the 7B
-    assert payload["stream"] is False
-    assert payload["options"]["temperature"] == 0.0
-    assert payload["options"]["num_ctx"] == 512
+    assert payload["stream"] is True
+    assert payload["options"]["temperature"] == 0.35
+    assert payload["options"]["top_p"] == 0.9
+    # num_ctx MUST match deepseek_oracle's 1024 (see OllamaGate docstring) and the
+    # resident model is the 3B coder that actually fits the 6GB GPU.
+    assert payload["options"]["num_ctx"] == 1024
+    assert payload["options"]["num_predict"] == 32
     assert payload["options"]["num_gpu"] == 99
-    assert payload["model"] == "qwen2.5-coder:7b-instruct-q4_K_M"
+    assert payload["model"] == "qwen2.5-coder:3b"
     assert payload["messages"][0]["role"] == "system"
+    assert "street" in payload["messages"][0]["content"].lower()
 
 
 def test_status_and_note_veto():
     gate = OllamaGate()
     assert gate.status()["ready"] is False
     assert gate.status()["num_vetoes"] == 0
-    assert gate.status()["model"] == "qwen2.5-coder:7b-instruct-q4_K_M"
+    assert gate.status()["model"] == "qwen2.5-coder:3b"
     gate.note_veto()
     gate.note_veto()
     assert gate.status()["num_vetoes"] == 2
@@ -156,7 +244,8 @@ def test_is_loaded(monkeypatch):
             pass
 
         def json(self):
-            return {"models": [{"name": "qwen2.5-coder:7b-instruct-q4_K_M"}]}
+            # /api/ps must report the CURRENTLY RESIDENT default model name.
+            return {"models": [{"name": "qwen2.5-coder:3b"}]}
 
     class FakeClient:
         def __init__(self, timeout=None):

@@ -5,7 +5,6 @@ from __future__ import annotations
 import time
 
 import numpy as np
-import pytest
 
 from btc_edge.brain.swarm import NUM_AGENTS, Swarm
 

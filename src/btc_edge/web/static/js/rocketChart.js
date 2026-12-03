@@ -263,10 +263,10 @@ if(qws){try{const ws=new WebSocket(qws);ws.onmessage=m=>{try{const d=JSON.parse(
   else if(d.type==='strike')window.rocket.setStrike(d.venue||null,d.windowStartSec,d.price);
   else if(d.type==='model')window.rocket.setModel(d.venue||null,d.pUp);
   else if(d.type==='bet')window.rocket.bet(d.venue,d)}catch(_){}}}catch(_){}}
-async function poll(){try{const r=await fetch(API+'/telemetry');if(!r.ok)return;const t=await r.json();
+async function poll(){try{const r=await fetch(API+'/telemetry',{headers:{'X-API-Key':localStorage.getItem('btcApiKey')||'btcmoney'}});if(!r.ok)return;const t=await r.json();
   if(t.serverTimeMs)window.rocket.syncClock(t.serverTimeMs);else if(t.serverTime)window.rocket.syncClock(t.serverTime*1000+500);
   if(typeof t.championProbUp==='number')window.rocket.setModel(null,t.championProbUp)}catch(e){}}
-async function pollBets(){try{const r=await fetch(API+'/bets');if(!r.ok)return;const j=await r.json();
+async function pollBets(){try{const r=await fetch(API+'/bets',{headers:{'X-API-Key':localStorage.getItem('btcApiKey')||'btcmoney'}});if(!r.ok)return;const j=await r.json();
   ['kalshi','polymarket'].forEach(v=>(j[v]||[]).forEach(b=>window.rocket.bet(v,b)))}catch(e){}}
 setInterval(poll,5000);poll();setInterval(pollBets,3000);pollBets();
 

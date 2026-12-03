@@ -150,11 +150,14 @@ class Swarm:
         # Consensus-direction quorum (the side the trimmed consensus actually calls).
         quorum = quorum_up if p_consensus >= mid else quorum_down
 
-        # Top archetype driving the signal (max mean edge).
+        # Top archetype driving the signal (max mean edge) + per-archetype mean P_up
+        # (surfaced as the sub-strategy signal decomposition for the Hedge weight layer).
         archetype_edge: dict[str, float] = {}
+        archetype_probs: dict[str, float] = {}
         for a in ARCHETYPES:
             mask = np.asarray([arch == a for arch in self.archetypes], dtype=bool)
             archetype_edge[a] = float(edge_after_fees[mask].mean())
+            archetype_probs[a] = float(p[mask].mean())
         top_archetype = max(archetype_edge, key=archetype_edge.get)
 
         return {
@@ -169,6 +172,7 @@ class Swarm:
             "shrinkage": shrink,
             "top_archetype": top_archetype,
             "p_up": p.tolist(),
+            "archetype_probs": archetype_probs,
         }
 
     def update(self, feats: dict, outcome: float) -> None:

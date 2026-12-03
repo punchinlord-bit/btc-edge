@@ -1,0 +1,98 @@
+"""Tests for the decoupled Black Pearl relay (Telegram initData HMAC + push auth)."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import importlib.util
+import json
+import time
+from pathlib import Path
+
+import pytest
+
+RELAY = Path(__file__).resolve().parents[1] / "deploy" / "blackpearl_relay" / "server.py"
+
+
+def _load_server(monkeypatch, **env):
+    monkeypatch.setenv("PEARL_PUSH_SECRET", env.get("PEARL_PUSH_SECRET", "push-secret"))
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", env.get("TELEGRAM_BOT_TOKEN", "12345:TESTTOKEN"))
+    monkeypatch.setenv("DEV_BYPASS_TOKEN", env.get("DEV_BYPASS_TOKEN", "dev-token"))
+    spec = importlib.util.spec_from_file_location("blackpearl_relay_server", RELAY)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_init_data(bot_token: str, user_id: int = 4242, auth_date: int | None = None) -> str:
+    auth_date = auth_date if auth_date is not None else int(time.time())
+    params = {
+        "query_id": "AAHBB",
+        "user": json.dumps({"id": user_id, "first_name": "Test", "username": "tester"}),
+        "auth_date": str(auth_date),
+    }
+    check = "\n".join(f"{k}={params[k]}" for k in sorted(params))
+    secret = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
+    params["hash"] = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+    return "&".join(f"{k}={params[k]}" for k in params)
+
+
+def test_validate_init_data_accepts_valid(monkeypatch):
+    mod = _load_server(monkeypatch)
+    init = _make_init_data("12345:TESTTOKEN")
+    assert mod.validate_init_data(init) is True
+
+
+def test_validate_init_data_rejects_bad_hash(monkeypatch):
+    mod = _load_server(monkeypatch)
+    init = _make_init_data("12345:TESTTOKEN")
+    # flip the hash to a wrong value (everything else unchanged)
+    tampered = init.rsplit("hash=", 1)[0] + "hash=" + "0" * 64
+    assert mod.validate_init_data(tampered) is False
+
+
+def test_validate_init_data_rejects_stale(monkeypatch):
+    mod = _load_server(monkeypatch)
+    init = _make_init_data("12345:TESTTOKEN", auth_date=int(time.time()) - 3 * 86400)
+    assert mod.validate_init_data(init) is False
+
+
+def test_validate_init_data_rejects_empty(monkeypatch):
+    mod = _load_server(monkeypatch)
+    assert mod.validate_init_data("") is False
+    assert mod.validate_init_data(None) is False
+
+
+def test_push_requires_secret(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    mod = _load_server(monkeypatch)
+    client = TestClient(mod.app)
+    payload = {"ts": time.time(), "btc_price": 97000.0}
+    # no secret -> 401
+    assert client.post("/api/push", json=payload).status_code == 401
+    # wrong secret -> 401
+    assert client.post("/api/push", json=payload, headers={"X-Pearl-Secret": "nope"}).status_code == 401
+    # correct secret -> 200
+    assert client.post("/api/push", json=payload, headers={"X-Pearl-Secret": "push-secret"}).status_code == 200
+
+
+def test_snapshot_auth(monkeypatch):
+    from urllib.parse import quote
+
+    from fastapi.testclient import TestClient
+
+    mod = _load_server(monkeypatch)
+    client = TestClient(mod.app)
+    # push first
+    client.post("/api/push", json={"btc_price": 97000.0}, headers={"X-Pearl-Secret": "push-secret"})
+    # no auth -> 401
+    assert client.get("/api/snapshot").status_code == 401
+    # dev bypass token -> 200
+    assert client.get("/api/snapshot?token=dev-token").status_code == 200
+    # valid initData (URL-encoded) -> 200
+    init = _make_init_data("12345:TESTTOKEN")
+    assert client.get(f"/api/snapshot?initData={quote(init, safe='')}").status_code == 200
+    # tampered initData -> 401
+    bad = init.rsplit("hash=", 1)[0] + "hash=" + "0" * 64
+    assert client.get(f"/api/snapshot?initData={quote(bad, safe='')}").status_code == 401

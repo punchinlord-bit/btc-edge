@@ -12,10 +12,14 @@ Persists to a JSON file (atomic write) so weights survive restarts.
 from __future__ import annotations
 
 import json
+import logging
 import os
+import threading
 import time
 from dataclasses import asdict, dataclass
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -35,6 +39,7 @@ class TradeRecord:
     cost_dollars: float
     net_edge: float
     status: str = "OPEN"
+    regime: str = "unknown"  # market regime at decision time (AMPLIFYING / CHOP / ...)
 
 
 class ShadowLedger:
@@ -42,6 +47,9 @@ class ShadowLedger:
 
     def __init__(self, storage_path: str = "data/brain_state.json") -> None:
         self.storage_path = storage_path
+        # RLock serializes concurrent multi-asset lane loops so parallel
+        # record_trade/settle calls can never interleave a read-modify-write.
+        self._lock = threading.RLock()
         self.state = self._load()
 
     def _defaults(self) -> dict[str, Any]:
@@ -72,13 +80,15 @@ class ShadowLedger:
     def save(self) -> None:
         tmp = f"{self.storage_path}.tmp"
         os.makedirs(os.path.dirname(self.storage_path) or ".", exist_ok=True)
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(self.state, fh, indent=2)
-        os.replace(tmp, self.storage_path)
+        with self._lock:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(self.state, fh, indent=2)
+            os.replace(tmp, self.storage_path)
 
     def record_trade(self, trade: TradeRecord) -> TradeRecord:
-        self.state["ledger"].append(asdict(trade))
-        self.save()
+        with self._lock:
+            self.state["ledger"].append(asdict(trade))
+            self.save()
         return trade
 
     def get_unsettled(self, market_id: str | None = None) -> list[dict[str, Any]]:
@@ -109,7 +119,7 @@ class Brain:
         return round(weighted_sum / total_weight, 4)
 
     def record_decision(self, market_id: str, venue: str, agent_signals: dict[str, float],
-                        decision, model_prob_yes: float) -> dict[str, Any]:
+                        decision, model_prob_yes: float, regime: str = "unknown") -> dict[str, Any]:
         trade = TradeRecord(
             id=f"{venue}-{market_id}-{int(time.time() * 1000)}",
             market_id=market_id,
@@ -125,12 +135,17 @@ class Brain:
             contracts=decision.contracts or 0,
             cost_dollars=decision.cost_dollars or 0.0,
             net_edge=decision.net_edge or 0.0,
+            regime=regime,
         )
         self.ledger.record_trade(trade)
         return asdict(trade)
 
     def settle(self, market_id: str, outcome_yes: int) -> list[dict[str, Any]]:
         """Resolve a 15m market; score Brier and update weights via Hedge."""
+        with self.ledger._lock:
+            return self._settle_locked(market_id, outcome_yes)
+
+    def _settle_locked(self, market_id: str, outcome_yes: int) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         for trade in self.ledger.get_unsettled(market_id):
             won = (trade["side"] == "up" and outcome_yes == 1) or (
@@ -145,6 +160,17 @@ class Brain:
             trade["won"] = won
             trade["pnl"] = pnl
             trade["brierScore"] = brier
+            # Fee-aware per-contract net PnL (payout - entry - taker fee - slippage),
+            # stored per trade so the SQLite rollup is the TRUE mean edge — not the
+            # (wins-losses)/samples proxy that only holds at a $0.50 entry.
+            try:
+                from btc_edge.ml.shadow_brain_store import net_pnl_per_contract
+
+                trade["netPnlPerContract"] = round(
+                    net_pnl_per_contract(won, float(trade["entry_price"])), 4
+                )
+            except (TypeError, ValueError):
+                trade["netPnlPerContract"] = None
 
             m = self.ledger.state["metrics"].setdefault(
                 trade["venue"],
@@ -178,4 +204,23 @@ class Brain:
             results.append(trade)
 
         self.ledger.save()
+        self._persist_regime_rollups()
         return results
+
+    def _persist_regime_rollups(self) -> None:
+        """Upsert fee-aware per-(venue, regime) rollups into SQLite (WAL).
+
+        Runs after every window settlement. Persistence is best-effort: a SQLite
+        failure is logged and never breaks grading or the Hedge weight update.
+        """
+        try:
+            from btc_edge.ml.shadow_brain_store import (
+                aggregate_regime_rollups,
+                get_shadow_regime_store,
+            )
+
+            store = get_shadow_regime_store()
+            for row in aggregate_regime_rollups(self.ledger.state["ledger"]):
+                store.upsert(row)
+        except Exception as exc:  # noqa: BLE001 - persistence must never break grading
+            logger.warning("shadow regime rollup persistence failed: %s", exc)
