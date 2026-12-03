@@ -32,6 +32,35 @@ def digest_chat_id() -> str:
     return os.getenv("ANCHOR15_DIGEST_CHAT_ID", "").strip()
 
 
+def alert_thread_id() -> int | None:
+    """Optional forum-topic id for the alert stream (``message_thread_id``)."""
+    return _thread_id("ANCHOR15_ALERT_THREAD_ID")
+
+
+def digest_thread_id() -> int | None:
+    """Optional forum-topic id for the digest stream (``message_thread_id``)."""
+    return _thread_id("ANCHOR15_DIGEST_THREAD_ID")
+
+
+def _thread_id(name: str) -> int | None:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _thread_for(chat_id: str) -> int | None:
+    """Resolve the forum-topic id for a chat id (alert vs digest)."""
+    if chat_id and chat_id == alert_chat_id():
+        return alert_thread_id()
+    if chat_id and chat_id == digest_chat_id():
+        return digest_thread_id()
+    return None
+
+
 async def _api(method: str, payload: dict[str, Any], *, timeout: float = 12.0) -> bool:
     token = _token()
     if not token:
@@ -48,6 +77,16 @@ async def _api(method: str, payload: dict[str, Any], *, timeout: float = 12.0) -
     except Exception as exc:  # noqa: BLE001 - a post must never raise
         logger.warning("anchor15 %s raised: %s", method, exc)
         return False
+
+
+def _send_payload(chat_id: str, text: str, *, parse_mode: str | None, thread_id: int | None) -> dict[str, Any]:
+    payload: dict[str, Any] = {"chat_id": chat_id, "text": text}
+    if thread_id is not None:
+        payload["message_thread_id"] = thread_id
+    if parse_mode is not None:
+        payload["parse_mode"] = parse_mode
+    payload["disable_web_page_preview"] = True
+    return payload
 
 
 async def post_15m_alert(
@@ -75,7 +114,7 @@ async def post_15m_alert(
     )
     return await _api(
         "sendMessage",
-        {"chat_id": target, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True},
+        _send_payload(target, text, parse_mode="HTML", thread_id=alert_thread_id()),
     )
 
 
@@ -99,7 +138,7 @@ async def post_digest(
         lines.append(f"🔗 {url}")
     return await _api(
         "sendMessage",
-        {"chat_id": target, "text": "\n".join(lines), "disable_web_page_preview": True},
+        _send_payload(target, "\n".join(lines), parse_mode=None, thread_id=digest_thread_id()),
     )
 
 
@@ -109,13 +148,15 @@ async def post_html(chat_id: str, text: str) -> bool:
         return False
     return await _api(
         "sendMessage",
-        {"chat_id": chat_id, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True},
+        _send_payload(chat_id, text, parse_mode="HTML", thread_id=_thread_for(chat_id)),
     )
 
 
 __all__ = [
     "alert_chat_id",
+    "alert_thread_id",
     "digest_chat_id",
+    "digest_thread_id",
     "post_15m_alert",
     "post_digest",
     "post_html",
