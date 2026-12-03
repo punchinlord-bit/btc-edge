@@ -123,13 +123,24 @@ def normalize_position(row: dict[str, Any]) -> Optional[NormalizedPosition]:
         return None
     side: str | None = None
     count = 0
-    raw_pos = row.get("position")
-    if raw_pos is not None:
-        pos = _int(raw_pos)
+    fp = row.get("position_fp")
+    if fp is not None:
+        try:
+            pos = float(str(fp))
+        except (TypeError, ValueError):
+            pos = 0.0
         if pos > 0:
-            side, count = "yes", pos
+            side, count = "yes", int(pos)
         elif pos < 0:
-            side, count = "no", abs(pos)
+            side, count = "no", int(-pos)
+    if side is None:
+        raw_pos = row.get("position")
+        if raw_pos is not None:
+            pos = _int(raw_pos)
+            if pos > 0:
+                side, count = "yes", pos
+            elif pos < 0:
+                side, count = "no", abs(pos)
     if side is None:
         yes = _int(row.get("yes"))
         no = _int(row.get("no"))
@@ -147,6 +158,9 @@ def normalize_position(row: dict[str, Any]) -> Optional[NormalizedPosition]:
         cost_dollars = _dollars(row.get(f"{prefix}_total_cost"), cents=True)
     else:
         cost_dollars = _dollars(cost_dollars)
+    if cost_dollars <= 0:
+        traded = row.get("total_traded_dollars") or row.get("market_exposure_dollars")
+        cost_dollars = _dollars(traded)
     if cost_dollars > 0:
         entry_cents = max(1, int(round(cost_dollars / count * 100)))
     return NormalizedPosition(

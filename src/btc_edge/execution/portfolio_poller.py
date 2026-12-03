@@ -191,13 +191,31 @@ async def poll_kalshi(client: Any, ticker: str | None = None, limit: int = 200) 
     snap.recent_trades = recent
 
     for p in positions:
+        # Kalshi moved the open-position count to ``position_fp`` (a signed
+        # fixed-point STRING: positive = YES contracts, negative = NO). The old
+        # ``yes``/``no`` fields are no longer returned.
+        fp = p.get("position_fp")
+        if fp is not None:
+            try:
+                pos = float(str(fp))
+            except (TypeError, ValueError):
+                pos = 0.0
+            yes = max(0.0, pos)
+            no = max(0.0, -pos)
+        else:
+            yes = _dollars(p.get("yes"))
+            no = _dollars(p.get("no"))
+        pnl_raw = p.get("realized_pnl_dollars")
+        pnl = _dollars(pnl_raw) if pnl_raw is not None else _dollars(
+            p.get("floating_pnl"), cents=True
+        )
         snap.open_positions.append({
             "venue": "kalshi",
             "ticker": p.get("ticker") or "",
             "title": p.get("market_title") or "KXBTC15M",
-            "yes": _dollars(p.get("yes")),
-            "no": _dollars(p.get("no")),
-            "floating_pnl": _dollars(p.get("floating_pnl"), cents=True),
+            "yes": yes,
+            "no": no,
+            "floating_pnl": pnl,
         })
     return snap
 

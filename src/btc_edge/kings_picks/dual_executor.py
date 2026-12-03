@@ -538,8 +538,27 @@ class KaidonnoConfig:
 # Both are handled so a contract-format change can never silently turn an exit
 # into a no-op (or, worse, a short).
 def _position_side_and_qty(row: dict[str, Any]) -> tuple[str | None, int]:
-    """Return ``(side, qty)`` for ONE held position row, or ``(None, 0)``."""
+    """Return ``(side, qty)`` for ONE held position row, or ``(None, 0)``.
+
+    Kalshi moved the open-position count to ``position_fp`` — a signed fixed-point
+    STRING (positive = YES contracts, negative = NO contracts; e.g. ``"9.01"`` =
+    9 yes, ``"-7.00"`` = 7 no). The old ``position`` / ``yes`` / ``no`` fields are
+    no longer returned, so they are kept only as a legacy fallback.
+    """
     if not isinstance(row, dict):
+        return None, 0
+    fp = row.get("position_fp")
+    if fp is not None:
+        try:
+            pos = float(str(fp))
+        except (TypeError, ValueError):
+            pos = 0.0
+        if pos > 0:
+            qty = int(pos)
+            return ("yes", qty) if qty > 0 else (None, 0)
+        if pos < 0:
+            qty = int(-pos)
+            return ("no", qty) if qty > 0 else (None, 0)
         return None, 0
     raw_pos = row.get("position")
     if raw_pos is not None:
