@@ -55,6 +55,31 @@ VERDICT_PUSH = "PUSH"
 WIN_EMOJI = "✅"
 LOSS_EMOJI = "❌"
 PUSH_EMOJI = "➖"
+#: Whale-flip callout (an early whale exit that flips to the opposite side).
+FLIP_EMOJI = "🐋⚡"
+VERDICT_FLIP_WIN = "WHALE FLIP WIN"
+VERDICT_FLIP_LOSS = "WHALE FLIP LOSS"
+VERDICT_FLIP_PUSH = "WHALE FLIP PUSH"
+
+
+def _grade_headline(won: bool | None, *, is_flip: bool = False) -> str:
+    """The grade-card headline — ``WHALE FLIP`` branded when this was a flip exit.
+
+    A flip exit that closes at a realized loss is labelled ``WHALE FLIP LOSS``
+    (with the whale-flip marker) instead of a plain ``[❌ LOSS]``, so the operator
+    sees the exit-and-reverse event rather than a dead -100% write-off of the flip.
+    """
+    if is_flip:
+        if won is True:
+            return f"{FLIP_EMOJI} WHALE FLIP EXIT: [{WIN_EMOJI} {VERDICT_FLIP_WIN}]"
+        if won is False:
+            return f"{FLIP_EMOJI} WHALE FLIP EXIT: [{LOSS_EMOJI} {VERDICT_FLIP_LOSS}]"
+        return f"{FLIP_EMOJI} WHALE FLIP EXIT: [{PUSH_EMOJI} {VERDICT_FLIP_PUSH}]"
+    if won is True:
+        return f"🏁 WAGER GRADED: [{WIN_EMOJI} {VERDICT_WIN}]"
+    if won is False:
+        return f"🏁 WAGER GRADED: [{LOSS_EMOJI} {VERDICT_LOSS}]"
+    return f"🏁 WAGER GRADED: [{PUSH_EMOJI} {VERDICT_PUSH}]"
 
 # --- Telegram routing --------------------------------------------------------
 WHALE_GROUP_CHAT_ID = "-1004487238478"
@@ -534,6 +559,7 @@ def format_wager_grader_card(
     entry_price_cents: Any = 0,
     market_result: Any = None,
     inferred: bool = False,
+    is_flip: bool = False,
 ) -> str:
     """Render the post-wager Telegram scorecard (the exact production layout).
 
@@ -541,18 +567,17 @@ def format_wager_grader_card(
     price, an expiry settlement prints the ``$1.00`` / ``$0.00`` binary payout.
     ``inferred=True`` (only ever set on PATH B, when Kalshi had not stamped a
     result 15s past expiry) appends a one-word marker so the operator can tell a
-    confirmed settlement from an inferred one.
+    confirmed settlement from an inferred one. ``is_flip=True`` brands the card as
+    a ``WHALE FLIP EXIT`` so a flip-and-buy is never reported as a plain LOSS.
     """
     tick = str(ticker or "").strip()
     side_upper = str(side or "yes").strip().upper()
     crew_total = sum(int(leg.net_pnl_cents or 0) for leg in legs)
 
-    if crew_total > 0:
-        headline = f"🏁 WAGER GRADED: [{WIN_EMOJI} {VERDICT_WIN}]"
-    elif crew_total < 0:
-        headline = f"🏁 WAGER GRADED: [{LOSS_EMOJI} {VERDICT_LOSS}]"
-    else:
-        headline = f"🏁 WAGER GRADED: [{PUSH_EMOJI} {VERDICT_PUSH}]"
+    won: bool | None = (
+        True if crew_total > 0 else False if crew_total < 0 else None
+    )
+    headline = _grade_headline(won, is_flip=is_flip)
 
     entry_cents = _cents(entry_price_cents)
     exit_cents = next(
@@ -606,23 +631,20 @@ def format_group_grade_card(
     entry_price_cents: Any = 0,
     market_result: Any = None,
     inferred: bool = False,
+    is_flip: bool = False,
 ) -> str:
     """The SIMPLE group WIN/LOSS card — no per-wallet breakdown.
 
     The headline reflects the PICK's own outcome (``won`` = market result vs our
     side), so a pick the crew sat out still grades WIN/LOSS for the group.
     ``won=None`` (early exit with no stamped result) prints a neutral PUSH.
+    ``is_flip=True`` brands the card as a ``WHALE FLIP EXIT``.
     """
     tick = str(ticker or "").strip()
     side_upper = str(side or "yes").strip().upper()
     entry_cents = _cents(entry_price_cents)
 
-    if won is True:
-        headline = f"🏁 WAGER GRADED: [{WIN_EMOJI} {VERDICT_WIN}]"
-    elif won is False:
-        headline = f"🏁 WAGER GRADED: [{LOSS_EMOJI} {VERDICT_LOSS}]"
-    else:
-        headline = f"🏁 WAGER GRADED: [{PUSH_EMOJI} {VERDICT_PUSH}]"
+    headline = _grade_headline(won, is_flip=is_flip)
 
     if close_type == CLOSE_EARLY_EXIT:
         arrow = f"{entry_cents}¢"
@@ -1229,6 +1251,7 @@ class WagerGrader:
         inferred: bool = False,
         clients: Mapping[str, Any] | None = None,
         entry_price_cents: Any = None,
+        is_flip: bool = False,
     ) -> dict[str, Any]:
         """Grade a COMPLETED wager and post the scorecard EXACTLY once.
 
@@ -1300,6 +1323,7 @@ class WagerGrader:
             ),
             market_result=resolved,
             inferred=inferred,
+            is_flip=is_flip,
         )
 
         # Simple GROUP card: the pick's OWN WIN/LOSS, no wallet breakdown, so the
@@ -1322,6 +1346,7 @@ class WagerGrader:
             entry_price_cents=group_entry_cents,
             market_result=resolved,
             inferred=inferred,
+            is_flip=is_flip,
         )
 
         # ATOMIC CLAIM — the first lane to finish owns the announcement.

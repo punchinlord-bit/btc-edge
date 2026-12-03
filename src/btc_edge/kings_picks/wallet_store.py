@@ -21,6 +21,7 @@ menus, the dual executor and the partner executor all size identically.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import sqlite3
@@ -293,6 +294,7 @@ _SCHEMA = (
         net_pnl_cents INTEGER NOT NULL DEFAULT 0,
         settled_at TEXT,
         opened_at REAL,
+        flip_meta TEXT,
         PRIMARY KEY (call_id, account_key)
     )
     """,
@@ -1163,18 +1165,19 @@ class WhaleScoreLedgerStore:
             self._conn.commit()
 
     def _migrate(self) -> None:
-        """Add the ``opened_at`` epoch-UTC column to a pre-existing ledger."""
+        """Add the ``opened_at`` / ``flip_meta`` columns to a pre-existing ledger."""
         existing = {
             str(row["name"])
             for row in self._conn.execute("PRAGMA table_info(whale_score_ledger)").fetchall()
         }
-        if "opened_at" not in existing:
+        for column in ("opened_at REAL", "flip_meta TEXT"):
+            name = column.split(" ")[0]
+            if name in existing:
+                continue
             try:
-                self._conn.execute(
-                    "ALTER TABLE whale_score_ledger ADD COLUMN opened_at REAL"
-                )
+                self._conn.execute(f"ALTER TABLE whale_score_ledger ADD COLUMN {column}")
             except sqlite3.OperationalError as exc:
-                logger.warning("wallet store: opened_at column not added: %s", exc)
+                logger.warning("wallet store: %s column not added: %s", name, exc)
 
     def record_open(
         self,
@@ -1185,22 +1188,36 @@ class WhaleScoreLedgerStore:
         tier: str,
         contracts: int,
         entry_price_cents: int,
+        flip_meta: Any = None,
     ) -> None:
-        """Upsert an OPEN ledger row the moment an order is submitted."""
+        """Upsert an OPEN ledger row the moment an order is submitted.
+
+        ``flip_meta`` (optional JSON-able dict) stamps the entry as a WHALE FLIP
+        leg — ``{"trigger": "early_whale_exit_flip", "prior_side": "no",
+        "parent_call_id": "..."}`` — so the completion ledger links the flipped
+        opposite-side entry back to the contract + direction that spawned it.
+        """
         cid = str(call_id or "").strip()
         key = str(account_key).strip().upper()
         if not cid or not key:
             return
+        meta_json = None
+        if flip_meta:
+            try:
+                meta_json = json.dumps(dict(flip_meta))
+            except (TypeError, ValueError):
+                meta_json = None
         with self._lock:
             self._conn.execute(
                 "INSERT INTO whale_score_ledger("
                 "call_id, account_key, ticker, tier, contracts, entry_price_cents, "
-                "settlement_status, net_pnl_cents, settled_at, opened_at"
-                ") VALUES (?,?,?,?,?,?,?,0,NULL,?) "
+                "settlement_status, net_pnl_cents, settled_at, opened_at, flip_meta"
+                ") VALUES (?,?,?,?,?,?,?,0,NULL,?,?) "
                 "ON CONFLICT(call_id, account_key) DO UPDATE SET "
                 "ticker=excluded.ticker, tier=excluded.tier, "
                 "contracts=excluded.contracts, entry_price_cents=excluded.entry_price_cents, "
-                "opened_at=COALESCE(whale_score_ledger.opened_at, excluded.opened_at)",
+                "opened_at=COALESCE(whale_score_ledger.opened_at, excluded.opened_at), "
+                "flip_meta=COALESCE(whale_score_ledger.flip_meta, excluded.flip_meta)",
                 (
                     cid,
                     key,
@@ -1210,9 +1227,38 @@ class WhaleScoreLedgerStore:
                     max(0, int(entry_price_cents)),
                     STATUS_OPEN,
                     time.time(),
+                    meta_json,
                 ),
             )
             self._conn.commit()
+
+    def record_flip_open(
+        self,
+        *,
+        call_id: str,
+        account_key: str,
+        ticker: str,
+        tier: str,
+        contracts: int,
+        entry_price_cents: int,
+        trigger: str,
+        prior_side: str,
+        parent_call_id: str = "",
+    ) -> None:
+        """Record a WHALE FLIP opposite-side leg with its parent/trigger metadata."""
+        self.record_open(
+            call_id=call_id,
+            account_key=account_key,
+            ticker=ticker,
+            tier=tier,
+            contracts=contracts,
+            entry_price_cents=entry_price_cents,
+            flip_meta={
+                "trigger": str(trigger or ""),
+                "prior_side": str(prior_side or "").strip().lower(),
+                "parent_call_id": str(parent_call_id or ""),
+            },
+        )
 
     def settle(
         self,
