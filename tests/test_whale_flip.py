@@ -223,6 +223,8 @@ def test_whale_flip_max_wager_usd_default_and_env(monkeypatch):
 
 
 def test_execute_whale_flip_arms_and_resets_wager_cap(monkeypatch, tmp_path):
+    from btc_edge.kings_picks import dual_executor as de
+
     monkeypatch.setenv("WHALE_FLIP_MAX_WAGER_USD", "7")
     store = WhaleScoreLedgerStore(tmp_path / "w.db")
     ex = object.__new__(DualKalshiExecutor)
@@ -230,7 +232,7 @@ def test_execute_whale_flip_arms_and_resets_wager_cap(monkeypatch, tmp_path):
     captured: dict[str, object] = {}
 
     async def fake_execute_whale_signal(sig):
-        captured["cap"] = ex._flip_wager_cap_usd
+        captured["cap"] = de._FLIP_WAGER_CAP.get()
         return {}
 
     ex.execute_whale_signal = fake_execute_whale_signal  # type: ignore[method-assign]
@@ -240,7 +242,7 @@ def test_execute_whale_flip_arms_and_resets_wager_cap(monkeypatch, tmp_path):
 
     asyncio.run(ex.execute_whale_flip(signal, exit_result))
     assert captured["cap"] == 7.0  # cap armed during the flip entry
-    assert ex._flip_wager_cap_usd is None  # reset after
+    assert de._FLIP_WAGER_CAP.get() is None  # reset after
 
 
 class _FakeCfg:
@@ -272,8 +274,28 @@ def test_flip_wager_cap_limits_contracts(monkeypatch):
 
     ex = object.__new__(de.DualKalshiExecutor)
     ex.wallet_config_store = _FakeWalletStore()
-    ex._flip_wager_cap_usd = 10.0
-    # Force a huge contract count so the cap is what constrains the flip leg.
+    # Arm the cap via the contextvar (as execute_whale_flip does).
+    token = de._FLIP_WAGER_CAP.set(10.0)
+    try:
+        # Force a huge contract count so the cap is what constrains the flip leg.
+        monkeypatch.setattr(de, "contracts_for", lambda sizing, price_cents, min_contracts=1: 1000)
+
+        plan = {
+            "status": "planned", "ticker": "KXBTC15M-X", "side": "yes",
+            "price": 0.20, "tier": "STANDARD", "equity_usd": 5000.0,
+        }
+        out = ex._apply_wallet_sizing(plan, "ADMIN", None)
+        assert out["contracts"] == 50  # int(10 / 0.20) = 50, capped from 1000
+    finally:
+        de._FLIP_WAGER_CAP.reset(token)
+
+
+def test_flip_wager_cap_not_leaked_to_normal_order(monkeypatch):
+    """A normal (non-flip) sizing call with NO cap set is NOT constrained."""
+    from btc_edge.kings_picks import dual_executor as de
+
+    ex = object.__new__(de.DualKalshiExecutor)
+    ex.wallet_config_store = _FakeWalletStore()
     monkeypatch.setattr(de, "contracts_for", lambda sizing, price_cents, min_contracts=1: 1000)
 
     plan = {
@@ -281,5 +303,43 @@ def test_flip_wager_cap_limits_contracts(monkeypatch):
         "price": 0.20, "tier": "STANDARD", "equity_usd": 5000.0,
     }
     out = ex._apply_wallet_sizing(plan, "ADMIN", None)
-    assert out["contracts"] == 50  # int(10 / 0.20) = 50, capped from 1000
+    assert out["contracts"] == 1000  # uncapped (no flip cap in this context)
+
+
+def test_flip_wager_cap_async_concurrency(monkeypatch):
+    """Two concurrent flips + a normal order: the cap never leaks or clears early."""
+    from btc_edge.kings_picks import dual_executor as de
+
+    ex = object.__new__(de.DualKalshiExecutor)
+    ex.wallet_config_store = _FakeWalletStore()
+
+    async def flip_entry(sig):
+        # Simulate the sizing that execute_whale_signal would do, reading the
+        # task-local cap at the moment of sizing.
+        token = de._FLIP_WAGER_CAP.set(whale_flip_max_wager_usd())
+        try:
+            await asyncio.sleep(0.01)  # yield so other tasks interleave
+            cap_seen = de._FLIP_WAGER_CAP.get()
+            return cap_seen
+        finally:
+            de._FLIP_WAGER_CAP.reset(token)
+
+    async def normal_order():
+        await asyncio.sleep(0.005)
+        return de._FLIP_WAGER_CAP.get()  # must be None (no cap)
+
+    monkeypatch.setenv("WHALE_FLIP_MAX_WAGER_USD", "10")
+
+    from btc_edge.kings_picks.dual_executor import whale_flip_max_wager_usd
+
+    async def run():
+        return await asyncio.gather(
+            flip_entry(None), flip_entry(None), normal_order(),
+        )
+
+    r1, r2, rn = asyncio.run(run())
+    assert r1 == 10.0  # each flip sees its own cap
+    assert r2 == 10.0
+    assert rn is None   # the normal order never sees the flip cap
+    assert de._FLIP_WAGER_CAP.get() is None  # fully cleared afterwards
 

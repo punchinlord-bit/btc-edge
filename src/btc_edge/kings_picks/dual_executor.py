@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import logging
 import math
 import re
@@ -215,6 +216,14 @@ WHALE_EXIT_PRICE_FLOOR = 0.05
 EXIT_COOLDOWN_SECONDS = 60.0
 
 whale_execution_lock = WhaleExecutionGate()
+
+#: Context-local whale-flip wager cap (USD). Set only by ``execute_whale_flip`` so
+#: the flip entry sizes against the cap; every other entry path reads the default
+#: ``None``. ``contextvars`` keeps it task-local, so two concurrent whale flips (or
+#: a flip racing a normal order) can never leak the cap into each other.
+_FLIP_WAGER_CAP: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "whale_flip_max_wager_usd", default=None
+)
 
 
 def _exception_code(exc: BaseException) -> str:
@@ -626,9 +635,6 @@ class DualKalshiExecutor:
         # Last arbiter verdict, so the listener can render the caution banner and
         # wire the Force-15% override buttons without re-running the gate.
         self.last_verdict: ArbiterVerdict | None = None
-        #: Optional hard dollar cap on whale-flip opposite-side legs. Set by
-        #: :meth:`execute_whale_flip` so flip entries never reuse full sizing.
-        self._flip_wager_cap_usd: float | None = None
 
     @staticmethod
     def _config_from_settings() -> PartnerConfig:
@@ -886,9 +892,9 @@ class DualKalshiExecutor:
         # the account can still afford one contract above its locked vault floor.
         contracts = contracts_for(sizing, price_cents, min_contracts=1)
         # WHALE-FLIP cap: a flip leg never exceeds ``WHALE_FLIP_MAX_WAGER_USD``.
-        # The cap is only armed by ``execute_whale_flip``; the normal whale-entry
-        # path leaves ``_flip_wager_cap_usd`` at None and sizes unchanged.
-        cap_usd = self._flip_wager_cap_usd
+        # The cap is task-local (contextvar) — armed only by ``execute_whale_flip``;
+        # the normal whale-entry path reads ``None`` and sizes unchanged.
+        cap_usd = _FLIP_WAGER_CAP.get()
         if cap_usd is not None and cap_usd > 0 and price > 0:
             max_contracts = max(1, int(cap_usd / price))
             if contracts > max_contracts:
@@ -2285,16 +2291,17 @@ class DualKalshiExecutor:
         logger.info(
             "whale flip: %s -> %s entry on %s", exited_side, opposite, new_signal.ticker
         )
-        # Arm the flip wager cap so the opposite-side entry cannot reuse full
-        # tenant sizing; the normal whale-entry path leaves this at None.
-        self._flip_wager_cap_usd = whale_flip_max_wager_usd()
+        # Arm the flip wager cap (task-local contextvar) so the opposite-side
+        # entry cannot reuse full tenant sizing. ``contextvars`` keeps it scoped
+        # to this task, so a concurrent normal order or second flip never sees it.
+        cap_token = _FLIP_WAGER_CAP.set(whale_flip_max_wager_usd())
         try:
             entry = await self.execute_whale_signal(new_signal)
         except Exception as exc:  # noqa: BLE001 - a flip entry must not raise
             logger.error("whale flip: opposite-side entry failed: %s", exc)
             entry = {"status": "error", "reason": "flip_entry_failed", "error": str(exc)[:160]}
         finally:
-            self._flip_wager_cap_usd = None
+            _FLIP_WAGER_CAP.reset(cap_token)
 
         # Stamp the flip metadata on the completion ledger for every filled wallet
         # so the flipped leg links back to the parent contract + direction.

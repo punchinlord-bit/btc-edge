@@ -24,6 +24,19 @@ def is_test_env() -> bool:
     return bool(os.getenv("PYTEST_CURRENT_TEST", "").strip())
 
 
+def live_telegram_allowed() -> bool:
+    """True only when ``ALLOW_LIVE_TELEGRAM=true`` is EXPLICITLY set.
+
+    Outbound Telegram broadcast is FAIL-CLOSED by default: a standalone process
+    (outside pytest) that never sets this flag still refuses to POST. This is the
+    primary gate; :func:`is_test_env` and :func:`is_synthetic_ticker` remain as
+    defense-in-depth.
+    """
+    return os.getenv("ALLOW_LIVE_TELEGRAM", "false").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
 def is_synthetic_ticker(ticker: object) -> bool:
     """True for obviously-synthetic test tickers (``-FRESH``/``-TEST``/``-MOCK``)."""
     text = str(ticker or "").strip().upper()
@@ -33,10 +46,12 @@ def is_synthetic_ticker(ticker: object) -> bool:
 def broadcast_blocked(*, ticker: object | None = None) -> str | None:
     """Return a reason string when a broadcast must be blocked, else ``None``.
 
-    A broadcaster that would post to an external sink must call this before sending:
-    it refuses under test env and refuses synthetic test tickers, returning a human
-    reason so the caller can log-and-skip instead of silently swallowing.
+    A broadcaster that would post to an external sink must call this before sending.
+    Order: (1) fail-closed unless ``ALLOW_LIVE_TELEGRAM=true``, (2) test env,
+    (3) synthetic test ticker. Returns a human reason so the caller can log-and-skip.
     """
+    if not live_telegram_allowed():
+        return "live_telegram_disabled"
     if is_test_env():
         return "test_env"
     if ticker is not None and is_synthetic_ticker(ticker):
@@ -49,4 +64,5 @@ __all__ = [
     "broadcast_blocked",
     "is_synthetic_ticker",
     "is_test_env",
+    "live_telegram_allowed",
 ]

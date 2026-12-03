@@ -66,11 +66,13 @@ async def _api(method: str, payload: dict[str, Any], *, timeout: float = 12.0) -
     if not token:
         logger.warning("anchor15: ANCHOR15_BOT_TOKEN missing; %s skipped", method)
         return False
-    # Hard test-isolation: never POST to Telegram from a test run.
-    from btc_edge.test_env import is_test_env
+    # FAIL-CLOSED: never POST to Telegram unless ALLOW_LIVE_TELEGRAM=true, and
+    # never from a test run. Defense-in-depth, not the only gate.
+    from btc_edge.test_env import broadcast_blocked
 
-    if is_test_env():
-        logger.warning("anchor15 %s skipped: test environment", method)
+    block_reason = broadcast_blocked()
+    if block_reason:
+        logger.warning("anchor15 %s skipped: %s", method, block_reason)
         return False
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:

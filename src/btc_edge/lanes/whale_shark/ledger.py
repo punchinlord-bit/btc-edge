@@ -117,24 +117,27 @@ class WhaleSharkLedger:
             self._conn.commit()
             return cur.rowcount > 0
 
-    def settle_open_fills(self, side_won: str) -> int:
-        """Settle every OPEN fill against the winning side.
+    def settle_open_fills(self, market_ticker: str, side_won: str) -> int:
+        """Settle every OPEN fill for ONE market/window against the winning side.
 
         A fill on ``side`` wins when ``side == side_won``: a win pays $1/contract
         (100 cents) minus the entry cost; a loss returns ``-entry_cost``. Returns
         the number of fills settled.
 
-        This is the MISSING settlement hook that left the ``cleansebtcbot``
-        scorecard stuck at ``0-0`` — fills were recorded but never flipped to
-        WON/LOST, so ``paper_stats()`` always summed zero.
+        ``market_ticker`` scopes the settlement to a SINGLE window (the Kalshi
+        ticker is the window identity), so a Window A fill is never settled when
+        Window B closes. This is the missing settlement hook that left the
+        ``cleansebtcbot`` scorecard stuck at ``0-0``.
         """
+        ticker = str(market_ticker or "").strip().upper()
         side = str(side_won or "").strip().lower()
-        if side not in ("yes", "no"):
+        if not ticker or side not in ("yes", "no"):
             return 0
         with self._lock:
             rows = self._conn.execute(
                 "SELECT id, side, contracts, entry_price_cents FROM whale_shark_fills "
-                "WHERE settlement_status='OPEN'"
+                "WHERE ticker=? AND settlement_status='OPEN'",
+                (ticker,),
             ).fetchall()
         settled = 0
         for r in rows:
@@ -146,6 +149,34 @@ class WhaleSharkLedger:
             if self.settle_fill(int(r["id"]), pnl_cents=pnl, won=won):
                 settled += 1
         return settled
+
+    def open_tickers(self) -> list[str]:
+        """Distinct tickers that still have OPEN fills (for orphan reconciliation)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT ticker FROM whale_shark_fills WHERE settlement_status='OPEN'"
+            ).fetchall()
+        return sorted(str(r["ticker"]) for r in rows if r["ticker"])
+
+    def expire_open_fills(self, market_ticker: str) -> int:
+        """Mark OPEN fills for ``market_ticker`` as EXPIRED (outcome unavailable).
+
+        Used by the startup/loop reconciliation to quarantine orphaned OPEN rows
+        from a prior window whose outcome can no longer be resolved — they are
+        excluded from W/L counts (``paper_stats`` sums WON/LOST only) so they can
+        never leak into the next window's settlement.
+        """
+        ticker = str(market_ticker or "").strip().upper()
+        if not ticker:
+            return 0
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE whale_shark_fills SET settlement_status='EXPIRED' "
+                "WHERE ticker=? AND settlement_status='OPEN'",
+                (ticker,),
+            )
+            self._conn.commit()
+            return cur.rowcount
 
     def log_tick(
         self, *, source: str, payload: dict[str, Any], ts: float | None = None,
