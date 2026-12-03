@@ -1008,15 +1008,16 @@ class WagerGrader:
         real grade/announcement, and a missing token / network blip is only
         logged.
         """
-        from btc_edge.test_env import broadcast_blocked
+        from btc_edge.test_env import is_synthetic_ticker, is_test_env
 
-        block_reason = broadcast_blocked(ticker=ticker)
-        if block_reason:
-            logger.warning(
-                "treasure tally: broadcast blocked (%s); ticker=%s skipped",
-                block_reason,
-                ticker,
-            )
+        # Test-safety gate only: never post to Telegram from a pytest run or for a
+        # synthetic fixture ticker. Deliberately does NOT use ``broadcast_blocked``
+        # (whose fail-closed ``ALLOW_LIVE_TELEGRAM`` flag is unset in production) —
+        # the main channel posts via the listener's ``active_flag.active``, so
+        # gating the tally on a second, unset flag silently skipped EVERY tally
+        # entry ("broadcast blocked (live_telegram_disabled)").
+        if is_test_env() or is_synthetic_ticker(ticker):
+            logger.info("treasure tally: skipped (test/synthetic) ticker=%s", ticker)
             return False
         try:
             participated = [leg for leg in legs if leg.participated]
