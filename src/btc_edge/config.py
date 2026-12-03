@@ -21,6 +21,29 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_CONFIG_PATH = Path("config/config.yaml")
 
+# Flipped once ``.env`` has been merged into ``os.environ`` by this module.
+_DOTENV_MERGED = False
+
+
+def _load_dotenv_once() -> None:
+    """Merge ``.env`` into ``os.environ`` so flat keys reach ``os.getenv``.
+
+    ``scripts/run_engine.py`` already calls ``load_dotenv()`` before importing
+    the package; this guarded call makes the ``Settings.llm`` default factory work
+    in probes, the desktop app and one-off scripts too. Existing environment
+    variables always win.
+    """
+    global _DOTENV_MERGED
+    if _DOTENV_MERGED:
+        return
+    _DOTENV_MERGED = True
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv(override=False)
+    except Exception:  # noqa: BLE001 - optional dependency / unreadable .env
+        pass
+
 
 class TradingConfig(BaseModel):
     mode: Literal["live"] = "live"
@@ -49,6 +72,10 @@ class TradingConfig(BaseModel):
     # ``window_delta_pct`` is in percent; e.g. 0.1 means "skip up-bets once BTC is
     # already +0.1% since open" (chasing). 0 disables the guard.
     chase_guard_pct: float = 0.1
+    # Longshot guard: never buy the FAR side once BTC has already run this % the other
+    # way (e.g. "up" at ~1c when BTC is down $150+ = ~0.19% on a $77k BTC). Blocks the
+    # "guaranteed-not-win" late lottery ticket with no opposing order flow.
+    longshot_guard_pct: float = 0.15
     # Seconds at the start of a window to stay flat (let information develop).
     entry_warmup_seconds: float = 60.0
     # Auto-sell (take profit) when a position's mark-to-market gain reaches this
@@ -68,6 +95,19 @@ class TradingConfig(BaseModel):
     # gates (risk +4.5% net edge, swarm, time-decay, chase) decide alone. Set False for
     # the fastest autonomous flow (the LLM gates were holding every signal for hours).
     llm_gates: bool = True
+    # Operator-pickable aggressiveness (switched live from the dashboard). Values:
+    # "conservative" (20c floor, +4.5% edge), "moderate" (10c, +3%), "aggressive"
+    # (3c, +2%). The two numbers below are the LIVE values and are updated by the
+    # dashboard when the operator switches preset.
+    aggressiveness: str = "moderate"
+    min_contract_price: float = 0.10
+    min_net_edge: float = 0.045
+    # Maker entry engine (post-only + TTL + spot invalidation) to kill the taker fee.
+    maker_entries: bool = True
+    maker_entry_ttl_ms: float = 4000.0    # cancel a resting maker entry after this long
+    maker_spot_abort_pct: float = 0.05    # cancel if BTC spot moves >0.05% against us
+    maker_take_profit_ticks: float = 0.12  # resting maker sell at entry +12c (fee-free)
+    maker_stop_ticks: float = 0.11         # hard stop at entry -11c (max loss ~-$0.45)
 
     @field_validator(
         "polymarket_max_contract_price",
@@ -86,6 +126,7 @@ class TradingConfig(BaseModel):
         "polymarket_cap_pct",
         "polymarket_exposure_pct",
         "chase_guard_pct",
+        "longshot_guard_pct",
         "entry_warmup_seconds",
     )
     @classmethod
@@ -93,6 +134,20 @@ class TradingConfig(BaseModel):
         if v <= 0:
             raise ValueError("must be positive")
         return v
+
+
+class BaselineConfig(BaseModel):
+    """Baseline 15m engine risk caps (distinct from the whale lane)."""
+
+    # Hard price ceiling for the baseline engine: never buy above this fraction.
+    max_contract_price: float = 0.72
+
+
+class WhaleConfig(BaseModel):
+    """Kings Picks / whale lane risk caps (distinct from the baseline engine)."""
+
+    # Hard price ceiling for the whale lane: never buy a binary above this.
+    max_contract_price: float = 0.90
 
 
 class PolymarketConfig(BaseModel):
@@ -172,15 +227,86 @@ class CrowdFollowConfig(StrategyConfig):
     min_contract_price: float = 0.60
 
 
+class CrowdFadeConfig(StrategyConfig):
+    """Shadow-only inverse of crowd_follow (never routes to live)."""
+
+    enabled: bool = False
+    shadow_only: bool = True
+    min_time_remaining: int = 180
+    max_time_remaining: int = 300
+    min_contract_price: float = 0.60
+
+
 class IvMispricingConfig(StrategyConfig):
     min_divergence: float = 0.02
+
+
+class AltcoinGuardConfig(BaseModel):
+    """ETH/SOL (KXETH15M / KXSOL15M) calibration + entry-guard parameters.
+
+    Two halves: (1) the log-odds (logit) shrinkage the ``_build_context`` applies
+    to the BTC-trained ensemble on thin altcoin books, and (2) the time-regime
+    price/conviction floors enforced by ``altcoin_entry_guard``. All values are
+    safe hot-reload defaults.
+    """
+
+    # --- _build_context log-odds shrinkage ---
+    w_base: float = 0.50  # structural book-anchor weight (higher than BTC)
+    time_decay_start_sec: float = 240.0  # start ramping w_book below this
+    time_decay_max_penalty: float = 0.35  # max extra w_book at ~60s remaining
+    velocity_relief: float = 0.20  # w_book reduction on a real BTC lead-lag impulse
+    velocity_threshold_bps: float = 12.0  # BTC 15s velocity needed for relief
+    velocity_relief_min_remaining_sec: float = 180.0  # only before this much left
+    # --- Unified 4-asset entry guard (BTC, ETH, SOL, XRP) ---
+    # The SAME boundaries are applied to every asset lane; there is no BTC exception.
+    min_prob: float = 0.55  # directional conviction floor on every entry
+    min_edge: float = 0.05  # fee-adjusted edge floor (net of Kalshi V2 fee drag)
+    early_min_entry_price: float = 0.30  # lower bound of the accepted price band
+    max_entry_price: float = 0.80  # upper bound of the accepted price band
+    max_edge: float = 0.35  # cap model-vs-book divergence (anti-overconfidence)
+    late_window_sec: float = 90.0  # final 90s = late window
+    late_min_prob: float = 0.65  # late window needs stronger conviction
+    fee_rate: float = 0.07  # Kalshi V2 taker fee coefficient: rate * p * (1 - p)
+    # --- Auto-tuner governed fields (see btc_edge.brain.auto_tuner) ---
+    # ``confluence_boost``/``confluence_penalty`` scale the wager when the Whale
+    # call and the in-house brain AGREE vs DISAGREE. ``block_negative_ev_above_frozen``
+    # is off by default: the tuner turns it on only when the historical 70c+ tier
+    # is measured as fee-negative.
+    confluence_boost: float = 1.00
+    confluence_penalty: float = 1.00
+    frozen_price_floor: float = 0.70
+    block_negative_ev_above_frozen: bool = False
+    # --- Legacy aliases (kept so older config.yaml files still validate) ---
+    late_threshold_sec: float = 90.0  # mirror of late_window_sec
+    late_min_entry_price: float = 0.30  # mirror of early_min_entry_price
+    final_threshold_sec: float = 90.0  # mirror of late_window_sec
+    final_min_entry_price: float = 0.30
+    final_min_prob: float = 0.65
 
 
 class StrategiesConfig(BaseModel):
     late_scalp: LateScalpConfig = Field(default_factory=LateScalpConfig)
     market_maker: MarketMakerConfig = Field(default_factory=MarketMakerConfig)
     crowd_follow: CrowdFollowConfig = Field(default_factory=CrowdFollowConfig)
+    crowd_fade: CrowdFadeConfig = Field(default_factory=CrowdFadeConfig)
     iv_mispricing: IvMispricingConfig = Field(default_factory=IvMispricingConfig)
+
+
+class HourlyConfig(BaseModel):
+    """Isolated hourly sniper lane: EST-window-gated Kalshi hourly BTC lane.
+
+    Paper-first by design: even with ``enabled=True``, no live order routes unless
+    ``trading.mode == "live"`` AND ``ALLOW_LIVE_TRADING == "TRUE"`` (enforced by the
+    shared router, never re-implemented here).
+    """
+
+    enabled: bool = True
+    target_hours_est: list[int] = Field(default_factory=lambda: [15, 17])  # 3 PM, 5 PM
+    max_stake_usd: float = 0.40
+    max_daily_drawdown_usd: float = 25.0
+    min_edge: float = 0.70
+    entry_window_minutes: int = 30
+    force_flat_minutes_before_close: int = 10
 
 
 class MlConfig(BaseModel):
@@ -245,6 +371,92 @@ class OllamaConfig(BaseModel):
     timeout_seconds: float = 2.0  # hard cap per verdict (7B needs ~0.7-2.0s)
 
 
+class OpenRouterConfig(BaseModel):
+    """OpenRouter primary LLM provider (OpenAI-compatible ``/chat/completions``).
+
+    ``api_key`` has NO default on purpose: an empty key disables the remote
+    primary so the engine runs on the local Ollama fallback alone. The value is
+    read from ``OPENROUTER_API_KEY`` (env/.env) — never committed to YAML.
+    """
+
+    primary_provider: str = "openrouter"
+    api_key: str = ""
+    base_url: str = "https://openrouter.ai/api/v1"
+    primary_model: str = "deepseek/deepseek-chat-v3-0324"
+    fast_model: str = "qwen/qwen-2.5-coder-32b-instruct"
+    timeout_ms: int = 2200  # 2.2s hard cap for the primary leg
+    app_name: str = "BTC-Edge"
+    site_url: str = ""
+
+    @classmethod
+    def from_env(cls) -> OpenRouterConfig:
+        """Build from the flat ``OPENROUTER_*`` / ``LLM_PRIMARY_PROVIDER`` keys."""
+        _load_dotenv_once()
+
+        def s(name: str, default: str) -> str:
+            raw = os.getenv(name)
+            return raw.strip() if raw and raw.strip() else default
+
+        def i(name: str, default: int) -> int:
+            raw = os.getenv(name)
+            if not raw or not raw.strip():
+                return default
+            try:
+                return int(float(raw.strip()))
+            except (TypeError, ValueError):
+                return default
+
+        return cls(
+            primary_provider=s("LLM_PRIMARY_PROVIDER", "openrouter"),
+            api_key=s("OPENROUTER_API_KEY", ""),
+            base_url=s("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
+            primary_model=s(
+                "OPENROUTER_PRIMARY_MODEL", "deepseek/deepseek-chat-v3-0324"
+            ),
+            fast_model=s(
+                "OPENROUTER_FAST_MODEL", "qwen/qwen-2.5-coder-32b-instruct"
+            ),
+            timeout_ms=i("OPENROUTER_TIMEOUT_MS", 2200),
+            app_name=s("OPENROUTER_APP_NAME", "BTC-Edge"),
+            site_url=s("OPENROUTER_SITE_URL", ""),
+        )
+
+
+class LLMConfig(BaseModel):
+    """LLM provider policy: OpenRouter primary -> local Ollama hot fallback.
+
+    ``ollama_fallback_enabled`` keeps the local 7B model as the automatic
+    fallback whenever OpenRouter times out, rate-limits or runs out of credits.
+    """
+
+    openrouter: OpenRouterConfig = Field(default_factory=OpenRouterConfig)
+    ollama_fallback_enabled: bool = True
+    ollama_base_url: str = "http://127.0.0.1:11434"
+    ollama_model: str = "qwen2.5-coder:7b"
+
+    @classmethod
+    def from_env(cls) -> LLMConfig:
+        """Build from ``OPENROUTER_*`` / ``OLLAMA_*`` flat env keys."""
+        _load_dotenv_once()
+
+        def s(name: str, default: str) -> str:
+            raw = os.getenv(name)
+            return raw.strip() if raw and raw.strip() else default
+
+        def b(name: str, default: bool) -> bool:
+            raw = os.getenv(name)
+            if not raw or not raw.strip():
+                return default
+            return raw.strip().lower() in {"1", "true", "yes", "on", "y"}
+
+        return cls(
+            openrouter=OpenRouterConfig.from_env(),
+            ollama_fallback_enabled=b("OLLAMA_FALLBACK_ENABLED", True),
+            ollama_base_url=s("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
+            ollama_model=s("OLLAMA_MODEL", "qwen2.5-coder:7b"),
+        )
+
+
 class Settings(BaseSettings):
     """Top-level settings: YAML file + environment variables."""
 
@@ -257,11 +469,15 @@ class Settings(BaseSettings):
     )
 
     trading: TradingConfig = Field(default_factory=TradingConfig)
+    baseline: BaselineConfig = Field(default_factory=BaselineConfig)
+    whale: WhaleConfig = Field(default_factory=WhaleConfig)
     polymarket: PolymarketConfig = Field(default_factory=PolymarketConfig)
     kalshi: KalshiConfig = Field(default_factory=KalshiConfig)
     connectors: ConnectorsConfig = Field(default_factory=ConnectorsConfig)
     features: FeaturesConfig = Field(default_factory=FeaturesConfig)
     strategies: StrategiesConfig = Field(default_factory=StrategiesConfig)
+    hourly: HourlyConfig = Field(default_factory=HourlyConfig)
+    altcoin_guard: AltcoinGuardConfig = Field(default_factory=AltcoinGuardConfig)
     ml: MlConfig = Field(default_factory=MlConfig)
     news: NewsConfig = Field(default_factory=NewsConfig)
     ai: AIConfig = Field(default_factory=AIConfig)
@@ -271,6 +487,8 @@ class Settings(BaseSettings):
     web: WebConfig = Field(default_factory=WebConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     ollama: OllamaConfig = Field(default_factory=OllamaConfig)
+    # LLM provider policy: OpenRouter primary -> local Ollama hot fallback.
+    llm: LLMConfig = Field(default_factory=LLMConfig.from_env)
 
     # Environment-only overrides (also read from .env).
     allow_live_trading: bool = Field(default=False, alias="ALLOW_LIVE_TRADING")
@@ -293,8 +511,84 @@ class Settings(BaseSettings):
     # ``gusto_mode_timeout_seconds`` so it can never leak indefinitely.
     gusto_mode_keyword: str = Field(default="", alias="GUSTO_MODE_KEYWORD")
     gusto_mode_timeout_seconds: int = Field(default=900, alias="GUSTO_MODE_TIMEOUT_SECONDS")
+    # Kalshi Partner Account (@knowthyself777) configuration
+    kalshi_partner_enabled: bool = Field(default=False, alias="KALSHI_PARTNER_ENABLED")
+    kalshi_partner_api_key_id: str = Field(default="", alias="KALSHI_PARTNER_API_KEY_ID")
+    kalshi_partner_private_key: str = Field(default="", alias="KALSHI_PARTNER_PRIVATE_KEY")
+    kalshi_partner_alloc_pct: float = Field(default=0.10, alias="KALSHI_PARTNER_ALLOC_PCT")
+    # Kalshi SHIPMATE Account (3rd execution wallet, @l1lmanss). 1:1 feature
+    # parity with the PARTNER lane: its own credentials, sizing state, ledger
+    # rows, settlement grading and Telegram controls. The key type is detected
+    # from the PEM by ``KalshiSigner`` (Ed25519 PKCS#8 or legacy RSA-PSS).
+    kalshi_shipmate_enabled: bool = Field(default=False, alias="KALSHI_SHIPMATE_ENABLED")
+    kalshi_shipmate_api_key_id: str = Field(default="", alias="KALSHI_SHIPMATE_API_KEY_ID")
+    kalshi_shipmate_private_key: str = Field(default="", alias="KALSHI_SHIPMATE_PRIVATE_KEY")
+    kalshi_shipmate_alloc_pct: float = Field(default=0.10, alias="KALSHI_SHIPMATE_ALLOC_PCT")
+    # Kalshi KAIDONNO Account (4th execution wallet, @kaidonno). 1:1 feature
+    # parity with the PARTNER lane: its own credentials, sizing state, ledger
+    # rows, settlement grading and Telegram controls. The key type is detected
+    # from the PEM by ``KalshiSigner`` (Ed25519 PKCS#8 or legacy RSA-PSS).
+    kalshi_kaidonno_enabled: bool = Field(default=False, alias="KALSHI_KAIDONNO_ENABLED")
+    kalshi_kaidonno_api_key_id: str = Field(default="", alias="KALSHI_KAIDONNO_API_KEY_ID")
+    kalshi_kaidonno_private_key: str = Field(default="", alias="KALSHI_KAIDONNO_PRIVATE_KEY")
+    kalshi_kaidonno_alloc_pct: float = Field(default=0.10, alias="KALSHI_KAIDONNO_ALLOC_PCT")
 
-    @field_validator("allow_live_trading", "kalshi_use_demo", mode="before")
+    # Whale/Knight EXIT-LANE POLICY (see ``dual_executor.whale_exit_always_full``):
+    #   WHALE_EXIT_ALWAYS_FULL = true  -> "Partly closed" still liquidates 100%.
+    #   WHALE_EXIT_ALWAYS_FULL = false -> "Partly closed" sells 50% (rounded up).
+    #   WHALE_FLIP_AUTO_ENTRY = false (default) -> a flip/switch only SELLS the old
+    #       position; it never auto-opens the opposite side. Set true to place the
+    #       opposite-side entry AFTER a successful flip exit (guarded in the listener).
+    whale_exit_always_full: bool = Field(default=True, alias="WHALE_EXIT_ALWAYS_FULL")
+    whale_flip_auto_entry: bool = Field(default=False, alias="WHALE_FLIP_AUTO_ENTRY")
+
+    # Reverse-SSH tunnel supervisor (Vultr relay -> local Discord bridge). Runs
+    # INSIDE the engine as a background task, replacing the desktop console
+    # launcher. ``TUNNEL_ENABLED=false`` disables it (e.g. when running the tunnel
+    # as a dedicated OS service instead).
+    tunnel_enabled: bool = Field(default=True, alias="TUNNEL_ENABLED")
+    tunnel_host: str = Field(default="216.128.145.39", alias="TUNNEL_HOST")
+    tunnel_user: str = Field(default="rdpuser", alias="TUNNEL_USER")
+    tunnel_remote_port: int = Field(default=4555, alias="TUNNEL_REMOTE_PORT")
+    tunnel_local_port: int = Field(default=4555, alias="TUNNEL_LOCAL_PORT")
+    tunnel_key_path: str = Field(default="~/.ssh/id_ed25519", alias="TUNNEL_KEY_PATH")
+
+    # Lead-lagational mode.
+    #   OFF    -> engine disabled (no tick feeding / evaluation).
+    #   SHADOW -> engine runs, edge stored for observation, NEVER alters live logic.
+    #   ACTIVE -> engine runs + edge may influence the risk gate (only when
+    #             ``lead_lag_confidence_scaling`` is also True).
+    lead_lag_mode: str = Field(default="SHADOW", alias="LEAD_LAG_MODE")
+    lead_lag_min_net_edge_bps: float = Field(default=5.0, alias="LEAD_LAG_MIN_NET_EDGE_BPS")
+    lead_lag_confidence_scaling: bool = Field(default=False, alias="LEAD_LAG_CONFIDENCE_SCALING")
+
+    # Rocket chart account-telemetry strip (``Bal:`` / ``W/L:`` / ``Net:``).
+    # DISABLED by default so the mini-app never renders wallet balance, win-rate
+    # or (simulated) net PnL in the live price-vs-strike panel. Set
+    # ``SHOW_ROCKET_ACCOUNT_TELEMETRY=true`` to restore them.
+    show_rocket_account_telemetry: bool = Field(default=False, alias="SHOW_ROCKET_ACCOUNT_TELEMETRY")
+
+    @field_validator("lead_lag_mode", mode="before")
+    @classmethod
+    def _validate_lead_lag_mode(cls, v: object) -> object:
+        if isinstance(v, str):
+            v = v.strip().upper()
+            if v in {"OFF", "SHADOW", "ACTIVE"}:
+                return v
+            return "SHADOW"  # fail-safe default
+        return "SHADOW"
+
+    @field_validator("lead_lag_min_net_edge_bps", mode="before")
+    @classmethod
+    def _coerce_lead_lag_edge(cls, v: object) -> object:
+        if isinstance(v, str):
+            try:
+                return float(v)
+            except ValueError:
+                return 5.0
+        return v
+
+    @field_validator("allow_live_trading", "kalshi_use_demo", "lead_lag_confidence_scaling", "show_rocket_account_telemetry", mode="before")
     @classmethod
     def _coerce_bool(cls, v: object) -> object:
         if isinstance(v, str):

@@ -189,6 +189,23 @@ def whale_flip_auto_entry() -> bool:
         except Exception:  # noqa: BLE001 - config must never break an exit
             return False
     return raw.strip().lower() in ("true", "1", "yes", "on")
+
+
+def whale_flip_max_wager_usd() -> float:
+    """The hard dollar cap on a single whale-flip opposite-side leg.
+
+    A flip must never blindly reuse the full tenant entry sizing (which can be a
+    large % of bankroll); the flip leg is capped at this USD figure. Conservative
+    default ($10); override with ``WHALE_FLIP_MAX_WAGER_USD``.
+    """
+    import os
+
+    raw = os.getenv("WHALE_FLIP_MAX_WAGER_USD", "10").strip()
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = 10.0
+    return max(0.0, value)
 #: Marketable-limit offset under the live best bid, in dollars (3 cents).
 WHALE_EXIT_BID_OFFSET = 0.03
 #: Hard price floor for an exit limit — never dump contracts below 5 cents.
@@ -609,6 +626,9 @@ class DualKalshiExecutor:
         # Last arbiter verdict, so the listener can render the caution banner and
         # wire the Force-15% override buttons without re-running the gate.
         self.last_verdict: ArbiterVerdict | None = None
+        #: Optional hard dollar cap on whale-flip opposite-side legs. Set by
+        #: :meth:`execute_whale_flip` so flip entries never reuse full sizing.
+        self._flip_wager_cap_usd: float | None = None
 
     @staticmethod
     def _config_from_settings() -> PartnerConfig:
@@ -865,6 +885,14 @@ class DualKalshiExecutor:
         # 1-contract minimum floor: never silently round a valid call to zero when
         # the account can still afford one contract above its locked vault floor.
         contracts = contracts_for(sizing, price_cents, min_contracts=1)
+        # WHALE-FLIP cap: a flip leg never exceeds ``WHALE_FLIP_MAX_WAGER_USD``.
+        # The cap is only armed by ``execute_whale_flip``; the normal whale-entry
+        # path leaves ``_flip_wager_cap_usd`` at None and sizes unchanged.
+        cap_usd = self._flip_wager_cap_usd
+        if cap_usd is not None and cap_usd > 0 and price > 0:
+            max_contracts = max(1, int(cap_usd / price))
+            if contracts > max_contracts:
+                contracts = max_contracts
         summary = sizing.summary()
         if contracts < 1:
             # Explicit, dollar-accurate skip reason. ``locked_bankroll_insufficient``
@@ -2257,11 +2285,16 @@ class DualKalshiExecutor:
         logger.info(
             "whale flip: %s -> %s entry on %s", exited_side, opposite, new_signal.ticker
         )
+        # Arm the flip wager cap so the opposite-side entry cannot reuse full
+        # tenant sizing; the normal whale-entry path leaves this at None.
+        self._flip_wager_cap_usd = whale_flip_max_wager_usd()
         try:
             entry = await self.execute_whale_signal(new_signal)
         except Exception as exc:  # noqa: BLE001 - a flip entry must not raise
             logger.error("whale flip: opposite-side entry failed: %s", exc)
             entry = {"status": "error", "reason": "flip_entry_failed", "error": str(exc)[:160]}
+        finally:
+            self._flip_wager_cap_usd = None
 
         # Stamp the flip metadata on the completion ledger for every filled wallet
         # so the flipped leg links back to the parent contract + direction.

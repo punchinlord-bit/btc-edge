@@ -210,3 +210,76 @@ def test_sell_retries_transient_rejection_then_fills():
     assert leg["status"] == "filled"
     assert client.sell_attempts == 2  # one transient failure + one success
     assert leg["contracts"] == 5
+
+
+# --- (6) WHALE_FLIP_MAX_WAGER_USD risk cap ---------------------------------
+def test_whale_flip_max_wager_usd_default_and_env(monkeypatch):
+    from btc_edge.kings_picks.dual_executor import whale_flip_max_wager_usd
+
+    monkeypatch.delenv("WHALE_FLIP_MAX_WAGER_USD", raising=False)
+    assert whale_flip_max_wager_usd() == 10.0  # conservative default
+    monkeypatch.setenv("WHALE_FLIP_MAX_WAGER_USD", "25")
+    assert whale_flip_max_wager_usd() == 25.0
+
+
+def test_execute_whale_flip_arms_and_resets_wager_cap(monkeypatch, tmp_path):
+    monkeypatch.setenv("WHALE_FLIP_MAX_WAGER_USD", "7")
+    store = WhaleScoreLedgerStore(tmp_path / "w.db")
+    ex = object.__new__(DualKalshiExecutor)
+    ex.score_store = store
+    captured: dict[str, object] = {}
+
+    async def fake_execute_whale_signal(sig):
+        captured["cap"] = ex._flip_wager_cap_usd
+        return {}
+
+    ex.execute_whale_signal = fake_execute_whale_signal  # type: ignore[method-assign]
+
+    signal = KingsSignal(side="no", ticker="KXBTC15M-X", raw_text="Closed, switching to UP", action=ACTION_EXIT)
+    exit_result = {"ticker": "KXBTC15M-X", "is_flip": True, "admin": {"status": "filled"}}
+
+    asyncio.run(ex.execute_whale_flip(signal, exit_result))
+    assert captured["cap"] == 7.0  # cap armed during the flip entry
+    assert ex._flip_wager_cap_usd is None  # reset after
+
+
+class _FakeCfg:
+    bot_enabled = True
+
+    def summary(self):
+        return ""
+
+
+class _FakeSizing:
+    wager_cents = 100000
+    available_cash_cents = 100000
+    tier = "STANDARD"
+
+    def summary(self):
+        return ""
+
+
+class _FakeWalletStore:
+    def get(self, account_key):
+        return _FakeCfg()
+
+    def compute_sizing(self, *args, **kwargs):
+        return _FakeSizing()
+
+
+def test_flip_wager_cap_limits_contracts(monkeypatch):
+    from btc_edge.kings_picks import dual_executor as de
+
+    ex = object.__new__(de.DualKalshiExecutor)
+    ex.wallet_config_store = _FakeWalletStore()
+    ex._flip_wager_cap_usd = 10.0
+    # Force a huge contract count so the cap is what constrains the flip leg.
+    monkeypatch.setattr(de, "contracts_for", lambda sizing, price_cents, min_contracts=1: 1000)
+
+    plan = {
+        "status": "planned", "ticker": "KXBTC15M-X", "side": "yes",
+        "price": 0.20, "tier": "STANDARD", "equity_usd": 5000.0,
+    }
+    out = ex._apply_wallet_sizing(plan, "ADMIN", None)
+    assert out["contracts"] == 50  # int(10 / 0.20) = 50, capped from 1000
+

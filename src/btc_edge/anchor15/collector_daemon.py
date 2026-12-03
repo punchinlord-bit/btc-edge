@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import logging
 import os
 import sys
@@ -45,6 +46,58 @@ logger = logging.getLogger(__name__)
 ALERT_COOLDOWN_S = 60.0
 _alert_cooldown: dict[str, float] = {}
 _first_cycle = True
+
+
+# --- Fleet Intelligence / Crow's Nest broadcast gating -----------------------
+def fleet_intel_enabled() -> bool:
+    """Whether the Fleet Intelligence / Crow's Nest broadcast is enabled.
+
+    Defaults to FALSE so the intelligence broadsheet never spams the group. Set
+    ``ENABLE_FLEET_INTEL_BROADCAST=true`` to opt in.
+    """
+    return os.getenv("ENABLE_FLEET_INTEL_BROADCAST", "false").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def fleet_intel_min_interval() -> float:
+    """Minimum seconds between Fleet Intelligence editions (default 3600s / 1h)."""
+    try:
+        return max(60.0, float(os.getenv("FLEET_INTEL_MIN_INTERVAL_SEC", "3600")))
+    except (TypeError, ValueError):
+        return 3600.0
+
+
+#: Last edition timestamp + content hash (cooldown + content-change gates).
+_last_edition_ts: float = 0.0
+_last_edition_hash: str = ""
+
+
+def _digest_hash(digests: list[Digest]) -> str:
+    """Stable content hash of a digest batch (deduped source ids)."""
+    ids = sorted(str(d.source_id) for d in digests)
+    return hashlib.sha256("|".join(ids).encode("utf-8")).hexdigest()
+
+
+def _broadcast_edition_allowed(digests: list[Digest], now: float) -> tuple[bool, str]:
+    """Gate the Fleet Intelligence edition: disabled / cooldown / no-content.
+
+    Side effect: when the gate returns ``"ok"`` it records the broadcast timestamp
+    + content hash so the NEXT call is correctly cooldown/duplicate-gated.
+    """
+    global _last_edition_ts, _last_edition_hash
+    if not fleet_intel_enabled():
+        return False, "fleet_intel_disabled"
+    if not digests:
+        return False, "no_new_digests"
+    if now - _last_edition_ts < fleet_intel_min_interval():
+        return False, "min_interval_cooldown"
+    digest_hash = _digest_hash(digests)
+    if digest_hash == _last_edition_hash:
+        return False, "duplicate_digest"
+    _last_edition_ts = now
+    _last_edition_hash = digest_hash
+    return True, "ok"
 
 
 async def run_collect(
@@ -104,7 +157,13 @@ async def run_once(
 ) -> dict[str, Any]:
     """One full cycle: pulse + collect + format + (optionally) publish."""
     pulse = await run_pulse(client)
-    digests = await run_collect(client, semaphore, health)
+    # When Fleet Intelligence is disabled (the default), skip the idle
+    # RSS/YouTube/X polling entirely — the digest store is only consumed by the
+    # Crow's Nest edition, which is also gated off.
+    if fleet_intel_enabled():
+        digests = await run_collect(client, semaphore, health)
+    else:
+        digests = []
 
     ticker = (pulse.get("context") or {}).get("ticker") or "KXBTC15M"
     net_edge = pulse.get("net_edge")
@@ -139,14 +198,21 @@ async def run_once(
             await post_html(alert_target, alert_html)
             _alert_cooldown[key] = time.time() + ALERT_COOLDOWN_S
 
-    # Breaking items post immediately; routine items batch into editions.
+    # Breaking items post immediately; routine items batch into editions — but the
+    # WHOLE Fleet Intelligence broadcast is hard-gated: disabled by default, with a
+    # 1h minimum cooldown and a strict content-change (no duplicate / no empty)
+    # gate, so it can never spam the group every 1-2 minutes.
     digest_target = digest_chat_id()
-    for b in breaking:
-        await post_digest(kind=b.kind, title=b.title, url=b.url, summary=b.summary,
-                          chat_id=digest_target)
-    for e in editions:
-        if digest_target:
-            await post_html(digest_target, e)
+    allowed, gate_reason = _broadcast_edition_allowed(digests, time.time())
+    if allowed:
+        for b in breaking:
+            await post_digest(kind=b.kind, title=b.title, url=b.url, summary=b.summary,
+                              chat_id=digest_target)
+        for e in editions:
+            if digest_target:
+                await post_html(digest_target, e)
+    else:
+        logger.info("collector daemon: Fleet Intelligence edition skipped (%s)", gate_reason)
 
     # Maintenance: prune old digests so SQLite never bloats.
     try:

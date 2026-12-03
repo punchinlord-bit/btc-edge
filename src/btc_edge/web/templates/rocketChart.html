@@ -303,6 +303,10 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
       if (!r.ok) return;
       const t = await r.json();
       const v = (t.venues && t.venues[VENUE]) ? t.venues[VENUE] : t;
+      // Account-telemetry strip (Bal:/W/L:/Net:) — hidden unless the backend
+      // explicitly enables SHOW_ROCKET_ACCOUNT_TELEMETRY=true.
+      const showAcct = t.showAccountTelemetry === true;
+      document.querySelectorAll('.wl-box').forEach(el => { el.style.display = showAcct ? '' : 'none'; });
       // Play the celebration sound when the backend bumps the profitable-sell counter.
       const seq = (t.sellWinSeq || 0);
       if (lastSellWinSeq === null) { lastSellWinSeq = seq; }

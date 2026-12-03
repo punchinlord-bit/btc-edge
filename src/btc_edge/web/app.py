@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import time
 from pathlib import Path
@@ -19,6 +20,7 @@ from btc_edge.execution.killswitch import KillSwitch
 from btc_edge.execution.ops_monitor import OpsMonitor, run_preflight
 from btc_edge.ml.ai_assistant import AIAssistant, build_assistant
 from btc_edge.ml.strategy_registry import Registry
+from btc_edge.web import market_data
 
 app = FastAPI(title="BTC-Edge Dashboard")
 
@@ -77,6 +79,20 @@ class EngineState:
         self.price_history: list[tuple[float, float]] = []
         self.polymarket_markets: dict[str, dict[str, Any]] = {}
         self.kalshi_market: dict[str, Any] = {}
+        # Altcoin micro-engines (KXETH15M / KXSOL15M): parallel spot prices + markets.
+        self.eth_price: float | None = None
+        self.sol_price: float | None = None
+        self.eth_price_history: list[tuple[float, float]] = []
+        self.sol_price_history: list[tuple[float, float]] = []
+        self.kalshi_eth_market: dict[str, Any] = {}
+        self.kalshi_sol_market: dict[str, Any] = {}
+        # Hourly crypto series (KXBTCD / KXETHD) discovered at the top of each hour.
+        self.hourly_markets: dict[str, list[dict[str, Any]]] = {}
+        # Active SOL/XRP DEX liquidity pairs (Phantom/Ripple), registered into the
+        # central desk state so they are eligible for the lane-tagged formatter.
+        self.dex_lanes: dict[str, dict[str, Any]] = {}
+        # Lead-lag microstructure edge snapshot (SHADOW observation / ACTIVE signal).
+        self.lead_lag_edge: dict[str, Any] = {}
         # Our model's own up-probability per venue (the "ahead" reading vs market).
         self.model_prob: dict[str, float] = {}
         # DeepSeek oracle's cached p_up (None until the first successful call).
@@ -86,6 +102,15 @@ class EngineState:
         self.attribution: dict[str, dict[str, float]] = {}
         # 20-agent swarm consensus per venue (quorum/dispersion/net-edge telemetry).
         self.swarm: dict[str, dict[str, Any]] = {}
+        # Altcoin (KXETH15M / KXSOL15M) calibration + guard runtime state for the
+        # Telegram /brain_stats diagnostic: the current log-odds shrinkage weight
+        # and a rolling counter of blocked entries.
+        self.altcoin_w_book: float = 0.0
+        self.altcoin_blocked: dict[str, int] = {
+            "blocked": 0,
+            "late_longshot": 0,
+            "overconfident": 0,
+        }
         self.feed_updated_at: float = 0.0
         self.recent_trades: list[dict[str, Any]] = []
         self.trade_totals: dict[str, float] = {}
@@ -95,6 +120,8 @@ class EngineState:
         self.nightly_analysis: dict[str, Any] = {}
         self.gusto_mode: bool = False
         self.gusto_armed_at: float = 0.0
+        self.whale_mode: bool = False
+        self.kings_picks: dict[str, Any] = {}
         self.bot_bets: list[dict[str, Any]] = []
         self.kalshi_auth_status: str = "unknown"
         self.bot_status: dict[str, str] = {}
@@ -102,6 +129,13 @@ class EngineState:
         # Monotonic counter bumped on every profitable sell/exit. The dashboard
         # watches this to play the "yeaaa" celebration sound on a win.
         self.sell_win_seq: int = 0
+        # Maker-entry + realized reward:risk telemetry (surfaced on the dashboard).
+        self.entry_modes: dict[str, int] = {
+            "maker_filled": 0, "maker_ttl_canceled": 0, "maker_spot_aborted": 0
+        }
+        # True while the active 15m round is being skipped (suppress routine pings).
+        self.round_skipped: bool = False
+        self.realized_rr: dict[str, float | None] = {"avg_win": 0.0, "avg_loss": 0.0, "rr_ratio": None}
         self.spot_prices: dict[str, float | None] = {"kalshi": None, "polymarket": None}
         self.spot_ts: dict[str, float] = {"kalshi": 0.0, "polymarket": 0.0}
         # Local Ollama 7B execution gate status (blinking panel indicator).
@@ -113,6 +147,11 @@ class EngineState:
             "num_verdicts": 0,
             "num_vetoes": 0,
             "num_timeouts": 0,
+            # OpenRouter-primary routing (execution gate): which engine answered
+            # and whether the remote primary is currently live for the gate.
+            "last_provider": "",
+            "primary_enabled": False,
+            "primary_model": "",
         }
         self.updated_at: float = time.time()
 
@@ -148,6 +187,8 @@ class EngineState:
             "bot_status": self.bot_status,
             "last_settled_bet": self.last_settled_bet,
             "sell_win_seq": self.sell_win_seq,
+            "entry_modes": self.entry_modes,
+            "realized_rr": self.realized_rr,
             "feed_updated_at": self.feed_updated_at,
             "ollama_status": self.ollama_status,
             "updated_at": self.updated_at,
@@ -191,6 +232,39 @@ def set_ollama_gate(gate: Any) -> None:
     """Register the live Ollama gate (called once from run_engine.py)."""
     global _ollama_gate
     _ollama_gate = gate
+
+
+# Live TradingLoop reference (set by run_engine.py) so the dashboard can switch the
+# operator-pickable aggressiveness preset at runtime.
+_trading_loop: Any = None
+_kings_listener: Any = None
+
+
+def set_trading_loop(loop: Any) -> None:
+    global _trading_loop
+    _trading_loop = loop
+
+
+def set_kings_picks(listener: Any) -> None:
+    global _kings_listener
+    _kings_listener = listener
+
+
+def get_aggressiveness() -> dict[str, Any]:
+    """Current aggressiveness + available presets (booleans/names only, no secrets)."""
+    from btc_edge.execution.risk_gate import DEFAULT_MIN_NET_EDGE, TRADING_PRESETS
+
+    current = _settings.trading.aggressiveness
+    presets = []
+    for name, p in TRADING_PRESETS.items():
+        presets.append({
+            "name": name,
+            "min_contract_price": p.get("min_contract_price", 0.0),
+            # `min_net_edge` is only present on some presets; fall back to the
+            # configured single edge floor when a preset omits it (safe .get).
+            "min_net_edge": p.get("min_net_edge", DEFAULT_MIN_NET_EDGE),
+        })
+    return {"current": current, "presets": presets}
 
 # ---- Champion/Challenger gate + operator readiness (booleans only, no secrets) ----
 _OPERATORS = [
@@ -283,6 +357,22 @@ def _apply_kill(armed: bool, source: str) -> None:
 
 @app.get("/api/status", dependencies=[Depends(require_auth)])
 def status() -> JSONResponse:
+    hourly_status = None
+    if _trading_loop is not None and getattr(_trading_loop, "hourly_lane", None) is not None:
+        hourly_status = _trading_loop.hourly_lane.status()
+    wallet_budget = None
+    if _trading_loop is not None and getattr(_trading_loop, "wallet_scaler", None) is not None:
+        wallet_budget = _trading_loop.wallet_scaler.banner()
+    # Whale Shark lane status (isolated, experimental). Fail-safe: a load error
+    # never breaks /api/status, it just reports the lane as unavailable.
+    whale_shark_status: dict[str, Any]
+    try:
+        from btc_edge.lanes.whale_shark import load_config
+        from btc_edge.lanes.whale_shark.alerts import api_status_block
+
+        whale_shark_status = api_status_block(load_config())
+    except Exception as exc:  # noqa: BLE001 - status must never raise
+        whale_shark_status = {"lane": "whale_shark", "available": False, "error": str(exc)}
     return JSONResponse(
         {
             "mode": engine_state.mode,
@@ -291,8 +381,62 @@ def status() -> JSONResponse:
             "live_allowed": _settings.live_trading_allowed(),
             "trade_only_keys": _settings.safety.trade_only_keys,
             "ollama_status": engine_state.ollama_status,
+            "llm_status": _llm_status_snapshot(),
+            "hourly": hourly_status,
+            "wallet_budget": wallet_budget,
+            "whale_shark": whale_shark_status,
         }
     )
+
+
+def _llm_status_snapshot() -> dict[str, Any]:
+    """Secret-free OpenRouter/Ollama routing snapshot (never raises)."""
+    try:
+        from btc_edge.ml.llm_provider import llm_status
+
+        return llm_status()
+    except Exception as exc:  # noqa: BLE001 - status must never break the endpoint
+        return {"error": str(exc)[:120]}
+
+
+@app.get("/api/kings_picks/status", dependencies=[Depends(require_auth)])
+def kings_picks_status() -> JSONResponse:
+    if _kings_listener is None:
+        return JSONResponse({
+            "status": "not_started", "has_token": False, "channel_id": 0,
+            "mode": "STANDBY - SHADOW LOGGING", "calls_logged": 0,
+        })
+    return JSONResponse(_kings_listener.status_report())
+
+
+@app.get("/api/kings_picks/config", dependencies=[Depends(require_auth)])
+def kings_picks_config() -> JSONResponse:
+    if _kings_listener is None:
+        return JSONResponse({
+            "has_token": False, "channel_id": 0, "per_trade_usd": 2.0,
+            "active": False, "baseline_min_pct": 0.10,
+            "baseline_max_pct": 0.20, "kings_alloc_pct": 0.60,
+        })
+    cfg = _kings_listener.config
+    return JSONResponse({
+        "has_token": bool(cfg.discord_token),
+        "channel_id": cfg.channel_id,
+        "per_trade_usd": cfg.per_trade_usd,
+        "active": cfg.active,
+        "baseline_min_pct": cfg.baseline_min_pct,
+        "baseline_max_pct": cfg.baseline_max_pct,
+        "kings_alloc_pct": cfg.kings_alloc_pct,
+    })
+
+
+@app.get("/api/kings_picks/grader", dependencies=[Depends(require_auth)])
+def kings_picks_grader() -> JSONResponse:
+    if _kings_listener is None:
+        return JSONResponse({
+            "total_calls": 0, "wins": 0, "losses": 0, "win_rate": None,
+            "realized_pnl_usd": 0.0, "open_trades": 0,
+        })
+    return JSONResponse(_kings_listener.grader.stats())
 
 
 async def _switch_model(gate: Any, model: str) -> None:
@@ -342,8 +486,12 @@ async def ollama_switch(request: Request) -> JSONResponse:
 
 @app.get("/api/health")
 def health() -> JSONResponse:
-    """Liveness/readiness probe for Render (public, minimal output)."""
-    return JSONResponse({"status": "ok"})
+    """Liveness/readiness probe + reverse-SSH tunnel state (public, minimal)."""
+    from btc_edge.execution.tunnel_supervisor import get_tunnel_supervisor
+
+    sup = get_tunnel_supervisor()
+    tunnel = sup.snapshot() if sup is not None else {"up": None, "enabled": False}
+    return JSONResponse({"status": "ok", "tunnel": tunnel})
 
 
 @app.get("/api/nightly-analysis", dependencies=[Depends(require_auth)])
@@ -354,15 +502,10 @@ def nightly_analysis() -> JSONResponse:
 
 @app.post("/api/gusto-mode", dependencies=[Depends(require_auth)])
 async def gusto_mode(request: Request) -> JSONResponse:
-    """Arm/disarm aggressive Polymarket "gusto" recovery mode.
-
-    ARMING requires the correct ``GUSTO_MODE_KEYWORD`` (never returned to the
-    client). Disarming is always allowed. The mode auto-disarms after the
-    configured timeout so it can never leak indefinitely.
-    """
+    """Arm/disarm aggressive Polymarket "gusto" recovery mode."""
     try:
         payload = await request.json()
-    except Exception:  # noqa: BLE001 - empty/invalid body is treated as disarm
+    except Exception:  # noqa: BLE001
         payload = {}
     enabled = bool(payload.get("enabled", False))
 
@@ -380,6 +523,47 @@ async def gusto_mode(request: Request) -> JSONResponse:
         engine_state.gusto_armed_at = 0.0
 
     return JSONResponse({"gusto_mode": engine_state.gusto_mode})
+
+
+@app.post("/api/whale-mode", dependencies=[Depends(require_auth)])
+async def whale_mode(request: Request) -> JSONResponse:
+    """Toggle whale mode: /whalemode on /whalemode off.
+
+    When whale_mode == ON: ONLY KingsPicks signals execute live trades.
+    Base BTC/ETH/SOL models run in shadow mode (learning only).
+    When whale_mode == OFF: Both KingsPicks and base models execute live.
+    """
+    try:
+        payload = await request.json()
+    except Exception:  # noqa: BLE001
+        payload = {}
+
+    enabled = bool(payload.get("enabled", False))
+    engine_state.whale_mode = enabled
+
+    # Update KingsPicks config
+    try:
+        from btc_edge.kings_picks.state import get_kings_config
+        cfg = get_kings_config()
+        cfg.set("whale_mode", enabled)
+    except Exception:
+        pass
+
+    return JSONResponse({"whale_mode": engine_state.whale_mode})
+
+
+@app.get("/api/brain", dependencies=[Depends(require_auth)])
+def brain_analysis() -> JSONResponse:
+    """Brain analysis report for /brain Telegram command."""
+    try:
+        from btc_edge.db.brain import BrainStore
+        from scripts.analyze_brain import analyze_brain
+
+        brain = BrainStore()
+        data = analyze_brain(brain)
+        return JSONResponse(data)
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
 
 
 @app.get("/api/metrics", dependencies=[Depends(require_auth)])
@@ -405,6 +589,81 @@ def metrics() -> JSONResponse:
             "sell_win_seq": engine_state.sell_win_seq,
         }
     )
+
+
+@app.get("/api/candles", dependencies=[Depends(require_auth)])
+async def candles(granularity: int = 60, limit: int = 120) -> JSONResponse:
+    """Real 1m BTC-USD OHLCV candles + EMAs + realized vol + forecast fan.
+
+    The forecast fan projects from the last close to the next 15-minute Kalshi
+    window boundary, with 1σ/2σ bands derived from realized volatility and the
+    calibrated ``modelProbUp`` (drift tilt) — no fabricated numbers.
+    """
+    data = await market_data.get_candles(granularity, limit)
+    candles = data["candles"]
+    rv = data["realized_vol_60m"]
+    last = candles[-1]["c"] if candles else None
+
+    now = time.time()
+    window_end = (int(now) // 900 + 1) * 900
+    horizon = max(60.0, window_end - now)
+    model_prob = engine_state.model_prob.get("kalshi")
+
+    fan = None
+    if last is not None and rv is not None:
+        sigma_t = rv * math.sqrt(horizon / 31536000.0)
+        drift = 0.0
+        if model_prob is not None:
+            drift = (model_prob - 0.5) * 2.0 * sigma_t
+        mid = last * (1.0 + drift)
+        band = last * sigma_t
+        fan = {
+            "anchor_time": int(now),
+            "anchor_price": last,
+            "horizon_seconds": int(horizon),
+            "mid": round(mid, 2),
+            "upper_1s": round(mid + band, 2),
+            "lower_1s": round(mid - band, 2),
+            "upper_2s": round(mid + 2 * band, 2),
+            "lower_2s": round(mid - 2 * band, 2),
+            "model_prob_up": model_prob,
+        }
+
+    return JSONResponse({
+        "granularity": granularity,
+        "candles": candles,
+        "ema9": data["ema9"],
+        "ema21": data["ema21"],
+        "realized_vol_60m": rv,
+        "forecast_fan": fan,
+    })
+
+
+@app.get("/api/market-summary", dependencies=[Depends(require_auth)])
+async def market_summary() -> JSONResponse:
+    """24h stats (Coinbase → Kraken fallback) + Crypto Fear & Greed sentiment."""
+    stats = await market_data.get_24h_stats()
+    fng = await market_data.get_fear_greed()
+
+    last = stats.get("last")
+    open_ = stats.get("open")
+    change_pct = None
+    if last is not None and open_:
+        change_pct = (last - open_) / open_ * 100.0
+
+    vol_btc = stats.get("volume")
+    vol_usd = (vol_btc * last) if (vol_btc is not None and last is not None) else None
+
+    return JSONResponse({
+        "spot": last,
+        "high_24h": stats.get("high"),
+        "low_24h": stats.get("low"),
+        "volume_24h_btc": vol_btc,
+        "volume_24h_usd": vol_usd,
+        "change_24h_pct": change_pct,
+        "sentiment_value": fng.get("value"),
+        "sentiment_label": fng.get("label"),
+    })
 
 
 @app.get("/api/overview", dependencies=[Depends(require_auth)])
@@ -458,6 +717,63 @@ def news() -> JSONResponse:
             "headlines": engine_state.news_headlines,
         }
     )
+
+
+def _telemetry_signal(engine_state: EngineState, venue: str, spot: Any) -> dict[str, Any]:
+    """Derive the signal-strength / key-level fields the dashboard cards consume.
+
+    The 20-agent swarm exposes ``consensus_prob`` / ``quorum`` / ``dispersion_iqr``
+    but not the flat ``confidence`` / ``verdict`` / ``support`` / ``resistance``
+    fields ``normalizeTelemetry`` maps. This bridges that gap so the SIGNAL
+    STRENGTH gauge, KEY LEVELS, PREDICTION RANGE and MARKET INSIGHTS cards render
+    real numbers instead of ``—``.
+    """
+    import math
+
+    swarm = engine_state.swarm.get(venue) or {}
+    model_prob = engine_state.model_prob.get(venue)
+    consensus = swarm.get("consensus_prob")
+    quorum = int(swarm.get("quorum", 0) or 0)
+    quorum_total = int(swarm.get("quorum_total", 20) or 20)
+
+    p_up = consensus if consensus is not None else model_prob
+    verdict = "UP" if (p_up or 0.5) >= 0.5 else "DOWN"
+
+    # Confidence 0-100: prefer the swarm quorum (% of the 20 agents agreeing with
+    # the consensus side), fall back to model conviction (distance from 50%).
+    if quorum_total > 0:
+        confidence = round(quorum / quorum_total * 100.0)
+    else:
+        confidence = round(abs((p_up or 0.5) - 0.5) * 200.0)
+
+    history = engine_state.price_history or []
+    closes = [float(p) for _, p in history[-60:]]
+    support = resistance = momentum = volatility = None
+    if len(closes) >= 2:
+        support = min(closes)
+        resistance = max(closes)
+        momentum = (closes[-1] / closes[0] - 1.0) * 100.0
+        rets = [math.log(closes[i] / closes[i - 1]) for i in range(1, len(closes))]
+        if len(rets) >= 2:
+            mean = sum(rets) / len(rets)
+            var = sum((r - mean) ** 2 for r in rets) / (len(rets) - 1)
+            volatility = math.sqrt(var * 525600.0)
+
+    return {
+        "verdict": verdict,
+        "confidence": confidence,
+        "sentiment": round((p_up or 0.5) * 100.0, 1),
+        "trend": verdict,
+        "momentum": round(momentum, 4) if momentum is not None else None,
+        "volatility": round(volatility, 4) if volatility is not None else None,
+        "support": round(support, 2) if support is not None else None,
+        "resistance": round(resistance, 2) if resistance is not None else None,
+        "target": engine_state.open_strike,
+        "entry": spot,
+        "predictionHigh": round(resistance, 2) if resistance is not None else None,
+        "predictionLow": round(support, 2) if support is not None else None,
+        "liquidity": "20-agent swarm",
+    }
 
 
 @app.get("/api/btc-15m/telemetry", dependencies=[Depends(require_auth)])
@@ -549,6 +865,12 @@ def btc_15m_telemetry(venue: str = "kalshi") -> JSONResponse:
             "windowStart": start,
             "windowLength": 900,
             "serverTime": now,
+            # Rocket chart account-telemetry strip toggle (Bal:/W/L:/Net:). Hidden
+            # by default so the panel never renders wallet balance / win-rate /
+            # simulated net PnL. Set SHOW_ROCKET_ACCOUNT_TELEMETRY=true to show.
+            "showAccountTelemetry": os.getenv(
+                "SHOW_ROCKET_ACCOUNT_TELEMETRY", "false"
+            ).strip().lower() in ("1", "true", "yes", "on"),
             # Rolling per-venue tick backfill so a chart opened mid-round is full.
             # (Shared Coinbase history is a close proxy for both venues' spot.)
             "priceHistory": [
@@ -566,6 +888,9 @@ def btc_15m_telemetry(venue: str = "kalshi") -> JSONResponse:
             "strike_price": kalshi["strike"] if venue == "kalshi" else polymarket["strike"],
             "current_price": spot,
             "model_prob_up": engine_state.model_prob.get(venue),
+            # Signal-strength / key-level / prediction fields the dashboard cards
+            # consume (confidence %, verdict, support/resistance, momentum, vol).
+            **_telemetry_signal(engine_state, venue, spot),
             "champion_version_id": telemetry["champion_version_id"],
             "oos_window_count": telemetry["oos_window_count"],
             "last_result": telemetry["last_result"],
@@ -597,6 +922,16 @@ def _ops_write_allowed(x_ops_key: str | None) -> bool:
     return True  # single-process local dashboard: internal beats call ops directly
 
 
+@app.get("/api/btc-15m/bets")
+def btc_15m_bets() -> JSONResponse:
+    """Per-venue bot bets for the rocket widgets (empty when no engine is running)."""
+    bets = {"kalshi": [], "polymarket": []}
+    for b in engine_state.bot_bets:
+        venue = b.get("venue") or "kalshi"
+        bets.setdefault(venue, []).append(b)
+    return JSONResponse(bets)
+
+
 @app.get("/api/btc-15m/ops")
 async def btc_15m_ops() -> JSONResponse:
     """Command Deck snapshot: component tiles + venue readiness + trade log.
@@ -610,6 +945,17 @@ async def btc_15m_ops() -> JSONResponse:
         _ops_preflight_cache["val"] = {"kalshi": kalshi, "polymarket": polymarket}
     snap = _ops.snapshot()
     snap["readiness"] = _ops_preflight_cache["val"]
+    # Trading telemetry for the Command Deck: maker-entry outcomes, realized
+    # reward:risk, and whether the active 15m round is being skipped. Public-safe
+    # (counters + ratios only, never secrets).
+    rr = engine_state.realized_rr or {}
+    snap["trading"] = {
+        "entry_modes": engine_state.entry_modes or {},
+        "rr_ratio": rr.get("rr_ratio"),
+        "avg_win": rr.get("avg_win"),
+        "avg_loss": rr.get("avg_loss"),
+        "round_skipped": bool(engine_state.round_skipped),
+    }
     return JSONResponse(snap)
 
 
@@ -657,11 +1003,84 @@ async def btc_15m_ops_grade(
     return JSONResponse(rec)
 
 
+@app.get("/api/trading-mode", dependencies=[Depends(require_auth)])
+def trading_mode_get() -> JSONResponse:
+    """Current aggressiveness preset + the available options."""
+    return JSONResponse(get_aggressiveness())
+
+
+@app.post("/api/trading-mode", dependencies=[Depends(require_auth)])
+async def trading_mode_set(request: Request) -> JSONResponse:
+    """Switch the aggressiveness preset live (conservative/moderate/aggressive)."""
+    try:
+        payload = await request.json()
+    except Exception:  # noqa: BLE001
+        payload = {}
+    name = str(payload.get("preset") or "").strip().lower()
+    if _trading_loop is None:
+        return JSONResponse({"error": "trading loop not ready"}, status_code=503)
+    active = _trading_loop.set_aggressiveness(name)
+    return JSONResponse(get_aggressiveness() | {"active": active})
+
+
+@app.get("/api/shark/personalities", dependencies=[Depends(require_auth)])
+def shark_personalities() -> JSONResponse:
+    """The four 🦈 Shark personality cards + live activity scorecard.
+
+    Each card carries the persona's key parameters (edge floor, longshot floor,
+    fractional-Kelly, per-trade bankroll cap, position slots, cooldown) plus the
+    number of armed member accounts currently using it. The scorecard is the
+    running activity ledger from the live trading loop (windows / identified /
+    qualified / rejected / wagers / failures).
+    """
+    from btc_edge.kings_picks.shark_personalities import PERSONALITIES, personality_card
+    from btc_edge.kings_picks.wallet_store import get_wallet_config_store
+
+    store = get_wallet_config_store()
+    try:
+        configs = store.list_all()
+    except Exception:  # noqa: BLE001 - a DB blip must never break the dashboard
+        configs = []
+    cards = []
+    for key in PERSONALITIES:
+        card = personality_card(key)
+        card["active_members"] = sum(
+            1
+            for cfg in configs
+            if bool(getattr(cfg, "shark_bot_enabled", False))
+            and (getattr(cfg, "shark_personality", None) or key) == key
+        )
+        cards.append(card)
+
+    scorecard = {}
+    loop = _trading_loop
+    if loop is not None and hasattr(loop, "scorecard"):
+        scorecard = loop.scorecard.to_dict()
+
+    return JSONResponse({"personalities": cards, "scorecard": scorecard})
+
+
 @app.get("/rocket", response_class=HTMLResponse)
 def rocket() -> HTMLResponse:
     path = TEMPLATE_DIR / "rocketChart.html"
     if not path.exists():
         return HTMLResponse("<html><body><h1>Rocket Chart</h1><p>Template missing.</p></body></html>")
+    return HTMLResponse(
+        path.read_text(encoding="utf-8"),
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )
+
+
+@app.get("/boat", response_class=HTMLResponse)
+def boat() -> HTMLResponse:
+    """Pirate-ship live price graph (embeds as an iframe on the dashboard)."""
+    path = TEMPLATE_DIR / "boat.html"
+    if not path.exists():
+        return HTMLResponse("<html><body><h1>Ship</h1><p>Template missing.</p></body></html>")
     return HTMLResponse(
         path.read_text(encoding="utf-8"),
         headers={

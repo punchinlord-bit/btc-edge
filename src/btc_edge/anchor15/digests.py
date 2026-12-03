@@ -155,6 +155,13 @@ def get_digest_store() -> AnchorDigestStore:
     return _store
 
 
+def reset_digest_store() -> None:
+    """Drop the singleton (tests rebuild it against an isolated tmp path)."""
+    global _store
+    with _store_lock:
+        _store = None
+
+
 def ingest_digest(
     digest: Digest,
     *,

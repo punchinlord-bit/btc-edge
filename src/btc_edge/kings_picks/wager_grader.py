@@ -1008,6 +1008,16 @@ class WagerGrader:
         real grade/announcement, and a missing token / network blip is only
         logged.
         """
+        from btc_edge.test_env import broadcast_blocked
+
+        block_reason = broadcast_blocked(ticker=ticker)
+        if block_reason:
+            logger.warning(
+                "treasure tally: broadcast blocked (%s); ticker=%s skipped",
+                block_reason,
+                ticker,
+            )
+            return False
         try:
             participated = [leg for leg in legs if leg.participated]
             exit_price_cents = next(

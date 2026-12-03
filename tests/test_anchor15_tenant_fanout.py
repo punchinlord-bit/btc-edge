@@ -65,7 +65,11 @@ def test_is_rollover_window_on_boundary():
 
 
 def test_is_rollover_window_mid_window():
-    mid = (int(time.time()) // 900) * 900 + 400
+    # A FIXED timestamp clearly mid-window — not a 15m boundary and not the
+    # Thursday 03:00-05:00 ET rollover — so the assertion is deterministic
+    # regardless of the wall clock (the old ``time.time()``-derived value flipped
+    # when the suite ran inside the Thursday rollover window).
+    mid = 1_800_000_000.0 + 400.0  # 2027-01-15 (Fri), 400s past a 15m boundary
     assert is_rollover_window(mid) is False
 
 
