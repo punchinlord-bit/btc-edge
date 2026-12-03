@@ -15,10 +15,100 @@ Produces three separated scoreboards and a Telegram-ready summary.
 
 from __future__ import annotations
 
+import sqlite3
+import threading
+import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 AI_PREFIX = "AI_v3_"
+
+#: Bounded lookback for settlement/fill queries (seconds). Ancient settlements
+#: (e.g. an expired ``KXBTCD-26NOV3008-*`` contract) must never be re-fetched and
+#: re-posted on every reconciler loop or engine restart.
+SETTLEMENT_LOOKBACK_S = 120 * 60  # 120 minutes
+
+DEFAULT_CURSOR_DB = "data/settlement_cursor.db"
+
+
+def _parse_ts(value: Any) -> float | None:
+    """Normalize an exchange timestamp (epoch s, epoch ms, ISO string, datetime)."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        f = float(value)
+        return f / 1000.0 if f > 1e12 else f
+    try:
+        return float(value.timestamp())
+    except (AttributeError, ValueError, TypeError):
+        pass
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        from datetime import datetime
+
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+def settlement_ts(s: dict[str, Any]) -> float | None:
+    """Best-effort UTC epoch for a settlement row (``None`` when unknown)."""
+    for field in (
+        "settled_at", "settlement_time", "settled_time", "ts",
+        "timestamp", "created_time", "settled_at_ts",
+    ):
+        ts = _parse_ts(s.get(field))
+        if ts is not None:
+            return ts
+    return None
+
+
+class SettlementCursorStore:
+    """Persisted ``min_ts`` epoch-UTC cursor for settlement/fill queries.
+
+    Survives engine restarts so a bounded lookback never silently resets to ``0``
+    (which would re-fetch the entire settlement history on every boot).
+    """
+
+    def __init__(self, path: str | Path = DEFAULT_CURSOR_DB) -> None:
+        self._path = Path(path)
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(self._path), check_same_thread=False)
+        with self._lock:
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS settlement_cursor ("
+                "venue TEXT PRIMARY KEY, min_ts REAL NOT NULL)"
+            )
+            self._conn.commit()
+
+    def get(self, venue: str) -> float:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT min_ts FROM settlement_cursor WHERE venue=?", (str(venue),)
+            ).fetchone()
+        return float(row[0]) if row is not None else 0.0
+
+    def advance(self, venue: str, ts: float) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO settlement_cursor(venue, min_ts) VALUES(?,?) "
+                "ON CONFLICT(venue) DO UPDATE SET min_ts=MAX(min_ts, excluded.min_ts)",
+                (str(venue), float(ts)),
+            )
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+
+
 
 
 @dataclass
@@ -188,6 +278,48 @@ def ai_live_from_ledger(
     return {"wins": wins, "losses": losses, "pnl": round(pnl, 2)}
 
 
+def realized_rr_from_ledger(
+    ledger_path: str = "data/trades.jsonl", venue: str = "kalshi"
+) -> dict[str, float]:
+    """Compute the realized reward:risk ratio (avg_win / |avg_loss|) from the ledger.
+
+    Returns ``{"avg_win", "avg_loss", "rr_ratio"}``; ``rr_ratio`` is ``None`` when
+    there isn't at least one win AND one loss to divide.
+    """
+    import json
+    from pathlib import Path
+
+    wins: list[float] = []
+    losses: list[float] = []
+    path = Path(ledger_path)
+    if not path.exists():
+        return {"avg_win": 0.0, "avg_loss": 0.0, "rr_ratio": None}
+    with path.open(encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if rec.get("type") != "settle" or rec.get("venue") != venue:
+                continue
+            p = float(rec.get("pnl", 0.0) or 0.0)
+            if p > 0:
+                wins.append(p)
+            elif p < 0:
+                losses.append(p)
+    avg_win = (sum(wins) / len(wins)) if wins else 0.0
+    avg_loss = (sum(losses) / len(losses)) if losses else 0.0
+    rr = (avg_win / abs(avg_loss)) if (wins and losses and avg_loss != 0) else None
+    return {
+        "avg_win": round(avg_win, 4),
+        "avg_loss": round(avg_loss, 4),
+        "rr_ratio": round(rr, 3) if rr is not None else None,
+    }
+
+
 def human_manual_from_file(path: str = "data/manual_trades.jsonl") -> dict[str, float]:
     """Read the operator's manually-entered Kalshi UI trades.
 
@@ -231,8 +363,9 @@ def human_manual_from_file(path: str = "data/manual_trades.jsonl") -> dict[str, 
 class KalshiReconciler:
     """Fetches live + historical Kalshi records and builds the attribution report."""
 
-    def __init__(self, client: Any) -> None:
+    def __init__(self, client: Any, cursor_store: Any = None) -> None:
         self.client = client
+        self.cursor = cursor_store if cursor_store is not None else SettlementCursorStore()
 
     async def fetch_fills(self, ticker: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
         import logging
@@ -240,9 +373,13 @@ class KalshiReconciler:
         log = logging.getLogger("reconciler")
         fills: list[dict[str, Any]] = []
         cursor: str | None = None
+        # Bounded lookback: never page unbounded fill history on every loop.
+        min_ts = max(self.cursor.get("kalshi_fills"), time.time() - SETTLEMENT_LOOKBACK_S)
         while len(fills) < limit:
             try:
-                page = await self.client.get_fills(ticker=ticker, limit=min(limit, 500), cursor=cursor)
+                page = await self.client.get_fills(
+                    ticker=ticker, limit=min(limit, 500), cursor=cursor, min_ts=int(min_ts)
+                )
             except Exception as exc:  # noqa: BLE001
                 log.warning("reconciler live fills failed: %s", exc)
                 break
@@ -257,16 +394,25 @@ class KalshiReconciler:
             fills.extend(hist.get("fills", []) or [])
         except Exception as exc:  # noqa: BLE001 - historical endpoint may be absent
             log.warning("reconciler historical fills failed: %s", exc)
+        self.cursor.advance("kalshi_fills", time.time() - 60.0)
         return fills
 
     async def fetch_settlements(self, ticker: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
         import logging
 
         log = logging.getLogger("reconciler")
+        now = time.time()
+        # PERSISTED min_ts cursor + bounded lookback: ancient settlements (e.g. an
+        # expired ``KXBTCD-26NOV3008-*`` contract) never re-enter the scorecard path.
+        min_ts = max(self.cursor.get("kalshi_settlements"), now - SETTLEMENT_LOOKBACK_S)
         settlements: list[dict[str, Any]] = []
         try:
             resp = await self.client.get_settlements(ticker=ticker, limit=min(limit, 500))
-            settlements.extend(resp.get("settlements", []) or [])
+            for s in resp.get("settlements", []) or []:
+                ts = settlement_ts(s)
+                if ts is None or ts >= min_ts:
+                    settlements.append(s)
+            self.cursor.advance("kalshi_settlements", now - 60.0)
         except Exception as exc:  # noqa: BLE001
             log.warning("reconciler settlements failed: %s", exc)
         return settlements
