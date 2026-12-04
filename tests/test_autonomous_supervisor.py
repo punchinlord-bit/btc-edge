@@ -64,6 +64,22 @@ def test_zero_fill_alert_none_when_fills_present():
     assert sup.zero_fill_alert() is None
 
 
+def test_zero_fill_alert_none_without_reject_data():
+    # No reject reasons recorded yet -> never send a blank "n/a" alert.
+    sup = AutonomousSupervisor(loop=_FakeLoop(0, {}))
+    assert sup.zero_fill_alert() is None
+
+
+def test_zero_fill_alert_cooldown_gated():
+    sup = AutonomousSupervisor(loop=_FakeLoop(0, {"negative_fee_adjusted_ev": 700}))
+    first = sup.zero_fill_alert()
+    assert first is not None
+    assert "negative_fee_adjusted_ev" in first
+    assert "n/a" not in first  # never a blank config key
+    # Second call within the cooldown is suppressed.
+    assert sup.zero_fill_alert() is None
+
+
 def test_zero_fill_alert_none_without_loop():
     assert AutonomousSupervisor().zero_fill_alert() is None
 

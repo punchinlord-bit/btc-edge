@@ -30,6 +30,10 @@ logger = logging.getLogger(__name__)
 ZERO_FILL_WINDOWS = 16
 # Executive Pulse cadence (seconds).
 PULSE_INTERVAL_SEC = 4 * 3600
+# Minimum time between zero-fill alerts (cooldown). The alert is a *summary*
+# of a 4-hour quiet period, never a per-minute ding — it fires at most once per
+# this window, and only when there is real reject-reason data to report.
+ZERO_FILL_COOLDOWN_SEC = 4 * 3600
 
 QM_DB = "data/quartermaster.db"
 WHALE_DB = "data/whale_shark_ledger.db"
@@ -129,6 +133,8 @@ class AutonomousSupervisor:
         self.whale_db = whale_db
         self.brain_db = brain_db
         self._last_pulse_ts = 0.0
+        self._last_zero_fill_alert_ts = 0.0
+        self._last_stall_alert_ts = 0.0
 
     def shark_stats(self) -> dict[str, Any]:
         loop = self.loop
@@ -234,24 +240,41 @@ class AutonomousSupervisor:
             return False
 
     def zero_fill_alert(self) -> str | None:
+        """Return a cooldown-gated zero-fill alert (at most once per 4h).
+
+        Fires ONLY when there is real reject-reason data to report, so it is never
+        a blank "config key: n/a" message. Suppressed entirely while the bot has
+        live fills, before any reject reason has been recorded, or within the
+        cooldown window after the last alert.
+        """
         loop = self.loop
         if loop is None:
             return None
-        fills = int(getattr(loop, "_live_fills", 0))
-        if fills > 0:
+        if int(getattr(loop, "_live_fills", 0)) > 0:
             return None
         reject = dict(getattr(loop, "_reject_reasons", {}) or {})
         top = top_reject_reasons(reject, 1)
-        reason, count = top[0] if top else ("(none)", 0)
+        if not top:
+            return None  # no meaningful reject data yet -> never send a blank alert
+        if time.time() - self._last_zero_fill_alert_ts < ZERO_FILL_COOLDOWN_SEC:
+            return None
+        self._last_zero_fill_alert_ts = time.time()
+        reason, count = top[0]
+        key = _reject_config_key(reason)
+        if key == "n/a":
+            key = reason
         return (
             "🚨 SHARK ZERO-FILL ALERT\n"
-            f"0 live fills over the last {ZERO_FILL_WINDOWS} BTC 15m windows.\n"
+            f"0 live fills over the last {ZERO_FILL_WINDOWS} BTC 15m windows (4h).\n"
             f"top reject: {reason} (x{count})\n"
-            f"config key: {_reject_config_key(reason)}"
+            f"tune: {key}"
         )
 
     def check_settlement_advancing(self, max_stall_sec: float = 30 * 60.0) -> str | None:
+        """Return a cooldown-gated alert if the brain's last settlement is stale."""
         if not os.path.exists(self.brain_db):
+            return None
+        if time.time() - self._last_stall_alert_ts < ZERO_FILL_COOLDOWN_SEC:
             return None
         try:
             con = sqlite3.connect(f"file:{self.brain_db}?mode=ro", uri=True)
@@ -262,6 +285,7 @@ class AutonomousSupervisor:
         if last_ts is None:
             return None
         if time.time() - float(last_ts) > max_stall_sec:
+            self._last_stall_alert_ts = time.time()
             last = time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime(float(last_ts)))
             return f"🚨 BRAIN SETTLEMENT STALLED — last settlement {last} (>{max_stall_sec:.0f}s ago)"
         return None
@@ -281,5 +305,6 @@ __all__ = [
     "build_pulse",
     "top_reject_reasons",
     "ZERO_FILL_WINDOWS",
+    "ZERO_FILL_COOLDOWN_SEC",
     "PULSE_INTERVAL_SEC",
 ]
