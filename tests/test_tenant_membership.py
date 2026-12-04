@@ -150,6 +150,51 @@ def test_check_subscription_alerts_attaches_membership_keyboard(tmp_path, monkey
     assert len(markup["inline_keyboard"]) == 3
 
 
+def test_check_subscription_alerts_fallback_when_user_dm_fails(tmp_path, monkeypatch):
+    """When a tenant can't be DM'd (never started the bot), re-post their handle
+    to the admin DM instead of silently dropping them."""
+    import asyncio
+
+    from btc_edge.kings_picks import personal_dm_console as pdc
+
+    sent: list[dict] = []
+
+    async def fake_send(chat_id, text, **kwargs):
+        sent.append({"chat_id": str(chat_id), "text": text, **kwargs})
+        if str(chat_id) == str(CALLEDTOCLOSE_ID):
+            return None  # simulate "never started the bot" -> user DM fails
+        return {"ok": True}
+
+    monkeypatch.setattr(pdc, "send_message", fake_send)
+    monkeypatch.setattr(pdc, "_SUBSCRIPTION_ALERT_STATE_PATH", tmp_path / "state.json")
+
+    class _ExpiredProfile:
+        user_id = CALLEDTOCLOSE_ID
+        username = CALLEDTOCLOSE_NAME
+
+        @property
+        def membership_expired(self):
+            return True
+
+        @property
+        def membership_days_left(self):
+            return 0
+
+    import btc_edge.kings_picks.tenants as tenants_mod
+
+    monkeypatch.setattr(tenants_mod, "list_expiring_tenants", lambda: [_ExpiredProfile()])
+    monkeypatch.setattr(tenants_mod, "subscription_alert_text", lambda p: ("ADMIN", "USER"))
+
+    report = asyncio.run(pdc.check_subscription_alerts())
+
+    fallback = [
+        s for s in sent
+        if "Couldn't DM" in s["text"] and CALLEDTOCLOSE_NAME in s["text"]
+    ]
+    assert fallback, f"no admin fallback sent; sent={[s['text'][:50] for s in sent]}"
+    assert report.get("fallback_admin_sent") is True
+
+
 def test_rbac_recognizes_new_tenant_dynamically(registry):
     """A newly-onboarded tenant is recognised WITHOUT editing rbac."""
     onboard_tenant(CALLEDTOCLOSE_ID, CALLEDTOCLOSE_NAME)

@@ -1555,16 +1555,36 @@ async def check_subscription_alerts() -> dict[str, Any]:
             markup = tier_selection_keyboard()
         except Exception:  # noqa: BLE001 - a missing keyboard must not block the alert
             markup = None
+        user_ok = False
         try:
             if await send_message(
                 str(profile.user_id), user_text, parse_mode="HTML", reply_markup=markup
             ):
                 report["user_sent"].append(profile.user_id)
+                user_ok = True
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "personal_dm_console: tenant %s subscription alert failed: %s",
                 profile.user_id, exc,
             )
+        # FALLBACK: a tenant who never tapped "Start" on the bot can't be DM'd, so
+        # re-post their handle to the ADMIN DM for a manual nudge instead of silently
+        # dropping them.
+        if not user_ok:
+            handle = (
+                f"@{profile.username}" if profile.username else f"user_{profile.user_id}"
+            )
+            fallback = (
+                f"⚠️ Couldn't DM {handle} ({profile.user_id}) — they likely never started "
+                "the bot. Nudge them manually to /join."
+            )
+            try:
+                await send_message(admin_chat_id(), fallback, parse_mode="HTML")
+                report["fallback_admin_sent"] = True
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "personal_dm_console: fallback admin alert failed: %s", exc
+                )
         state[key] = now
         report["expiring"].append(profile.user_id)
     try:
