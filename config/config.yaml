@@ -113,7 +113,7 @@ altcoin_guard:
   velocity_relief_min_remaining_sec: 180.0  # only fire into stale quotes before this
   # Unified 4-asset entry guard (BTC / ETH / SOL / XRP) - identical boundaries
   min_prob: 0.55                      # directional conviction floor (raised post leak-audit)
-  min_edge: 0.0661                      # fee-adjusted edge floor (raised post leak-audit)
+  min_edge: 0.076                      # fee-adjusted edge floor (raised post leak-audit)
   early_min_entry_price: 0.4         # lower bound of the accepted price band
   max_entry_price: 0.69               # upper bound of the accepted price band
   max_edge: 0.425                      # cap model-vs-book divergence (anti-overconfidence)
@@ -126,6 +126,61 @@ altcoin_guard:
   confluence_boost: 1.6
   confluence_penalty: 0.25
   block_negative_ev_above_frozen: true
+
+calibration:
+  # Shark-bot calibrated-edge engine (logit-space shrinkage + gates).
+  w_base: 0.50                  # baseline book-anchor weight in logit space
+  tail_book_weight: 0.85        # book weight as the book mid moves into the tails
+  confirmation_ticks: 2         # consecutive qualifying ticks before firing
+  require_spot_momentum: true   # require spot delta to agree with the contract side
+  shadow_rollout_windows: 100   # min shadow windows before auto-promotion eligibility
+
+per_asset_edge:
+  BTC:
+    min_calibrated_edge: 0.04
+    min_logit_edge: 0.20
+    longshot_floor: 0.10
+    max_entry_price: 0.85
+    max_spread: 0.04
+  ETH:
+    min_calibrated_edge: 0.045
+    min_logit_edge: 0.22
+    longshot_floor: 0.12
+    max_entry_price: 0.82
+    max_spread: 0.06
+  SOL:
+    min_calibrated_edge: 0.055
+    min_logit_edge: 0.25
+    longshot_floor: 0.15
+    max_entry_price: 0.80
+    max_spread: 0.08
+  XRP:
+    min_calibrated_edge: 0.05
+    min_logit_edge: 0.24
+    longshot_floor: 0.14
+    max_entry_price: 0.80
+    max_spread: 0.07
+  GLD:
+    min_calibrated_edge: 0.04
+    min_logit_edge: 0.20
+    longshot_floor: 0.10
+    max_entry_price: 0.85
+    max_spread: 0.05
+
+strategy_guards:
+  # Per-strategy run mode (live | shadow | disabled). All resurrected/experimental
+  # strategies default to SHADOW so they accumulate paper PnL + Brier telemetry
+  # without placing live orders until manually promoted.
+  shark_core: live
+  cross_venue: shadow
+  option_iv: shadow
+  crowd_follow: shadow
+  post_only_maker: shadow
+  # Auto-demotion kill-switch thresholds (rolling 50-window health check).
+  min_resolved_windows: 50
+  max_drawdown_r: -3.0
+  max_brier_vs_book_delta: 0.0
+
 ml:
   trailing_window: 200
   lgbm_num_leaves: 31

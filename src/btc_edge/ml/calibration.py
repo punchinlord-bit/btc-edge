@@ -246,3 +246,256 @@ def fit_isotonic(
         for c, y in zip(calib, outcomes_l, strict=False)
     ) / len(probs_l)
     return cal, {"n": len(probs_l), "brier": brier, "log_loss": ll}
+
+
+# =============================================================================
+# Shark-bot calibrated edge engine
+# =============================================================================
+# The live ``edge = model_prob - ask`` formula fires false-positive edges on
+# near-zero longshots (e.g. model_prob=0.33 vs ask=0.0115 -> +31.8c "edge").
+# Naive fixes fail:
+#   * LINEAR shrinkage (w*p_book + (1-w)*p_model) still leaves a +15c fake edge
+#     at p_book=0.0115 / p_model=0.33, because the tail is the problem.
+#   * Dividing by sqrt(ask*(1-ask)) MULTIPLIES the fake edge (divide by 0.0995
+#     at ask=0.01 -> 10x), so it can never be used as a guard.
+# The correct tool is a LOG-ODDS (logit) shrinkage with dynamic tail weighting,
+# gated by a calibrated edge + logit edge + fee-adjusted EV + hard price floor.
+
+from dataclasses import dataclass
+
+# Probability clamp: keeps ``log``/``sigmoid`` finite and division safe.
+PROB_EPS = 1e-4
+
+# Hard anti-longshot floor: NO configuration may ever allow a buy below 5c.
+# ``longshot_floor`` config may be *higher* than this, but never lower.
+HARD_LONGSHOT_FLOOR = 0.05
+
+# Default max entry price by venue (Polymarket is deliberately tighter).
+MAX_ENTRY_PRICE_DEFAULT = 0.85
+POLYMARKET_MAX_ENTRY_PRICE = 0.60
+
+# Default spread ceiling for a "genuine" two-sided book. A wider top-of-book is
+# treated as empty/stale (e.g. bid=0.01, ask=0.99 -> fake 0.50 midpoint).
+MAX_SPREAD_DEFAULT = 0.04
+
+# Venue fee model defaults.
+KALSHI_FEE_COEFF = 0.07      # taker fee = 0.07 * p * (1 - p)
+KALSHI_FEE_CAP = 0.02        # ... capped at 2c per contract
+POLYMARKET_TAKER_BUFFER = 0.01  # Polymarket taker/slippage buffer (default)
+
+
+def clamp_prob(p: float) -> float:
+    """Clamp a probability into ``[1e-4, 1 - 1e-4]`` (never 0 or 1)."""
+    p = float(p)
+    return min(1.0 - PROB_EPS, max(PROB_EPS, p))
+
+
+@dataclass(frozen=True, slots=True)
+class EdgeDecision:
+    """Frozen result of the calibrated-edge evaluation (pure, deterministic)."""
+
+    should_trade: bool
+    reject_reason: str          # "" when should_trade is True
+    raw_prob: float             # clamped model probability (0..1)
+    book_mid: float             # clamped (bid + ask) / 2
+    calibrated_prob: float      # logit-shrunk probability (0..1)
+    raw_edge: float             # raw_prob - ask
+    calibrated_edge: float      # calibrated_prob - ask
+    logit_edge: float           # logit(calibrated_prob) - logit(ask)
+    fee_adjusted_ev: float      # calibrated_prob - (ask + fee)
+    kelly_fraction: float       # binary-Kelly fraction (capped)
+    w_book_used: float          # book weight actually applied in logit space
+
+
+def estimate_taker_fee(venue: str, price: float) -> float:
+    """Taker fee (in price units) for entering a contract at ``price``.
+
+    * ``kalshi``: parabolic ``min(0.07 * p * (1 - p), 0.02)``.
+    * ``polymarket``: configured taker/slippage buffer (default ``0.01``).
+    * anything else: ``0.0`` (fail-open — no fee assumption).
+    """
+    venue_l = (venue or "").strip().lower()
+    p = clamp_prob(price)
+    if venue_l == "kalshi":
+        return min(KALSHI_FEE_COEFF * p * (1.0 - p), KALSHI_FEE_CAP)
+    if venue_l == "polymarket":
+        return POLYMARKET_TAKER_BUFFER
+    return 0.0
+
+
+def evaluate_calibrated_edge(
+    model_prob: float,
+    bid: float,
+    ask: float,
+    *,
+    venue: str = "kalshi",
+    w_base: float = 0.50,
+    tail_book_weight: float = 0.85,
+    longshot_floor: float = 0.10,
+    max_entry_price: float | None = None,
+    max_spread: float = MAX_SPREAD_DEFAULT,
+    min_calibrated_edge: float = 0.04,
+    min_logit_edge: float = 0.20,
+    kelly_multiplier: float = 1.0,
+    max_kelly_cap: float = 0.15,
+) -> EdgeDecision:
+    """Evaluate a candidate entry with log-odds calibration + hard guards.
+
+    Args:
+        model_prob: the ensemble's up/side probability (0..1).
+        bid: best bid for the traded side (0.0 if the book is empty).
+        ask: best ask for the traded side.
+        venue: ``"kalshi"`` | ``"polymarket"`` (drives the taker-fee model and,
+            when ``max_entry_price`` is unset, the price ceiling).
+        w_base: baseline book-anchor weight in logit space.
+        tail_book_weight: book weight toward which ``w_book`` ramps as the book
+            mid moves away from 50c (i.e. into the longshot/lock tails).
+        longshot_floor: minimum acceptable ask; clamped up to
+            :data:`HARD_LONGSHOT_FLOOR` so no config can ever buy below 5c.
+        max_entry_price: hard price ceiling (defaults by venue).
+        max_spread: top-of-book spread above which the book is "empty/stale".
+        min_calibrated_edge: minimum ``calibrated_prob - ask``.
+        min_logit_edge: minimum ``logit(calibrated_prob) - logit(ask)``.
+        kelly_multiplier: fractional-Kelly multiplier.
+        max_kelly_cap: hard cap on the returned Kelly fraction.
+
+    Returns a frozen :class:`EdgeDecision`. The decision is pure and
+    deterministic (stdlib ``math`` only) so it is trivially unit-testable and
+    backtestable.
+    """
+    venue_l = (venue or "").strip().lower()
+    # None-safety: a thin/illiquid book can hand us None for any input. Treat a
+    # None bid/ask as an empty book (which the wide/empty guard rejects cleanly)
+    # and a None model_prob as a coinflip (no signal) — never raise TypeError.
+    if model_prob is None:
+        model_prob = 0.5
+    if bid is None:
+        bid = 0.0
+    if ask is None:
+        ask = 1.0
+    if max_entry_price is None:
+        max_entry_price = (
+            POLYMARKET_MAX_ENTRY_PRICE if venue_l == "polymarket" else MAX_ENTRY_PRICE_DEFAULT
+        )
+    # Guarantee the hard floor under ANY config (never buy < 5c).
+    eff_longshot_floor = max(float(longshot_floor), HARD_LONGSHOT_FLOOR)
+
+    # --- Hard book-sanity + anti-longshot guards (BEFORE calibration) --------
+    # Order matters: a wide/empty book is a more fundamental failure than a
+    # price ceiling, so it is checked first. This also makes bid=0.01/ask=0.99
+    # report ``wide_or_empty_book`` (spread 0.98) rather than ``max_entry_price``.
+    def _reject(reason: str, book_mid: float, raw_prob: float, ask_c: float) -> EdgeDecision:
+        return EdgeDecision(
+            should_trade=False,
+            reject_reason=reason,
+            raw_prob=raw_prob,
+            book_mid=book_mid,
+            calibrated_prob=raw_prob,
+            raw_edge=raw_prob - ask_c,
+            calibrated_edge=0.0,
+            logit_edge=0.0,
+            fee_adjusted_ev=0.0,
+            kelly_fraction=0.0,
+            w_book_used=0.0,
+        )
+
+    # Empty/stale book: a zero/negative bid or a too-wide top-of-book.
+    if bid <= 0.0 or (ask - bid) > max_spread:
+        return _reject("wide_or_empty_book", clamp_prob((bid + ask) / 2.0),
+                       clamp_prob(model_prob), clamp_prob(ask))
+
+    raw_prob = clamp_prob(model_prob)
+    ask_c = clamp_prob(ask)
+    bid_c = clamp_prob(bid)
+    book_mid = clamp_prob((bid_c + ask_c) / 2.0)
+
+    # Anti-longshot: the traded side is a near-zero lottery ticket.
+    if ask_c < eff_longshot_floor:
+        return _reject("longshot_floor", book_mid, raw_prob, ask_c)
+
+    # Price ceiling: never buy the lock/late-expensive side.
+    if ask_c > max_entry_price:
+        return _reject("max_entry_price", book_mid, raw_prob, ask_c)
+
+    # --- Dynamic tail-aware logit shrinkage ---------------------------------
+    tail_factor = abs(2.0 * book_mid - 1.0)          # 0 at 50c, ->1 near 0c/100c
+    w_book = w_base + (tail_book_weight - w_base) * (tail_factor ** 2)
+    cal_logit = w_book * logit(book_mid) + (1.0 - w_book) * logit(raw_prob)
+    calibrated_prob = sigmoid(cal_logit)
+
+    raw_edge = raw_prob - ask_c
+    calibrated_edge = calibrated_prob - ask_c
+    logit_edge = logit(calibrated_prob) - logit(ask_c)
+
+    # --- Venue-specific fee-adjusted EV + binary Kelly ----------------------
+    fee = estimate_taker_fee(venue_l, ask_c)
+    effective_cost = clamp_prob(ask_c + fee)
+    fee_adjusted_ev = calibrated_prob - effective_cost
+    raw_kelly = max(0.0, (calibrated_prob - effective_cost) / (1.0 - effective_cost))
+    kelly_fraction = min(max_kelly_cap, raw_kelly * kelly_multiplier)
+
+    # --- Decision gates (all must clear) ------------------------------------
+    if fee_adjusted_ev <= 0.0:
+        return EdgeDecision(False, "negative_fee_adjusted_ev", raw_prob, book_mid,
+                            calibrated_prob, raw_edge, calibrated_edge, logit_edge,
+                            fee_adjusted_ev, kelly_fraction, w_book)
+    if calibrated_edge < min_calibrated_edge:
+        return EdgeDecision(False, "calibrated_edge_below_min", raw_prob, book_mid,
+                            calibrated_prob, raw_edge, calibrated_edge, logit_edge,
+                            fee_adjusted_ev, kelly_fraction, w_book)
+    if logit_edge < min_logit_edge:
+        return EdgeDecision(False, "logit_edge_below_min", raw_prob, book_mid,
+                            calibrated_prob, raw_edge, calibrated_edge, logit_edge,
+                            fee_adjusted_ev, kelly_fraction, w_book)
+
+    return EdgeDecision(True, "", raw_prob, book_mid, calibrated_prob, raw_edge,
+                        calibrated_edge, logit_edge, fee_adjusted_ev, kelly_fraction,
+                        w_book)
+
+
+class ConfirmationTracker:
+    """Stateful consecutive-tick confirmation counter (per signal key).
+
+    A candidate entry only "fires" once ``confirmation_ticks`` *consecutive*
+    ticks have produced a qualifying (``should_trade``) decision. A single
+    failing tick resets the counter to zero, so a flickering edge never clears.
+    """
+
+    def __init__(self, confirmation_ticks: int = 2) -> None:
+        self.confirmation_ticks = max(1, int(confirmation_ticks))
+        self._counts: dict[str, int] = {}
+
+    def register(self, key: str, qualifies: bool) -> bool:
+        """Record one tick for ``key``; return True only when it has just cleared.
+
+        A ``qualifies=False`` tick zeroes the counter (and returns False). A
+        ``qualifies=True`` tick increments it and returns True exactly when the
+        count reaches ``confirmation_ticks``.
+        """
+        if not qualifies:
+            self._counts[key] = 0
+            return False
+        count = self._counts.get(key, 0) + 1
+        self._counts[key] = count
+        return count >= self.confirmation_ticks
+
+    def reset(self, key: str) -> None:
+        """Explicitly zero the counter for ``key`` (e.g. on window rollover)."""
+        self._counts.pop(key, None)
+
+    def count(self, key: str) -> int:
+        """Current consecutive-qualifying count for ``key`` (0 if unknown)."""
+        return self._counts.get(key, 0)
+
+
+__all__ = [
+    "EdgeDecision",
+    "ConfirmationTracker",
+    "clamp_prob",
+    "estimate_taker_fee",
+    "evaluate_calibrated_edge",
+    "HARD_LONGSHOT_FLOOR",
+    "MAX_ENTRY_PRICE_DEFAULT",
+    "POLYMARKET_MAX_ENTRY_PRICE",
+    "MAX_SPREAD_DEFAULT",
+]

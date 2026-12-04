@@ -356,6 +356,46 @@ class LoggingConfig(BaseModel):
     level: str = "INFO"
 
 
+class CalibrationConfig(BaseModel):
+    """Shark-bot calibrated-edge engine knobs (logit-space shrinkage + gates)."""
+
+    w_base: float = 0.50          # baseline book-anchor weight in logit space
+    tail_book_weight: float = 0.85  # book weight as the book mid moves to the tails
+    confirmation_ticks: int = 2   # consecutive qualifying ticks before firing
+    require_spot_momentum: bool = True  # require spot delta to agree with the side
+    shadow_rollout_windows: int = 100  # min shadow windows before auto-promotion
+
+
+class PerAssetEdgeConfig(BaseModel):
+    """Per-asset calibrated-edge thresholds (BTC / ETH / SOL / XRP / GLD)."""
+
+    min_calibrated_edge: float = 0.04
+    min_logit_edge: float = 0.20
+    longshot_floor: float = 0.10
+    max_entry_price: float = 0.85
+    max_spread: float = 0.04
+
+
+class StrategyGuardsConfig(BaseModel):
+    """Per-strategy run mode + auto-demotion kill-switch thresholds.
+
+    ``mode`` is one of ``live`` | ``shadow`` | ``disabled``. A live strategy is
+    auto-demoted to ``shadow`` (never killed outright) when its rolling 50-window
+    Brier score trails ``book_mid`` by more than ``max_brier_vs_book_delta`` OR
+    its drawdown (R-multiples) falls below ``max_drawdown_r``, provided it has at
+    least ``min_resolved_windows`` settled windows.
+    """
+
+    shark_core: str = "live"
+    cross_venue: str = "shadow"
+    option_iv: str = "shadow"
+    crowd_follow: str = "shadow"
+    post_only_maker: str = "shadow"
+    min_resolved_windows: int = 50
+    max_drawdown_r: float = -3.0
+    max_brier_vs_book_delta: float = 0.0
+
+
 class OllamaConfig(BaseModel):
     """Local Ollama execution-gate settings (endpoint, model, inference knobs)."""
 
@@ -478,6 +518,9 @@ class Settings(BaseSettings):
     strategies: StrategiesConfig = Field(default_factory=StrategiesConfig)
     hourly: HourlyConfig = Field(default_factory=HourlyConfig)
     altcoin_guard: AltcoinGuardConfig = Field(default_factory=AltcoinGuardConfig)
+    calibration: CalibrationConfig = Field(default_factory=CalibrationConfig)
+    per_asset_edge: dict[str, PerAssetEdgeConfig] = Field(default_factory=dict)
+    strategy_guards: StrategyGuardsConfig = Field(default_factory=StrategyGuardsConfig)
     ml: MlConfig = Field(default_factory=MlConfig)
     news: NewsConfig = Field(default_factory=NewsConfig)
     ai: AIConfig = Field(default_factory=AIConfig)
@@ -602,6 +645,11 @@ class Settings(BaseSettings):
     @property
     def db_path(self) -> Path:
         return Path(self.database.path)
+
+    def asset_edge(self, asset: str) -> PerAssetEdgeConfig:
+        """Resolve the per-asset calibrated-edge config (falls back to defaults)."""
+        key = (asset or "BTC").strip().upper()
+        return self.per_asset_edge.get(key) or PerAssetEdgeConfig()
 
 
 def _load_yaml(path: Path) -> dict:

@@ -38,7 +38,7 @@ from btc_edge.features import indicators
 from btc_edge.features.regime import RegimeClassifier, realized_vol_from_prices
 from btc_edge.features.time_decay_gate import PreGraderGate
 from btc_edge.ml.adversarial_grader import AdversarialGrader, build_adversarial_grader
-from btc_edge.ml.calibration import twap_aware_prob
+from btc_edge.ml.calibration import ConfirmationTracker, evaluate_calibrated_edge, twap_aware_prob
 from btc_edge.ml.model import ProbabilityEnsemble
 from btc_edge.ml.ollama_gate import OllamaGate, build_ollama_gate, compute_signal_state
 from btc_edge.ml.shadow_ledger import Brain, ShadowLedger
@@ -63,6 +63,7 @@ from btc_edge.strategies.signal_critic import (
 )
 from btc_edge.strategies.crowd_follow import CrowdFadeStrategy, CrowdFollowStrategy
 from btc_edge.strategies.iv_mispricing import IvMispricingStrategy
+from btc_edge.strategies.cross_venue import cross_venue_signal
 from btc_edge.strategies.late_scalp import LateScalpStrategy
 from btc_edge.strategies.market_maker import MarketMakerStrategy
 from btc_edge.strategies.strategy_manager import StrategyManager
@@ -542,6 +543,9 @@ class TradingLoop:
         self._master_bias: str = "NEUTRAL"
         self._last_edge_diag_ts: dict[str, float] = {}
         self._last_risk_block_ts: dict[str, float] = {}
+        # Consecutive-tick confirmation for the calibrated-edge gate: a candidate
+        # entry must clear ``confirmation_ticks`` ticks in a row before firing.
+        self._confirmation = ConfirmationTracker(settings.calibration.confirmation_ticks)
 
         self._windows: dict[tuple[int, str], dict[str, Any]] = {
             (tf, venue): {"window_ts": None, "open_price": None, "last_features": {}}
@@ -593,6 +597,10 @@ class TradingLoop:
         # bleeding; the healthy strategies keep compounding. Re-enables only on restart.
         self._strategy_outcomes: dict[str, deque[bool]] = {}
         self._disabled_strategies: set[str] = set()
+        # Strategy-guard health demotions (Brier/drawdown kill switch): strategies
+        # demoted to shadow at runtime, keyed by strategy_id. Populated by
+        # ``_enforce_strategy_health_guards``; re-armed only on restart.
+        self._health_demoted: set[str] = set()
 
     @property
     def ollama_gate(self) -> OllamaGate | None:
@@ -935,6 +943,9 @@ class TradingLoop:
         self._ops_beat("grader", self._ops_graded_rounds)
         # Grade + retrain the SHADOW paper-trades for this window (Brier + Hedge).
         self._shadow_brain.settle(f"{venue}-{tf}-{w.get('window_ts')}", int(outcome))
+        # Enforce the strategy-guard health kill switch: after settlement, demote
+        # any ``live`` strategy whose rolling Brier/drawdown has broken.
+        self._enforce_strategy_health_guards()
         if w["last_features"]:
             ens = self._ensembles[(tf, venue)]
             self._record_and_gate(
@@ -3310,6 +3321,226 @@ class TradingLoop:
             self._current_skip_reason = skip_reason or "no qualifying entry"
         return kept
 
+    def _calibrated_edge_for_side(self, ctx: MarketContext, venue: str, side: str):
+        """Run the calibrated-edge engine for one side (up/down) of ``ctx``."""
+        asset = self._asset_for_venue(venue)
+        edge_cfg = self.settings.asset_edge(asset)
+        cal_cfg = self.settings.calibration
+        if side == "up":
+            side_prob = ctx.prob_estimate
+            side_bid = ctx.best_bid
+            side_ask = ctx.best_ask
+        else:
+            side_prob = 1.0 - ctx.prob_estimate
+            side_bid = 1.0 - ctx.best_ask
+            side_ask = 1.0 - ctx.best_bid
+        return evaluate_calibrated_edge(
+            side_prob, side_bid, side_ask,
+            venue=("polymarket" if venue == "polymarket" else "kalshi"),
+            w_base=cal_cfg.w_base,
+            tail_book_weight=cal_cfg.tail_book_weight,
+            longshot_floor=edge_cfg.longshot_floor,
+            max_entry_price=edge_cfg.max_entry_price,
+            max_spread=edge_cfg.max_spread,
+            min_calibrated_edge=edge_cfg.min_calibrated_edge,
+            min_logit_edge=edge_cfg.min_logit_edge,
+            kelly_multiplier=1.0,
+            max_kelly_cap=self.settings.trading.quarter_kelly_cap_pct / 100.0,
+        )
+
+    def _apply_calibrated_edge_gate(
+        self, decisions: list[Any], ctx: MarketContext, venue: str, tf: int
+    ) -> list[Any]:
+        """Replace raw ``model_prob - ask`` with the calibrated-edge engine.
+
+        Every surviving BUY is re-evaluated through
+        :func:`evaluate_calibrated_edge` (logit-space shrinkage + hard
+        anti-longshot/spread/price guards + fee-adjusted EV). A buy must also
+        clear ``confirmation_ticks`` *consecutive* qualifying ticks and (when
+        enabled) a spot-momentum agreement before it survives. SELLs pass
+        through untouched (you can always flatten).
+        """
+        if not decisions:
+            return decisions
+        # Health-guard demotion: if ``shark_core`` has been demoted to shadow, drop
+        # its live BUYs (SELLs still pass so any open position can flatten).
+        if "shark_core" in self._health_demoted:
+            return [d for d in decisions if d.action != "buy"]
+        asset = self._asset_for_venue(venue)
+        cal_cfg = self.settings.calibration
+        kept: list[Any] = []
+        for d in decisions:
+            if d.action != "buy":
+                kept.append(d)
+                continue
+            decision = self._calibrated_edge_for_side(ctx, venue, d.side)
+            key = f"{venue}:{asset}:{ctx.window_ts}:{d.side}"
+            # Register every tick so a failed tick resets the streak to zero.
+            confirmed = self._confirmation.register(key, decision.should_trade)
+            if not decision.should_trade:
+                logger.info(
+                    "calibrated-edge reject (%s %s %s): %s raw_edge=%+.4f cal_edge=%+.4f ev=%+.4f",
+                    venue, asset, d.side, decision.reject_reason,
+                    decision.raw_edge, decision.calibrated_edge, decision.fee_adjusted_ev,
+                )
+                continue
+            if not confirmed:
+                logger.info(
+                    "calibrated-edge pending (%s %s %s): %d/%d ticks",
+                    venue, asset, d.side, self._confirmation.count(key), cal_cfg.confirmation_ticks,
+                )
+                continue
+            if cal_cfg.require_spot_momentum:
+                delta = ctx.window_delta_pct
+                if delta is None:
+                    momentum_ok = False  # no spot delta -> fail closed (no signal)
+                else:
+                    momentum_ok = (d.side == "up" and delta > 0.0) or (d.side == "down" and delta < 0.0)
+                if not momentum_ok:
+                    logger.info(
+                        "calibrated-edge no spot momentum (%s %s): delta=%+.4f%%", venue, d.side, delta,
+                    )
+                    continue
+            kept.append(d)
+        return kept
+
+    def _shadow_record_fill(
+        self,
+        ctx: MarketContext,
+        venue: str,
+        tf: int,
+        strategy_id: str,
+        side: str,
+        price: float,
+        model_prob: float,
+        decision,
+    ) -> None:
+        """Record one hypothetical fill into the ShadowLedger under ``strategy_id``.
+
+        Uses the calibrated ``decision`` for the Brier/book-baseline telemetry.
+        Never routes to an exchange — this is paper attribution only.
+
+        The ``market_id`` MUST match the settlement key
+        ``f"{venue}-{tf}-{window_ts}"`` used by ``_settle_window`` so the fill is
+        actually resolved against the real window outcome.
+        """
+        from types import SimpleNamespace
+
+        market_id = f"{venue}-{tf}-{ctx.window_ts}"
+        dec = SimpleNamespace(
+            mode="SHADOW",
+            approved=True,
+            reason=f"{strategy_id} shadow edge",
+            side=side,
+            entry_price=float(price),
+            contracts=1,
+            cost_dollars=float(price),
+            net_edge=float(getattr(decision, "calibrated_edge", 0.0)),
+        )
+        self._shadow_brain.record_decision(
+            market_id, venue, {}, dec, float(model_prob),
+            strategy_id=strategy_id,
+            calibrated_prob=float(decision.calibrated_prob),
+            book_mid=float(decision.book_mid),
+        )
+
+    def _shadow_record_calibrated(
+        self, ctx: MarketContext, venue: str, tf: int, strategy_id: str, raw_prob: float
+    ) -> None:
+        """Record a shadow fill when ``raw_prob`` clears the calibrated edge (up side)."""
+        asset = self._asset_for_venue(venue)
+        edge_cfg = self.settings.asset_edge(asset)
+        cal_cfg = self.settings.calibration
+        decision = evaluate_calibrated_edge(
+            raw_prob, ctx.best_bid, ctx.best_ask,
+            venue=("polymarket" if venue == "polymarket" else "kalshi"),
+            w_base=cal_cfg.w_base, tail_book_weight=cal_cfg.tail_book_weight,
+            longshot_floor=edge_cfg.longshot_floor, max_entry_price=edge_cfg.max_entry_price,
+            max_spread=edge_cfg.max_spread,
+            min_calibrated_edge=edge_cfg.min_calibrated_edge,
+            min_logit_edge=edge_cfg.min_logit_edge,
+            max_kelly_cap=self.settings.trading.quarter_kelly_cap_pct / 100.0,
+        )
+        if not decision.should_trade:
+            return
+        dedup = f"{strategy_id}:{ctx.window_ts}:up"
+        if dedup in self._shadow_logged:
+            return
+        self._shadow_logged.add(dedup)
+        self._shadow_record_fill(ctx, venue, tf, strategy_id, "up", ctx.best_ask, raw_prob, decision)
+
+    def _shadow_record_cross_venue(self, ctx: MarketContext, tf: int) -> None:
+        """Record a shadow cross-venue fill when Polymarket vs Kalshi diverges."""
+        poly = self.state.polymarket_markets.get("15m") or {}
+        poly_prob = poly.get("prob_up")
+        if poly_prob is None:
+            poly_prob = poly.get("up")
+        if poly_prob is None:
+            return
+        signal = cross_venue_signal(ctx.contract_price, float(poly_prob))
+        if signal.side is None:
+            return
+        side = "up" if signal.side == "yes" else "down"
+        dedup = f"cross_venue:{ctx.window_ts}:{side}"
+        if dedup in self._shadow_logged:
+            return
+        self._shadow_logged.add(dedup)
+        price = ctx.best_ask if side == "up" else (1.0 - ctx.best_bid)
+        model_prob = ctx.prob_estimate if side == "up" else (1.0 - ctx.prob_estimate)
+        decision = self._calibrated_edge_for_side(ctx, "kalshi", side)
+        self._shadow_record_fill(ctx, "kalshi", tf, "cross_venue", side, price, model_prob, decision)
+
+    def _crowd_consensus_prob(self, ctx: MarketContext) -> float:
+        """Crowd-follow raw probability: swarm consensus, else the ensemble."""
+        swarm = self.state.swarm.get(ctx.venue) or {}
+        consensus = swarm.get("consensus_prob")
+        if consensus is None:
+            return ctx.prob_estimate
+        return float(consensus)
+
+    def _shadow_evaluate_resurrected(self, ctx: MarketContext, venue: str, tf: int) -> None:
+        """Record hypothetical fills for shadow-mode resurrected strategies.
+
+        These strategies (cross_venue, option_iv, crowd_follow, post_only_maker)
+        are NOT in ``self.strategies``, so they never route live; they accumulate
+        paper PnL + Brier telemetry in the ShadowLedger under their own
+        ``strategy_id`` until manually promoted to ``live`` in ``strategy_guards``.
+        """
+        guards = self.settings.strategy_guards
+        if venue == "kalshi" and guards.cross_venue == "shadow":
+            self._shadow_record_cross_venue(ctx, tf)
+        sources: list[tuple[str, str, float]] = [
+            ("option_iv", guards.option_iv, ctx.option_implied_prob),
+            ("crowd_follow", guards.crowd_follow, self._crowd_consensus_prob(ctx)),
+            ("post_only_maker", guards.post_only_maker, ctx.prob_estimate),
+        ]
+        for strategy_id, mode, raw_prob in sources:
+            if mode == "shadow":
+                self._shadow_record_calibrated(ctx, venue, tf, strategy_id, raw_prob)
+
+    def _enforce_strategy_health_guards(self) -> None:
+        """Auto-demote a live strategy whose rolling Brier/drawdown has broken.
+
+        Checks every ``live`` strategy in ``strategy_guards`` against the rolling
+        50-window Brier-vs-book baseline and the cumulative-R drawdown. A tripped
+        strategy is demoted to shadow for the session (WARNING logged) WITHOUT
+        stopping the rest of the Shark bot; it re-arms only on restart.
+        """
+        guards = self.settings.strategy_guards
+        for sid in ("shark_core", "cross_venue", "option_iv", "crowd_follow", "post_only_maker"):
+            mode = getattr(guards, sid, "shadow")
+            if mode != "live" or sid in self._health_demoted:
+                continue
+            healthy, reason = self._shadow_ledger.check_strategy_health(
+                sid,
+                min_resolved_windows=guards.min_resolved_windows,
+                max_drawdown_r=guards.max_drawdown_r,
+                max_brier_vs_book_delta=guards.max_brier_vs_book_delta,
+            )
+            if not healthy:
+                self._health_demoted.add(sid)
+                logger.warning("strategy health guard demoted %s -> shadow: %s", sid, reason)
+
     def _realized_vol_per_sec(self, ctx: MarketContext) -> float:
         """Annualized realized vol -> per-second, for the time-decay gate's zScore."""
         rv = float(getattr(ctx, "realized_vol", 0.0) or 0.0)
@@ -3763,10 +3994,17 @@ class TradingLoop:
             # Throttle is per-venue so BOTH kalshi and polymarket show up.
             if time.time() - self._last_edge_diag_ts.get(venue, 0.0) > 15.0:
                 self._last_edge_diag_ts[venue] = time.time()
+                diag = self._calibrated_edge_for_side(ctx, venue, "up")
                 logger.info(
-                    "edge-diag %s: model_prob=%.4f bid=%.4f ask=%.4f edge=%.4f delta_pct=%.4f",
-                    venue, ctx.prob_estimate, ctx.best_bid, ctx.best_ask,
-                    ctx.prob_estimate - ctx.best_ask, ctx.window_delta_pct,
+                    "edge-diag %s: raw=%.4f cal=%.4f bid=%.4f ask=%.4f raw_edge=%+.4f "
+                    "cal_edge=%+.4f logit_edge=%+.4f ev=%+.4f kelly=%.4f ticks=%d %s",
+                    venue, ctx.prob_estimate, diag.calibrated_prob, ctx.best_bid, ctx.best_ask,
+                    diag.raw_edge, diag.calibrated_edge, diag.logit_edge, diag.fee_adjusted_ev,
+                    diag.kelly_fraction,
+                    self._confirmation.count(
+                        f"{venue}:{self._asset_for_venue(venue)}:{ctx.window_ts}:up"
+                    ),
+                    "OK" if diag.should_trade else f"REJECT:{diag.reject_reason}",
                 )
             decisions: list[Any] = []
             for strat in self.strategies:
@@ -3783,10 +4021,18 @@ class TradingLoop:
                     decisions.extend(strat.evaluate(ctx))
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("%s evaluate error: %s", strat.name, exc)
+            # Shadow-only resurrected strategies (cross_venue / option_iv /
+            # crowd_follow / post_only_maker): record hypothetical fills under their
+            # own strategy_id. Never routed live.
+            self._shadow_evaluate_resurrected(ctx, venue, tf)
             self._take_profit(ctx, venue, tf, decisions)
             self._manage_positions(ctx, venue, tf, decisions)
             self._flip_reversals(ctx, venue, decisions)
             decisions = self._filter_entries(decisions, ctx, tf)
+            # Calibrated-edge gate (logit shrinkage + anti-longshot/spread/price
+            # guards + fee-adjusted EV + consecutive-tick confirmation + spot
+            # momentum). Replaces the naive ``model_prob - ask`` decisioning.
+            decisions = self._apply_calibrated_edge_gate(decisions, ctx, venue, tf)
             # LLM gates (local Ollama 7B direction gate + remote DeepSeek adversarial
             # grader): veto buy entries that don't clear both. Runs for kalshi AND
             # polymarket.

@@ -21,6 +21,10 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+# Max entries retained per strategy in the rolling history (>= the 50-window
+# health window, with headroom).
+_HISTORY_CAP = 200
+
 
 @dataclass(slots=True)
 class TradeRecord:
@@ -40,6 +44,9 @@ class TradeRecord:
     net_edge: float
     status: str = "OPEN"
     regime: str = "unknown"  # market regime at decision time (AMPLIFYING / CHOP / ...)
+    strategy_id: str = "shark_core"  # which strategy produced this trade (attribution)
+    calibrated_prob: float | None = None  # logit-shrunk probability (for Brier scoring)
+    book_mid: float | None = None  # (bid + ask) / 2 at entry (for book-baseline Brier)
 
 
 class ShadowLedger:
@@ -66,16 +73,29 @@ class ShadowLedger:
                 "kalshi": {"livePnL": 0.0, "shadowPnL": 0.0, "wins": 0, "losses": 0,
                            "brierSum": 0.0, "count": 0},
             },
+            # Per-strategy attribution: keyed by ``strategy_id``.
+            "strategyMetrics": {},
+            # Rolling per-strategy history (capped) for the 50-window Brier/drawdown
+            # health check. Each entry is ``[brier, book_brier, r]``.
+            "strategyHistory": {},
         }
 
     def _load(self) -> dict[str, Any]:
+        state = self._defaults()
         if os.path.exists(self.storage_path):
             try:
                 with open(self.storage_path, encoding="utf-8") as fh:
-                    return json.load(fh)
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    # Merge: loaded values win, but any top-level key introduced in a
+                    # later code version (e.g. ``strategyMetrics``) is backfilled from
+                    # defaults so old persisted files never crash on load.
+                    for key, default in self._defaults().items():
+                        loaded.setdefault(key, default)
+                    state = loaded
             except (json.JSONDecodeError, OSError):
-                return self._defaults()
-        return self._defaults()
+                pass
+        return state
 
     def save(self) -> None:
         tmp = f"{self.storage_path}.tmp"
@@ -96,6 +116,89 @@ class ShadowLedger:
         if market_id is not None:
             open_trades = [t for t in open_trades if t.get("market_id") == market_id]
         return open_trades
+
+    def record_strategy_settlement(
+        self, trade: dict[str, Any], outcome_yes: int, won: bool, pnl: float
+    ) -> None:
+        """Accumulate per-strategy telemetry for one settled trade.
+
+        Tracks wins/losses, net fee-adjusted PnL, rolling Brier of
+        ``calibrated_prob`` vs outcome, the book-mid baseline Brier, and the
+        cumulative R (pnl / cost). ``trade`` is the settled ledger row.
+        """
+        sid = trade.get("strategy_id") or "shark_core"
+        sm = self.state["strategyMetrics"].setdefault(sid, {
+            "wins": 0, "losses": 0, "net_pnl": 0.0, "resolved": 0,
+            "brier_sum": 0.0, "book_brier_sum": 0.0, "brier_count": 0,
+            "book_brier_count": 0, "r_sum": 0.0,
+        })
+        sm["resolved"] = int(sm.get("resolved", 0)) + 1
+        if won:
+            sm["wins"] = int(sm.get("wins", 0)) + 1
+        else:
+            sm["losses"] = int(sm.get("losses", 0)) + 1
+        sm["net_pnl"] = round(float(sm.get("net_pnl", 0.0)) + float(pnl), 2)
+
+        p = trade.get("calibrated_prob")
+        if p is None:
+            p = trade.get("model_prob_yes", 0.5)
+        brier = (float(p) - float(outcome_yes)) ** 2
+        sm["brier_sum"] = round(float(sm.get("brier_sum", 0.0)) + brier, 6)
+        sm["brier_count"] = int(sm.get("brier_count", 0)) + 1
+
+        book_mid = trade.get("book_mid")
+        book_brier = None
+        if book_mid is not None:
+            book_brier = (float(book_mid) - float(outcome_yes)) ** 2
+            sm["book_brier_sum"] = round(float(sm.get("book_brier_sum", 0.0)) + book_brier, 6)
+            sm["book_brier_count"] = int(sm.get("book_brier_count", 0)) + 1
+
+        cost = float(trade.get("cost_dollars") or 0.0)
+        r = (float(pnl) / cost) if cost > 0 else 0.0
+        sm["r_sum"] = round(float(sm.get("r_sum", 0.0)) + r, 6)
+
+        hist = self.state["strategyHistory"].setdefault(sid, [])
+        hist.append([round(brier, 6), round(book_brier, 6) if book_brier is not None else None,
+                     round(r, 6)])
+        if len(hist) > _HISTORY_CAP:
+            del hist[: len(hist) - _HISTORY_CAP]
+
+    def check_strategy_health(
+        self,
+        strategy_id: str,
+        *,
+        min_resolved_windows: int = 50,
+        max_drawdown_r: float = -3.0,
+        max_brier_vs_book_delta: float = 0.0,
+    ) -> tuple[bool, str]:
+        """Return ``(healthy, reason)`` for a strategy's rolling 50-window record.
+
+        A strategy is unhealthy (auto-demote to shadow) when, with at least
+        ``min_resolved_windows`` settled windows, either:
+        * its average Brier trails the book-mid baseline by more than
+          ``max_brier_vs_book_delta`` (it predicts worse than the market), or
+        * its cumulative R drawdown falls below ``max_drawdown_r``.
+        """
+        sm = self.state["strategyMetrics"].get(strategy_id)
+        if sm is None:
+            return True, "no data"
+        resolved = int(sm.get("resolved", 0))
+        if resolved < min_resolved_windows:
+            return True, f"insufficient windows ({resolved}<{min_resolved_windows})"
+
+        bc = int(sm.get("brier_count", 0))
+        bbc = int(sm.get("book_brier_count", 0))
+        if bc > 0 and bbc > 0:
+            avg_brier = float(sm["brier_sum"]) / bc
+            avg_book = float(sm["book_brier_sum"]) / bbc
+            delta = avg_brier - avg_book
+            if delta > max_brier_vs_book_delta:
+                return False, f"brier trails book by {delta:+.4f}"
+
+        r_sum = float(sm.get("r_sum", 0.0))
+        if r_sum < max_drawdown_r:
+            return False, f"drawdown R {r_sum:.2f} below {max_drawdown_r:.2f}"
+        return True, "healthy"
 
 
 
@@ -119,7 +222,10 @@ class Brain:
         return round(weighted_sum / total_weight, 4)
 
     def record_decision(self, market_id: str, venue: str, agent_signals: dict[str, float],
-                        decision, model_prob_yes: float, regime: str = "unknown") -> dict[str, Any]:
+                        decision, model_prob_yes: float, regime: str = "unknown",
+                        strategy_id: str = "shark_core",
+                        calibrated_prob: float | None = None,
+                        book_mid: float | None = None) -> dict[str, Any]:
         trade = TradeRecord(
             id=f"{venue}-{market_id}-{int(time.time() * 1000)}",
             market_id=market_id,
@@ -136,6 +242,9 @@ class Brain:
             cost_dollars=decision.cost_dollars or 0.0,
             net_edge=decision.net_edge or 0.0,
             regime=regime,
+            strategy_id=strategy_id,
+            calibrated_prob=calibrated_prob,
+            book_mid=book_mid,
         )
         self.ledger.record_trade(trade)
         return asdict(trade)
@@ -188,6 +297,11 @@ class Brain:
                     m["livePnL"] = round(m["livePnL"] + pnl, 2)
                 elif trade["mode"] == "SHADOW":
                     m["shadowPnL"] = round(m["shadowPnL"] + pnl, 2)
+
+            # Per-strategy attribution (wins/losses, net PnL, rolling Brier vs the
+            # book-mid baseline, cumulative R). Runs for EVERY settled window so a
+            # shadow/resurrected strategy accumulates health telemetry too.
+            self.ledger.record_strategy_settlement(trade, outcome_yes, won, pnl)
 
             # Hedge (exponential multiplicative weights) update with learning rate
             # 0.20 and a hard per-agent clamp [0.05, 0.55] so an out-of-favor
