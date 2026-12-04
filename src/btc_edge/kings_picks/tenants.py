@@ -1037,8 +1037,9 @@ def subscription_alert_text(profile: TenantProfile) -> tuple[str, str]:
             "Follow up for renewal."
         )
         user_text = (
-            "⏳ Your THE BLACK PEARL subscription has EXPIRED — please renew to "
-            "keep your autonomous wagering active."
+            "⏳ Yer THE BLACK PEARL access has EXPIRED! 🏴‍☠️\n\n"
+            "Keep the autonomous whale calls + auto-wagering flowing — send /join "
+            "to see the membership tiers and sign back up in one tap."
         )
     else:
         days = profile.membership_days_left
@@ -1047,8 +1048,10 @@ def subscription_alert_text(profile: TenantProfile) -> tuple[str, str]:
             f"day{'s' if days != 1 else ''} left."
         )
         user_text = (
-            f"⏳ Heads up {handle}: your THE BLACK PEARL subscription expires in "
-            f"{days} day{'s' if days != 1 else ''} — please renew to stay active."
+            f"⏳ Heads up {handle}: yer THE BLACK PEARL access expires in "
+            f"{days} day{'s' if days != 1 else ''}.\n\n"
+            "Renew before it lapses so you don't miss a single call — send /join "
+            "to pick yer tier. 🏴‍☠️"
         )
     return admin_text, user_text
 

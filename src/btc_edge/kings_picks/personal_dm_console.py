@@ -1534,7 +1534,12 @@ async def check_subscription_alerts() -> dict[str, Any]:
     for profile in expiring:
         key = str(profile.user_id)
         last = int(state.get(key, 0) or 0)
-        if now - last < _SUBSCRIPTION_REMIND_EVERY_SEC:
+        # Fail-safe: an EXPIRED tenant gets the sign-up offer ONCE (never spammed
+        # daily on every 6h loop); an EXPIRING tenant is reminded at most once/day.
+        if profile.membership_expired:
+            if last > 0:
+                continue
+        elif now - last < _SUBSCRIPTION_REMIND_EVERY_SEC:
             continue
         admin_text, user_text = subscription_alert_text(profile)
         try:

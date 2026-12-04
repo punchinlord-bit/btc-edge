@@ -94,6 +94,19 @@ def test_subscription_alert_text(registry):
     assert "EXPIRED" in user_text
 
 
+def test_subscription_alert_text_has_signup_cta(registry):
+    """Both the expired + expiring reminders must carry a /join sign-up CTA."""
+    profile = onboard_tenant(CALLEDTOCLOSE_ID, CALLEDTOCLOSE_NAME)
+
+    profile.membership_expires_at = int(time.time()) - 1  # expired
+    _admin, user_text = subscription_alert_text(profile)
+    assert "/join" in user_text
+
+    profile.membership_expires_at = int(time.time()) + 2 * 86400  # expiring
+    _admin, user_text = subscription_alert_text(profile)
+    assert "/join" in user_text
+
+
 def test_rbac_recognizes_new_tenant_dynamically(registry):
     """A newly-onboarded tenant is recognised WITHOUT editing rbac."""
     onboard_tenant(CALLEDTOCLOSE_ID, CALLEDTOCLOSE_NAME)
