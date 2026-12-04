@@ -107,6 +107,49 @@ def test_subscription_alert_text_has_signup_cta(registry):
     assert "/join" in user_text
 
 
+def test_check_subscription_alerts_attaches_membership_keyboard(tmp_path, monkeypatch):
+    """The tenant DM must carry the membership-tier inline keyboard (tap-to-join)."""
+    import asyncio
+
+    from btc_edge.kings_picks import personal_dm_console as pdc
+
+    sent: list[dict] = []
+
+    async def fake_send(chat_id, text, **kwargs):
+        sent.append({"chat_id": str(chat_id), "text": text, **kwargs})
+        return {"ok": True}
+
+    monkeypatch.setattr(pdc, "send_message", fake_send)
+    monkeypatch.setattr(pdc, "_SUBSCRIPTION_ALERT_STATE_PATH", tmp_path / "state.json")
+
+    class _ExpiredProfile:
+        user_id = CALLEDTOCLOSE_ID
+        username = CALLEDTOCLOSE_NAME
+
+        @property
+        def membership_expired(self):
+            return True
+
+        @property
+        def membership_days_left(self):
+            return 0
+
+    import btc_edge.kings_picks.tenants as tenants_mod
+
+    monkeypatch.setattr(tenants_mod, "list_expiring_tenants", lambda: [_ExpiredProfile()])
+    monkeypatch.setattr(tenants_mod, "subscription_alert_text", lambda p: ("ADMIN", "USER"))
+
+    report = asyncio.run(pdc.check_subscription_alerts())
+
+    user_sends = [s for s in sent if s["chat_id"] == str(CALLEDTOCLOSE_ID)]
+    assert user_sends, f"no user DM sent; report={report}"
+    markup = user_sends[0].get("reply_markup")
+    assert markup is not None, "membership keyboard was not attached"
+    assert "inline_keyboard" in markup
+    # Three membership tiers (picks / full / lifetime).
+    assert len(markup["inline_keyboard"]) == 3
+
+
 def test_rbac_recognizes_new_tenant_dynamically(registry):
     """A newly-onboarded tenant is recognised WITHOUT editing rbac."""
     onboard_tenant(CALLEDTOCLOSE_ID, CALLEDTOCLOSE_NAME)

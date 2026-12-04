@@ -1547,8 +1547,18 @@ async def check_subscription_alerts() -> dict[str, Any]:
                 report["admin_sent"] = True
         except Exception as exc:  # noqa: BLE001
             logger.warning("personal_dm_console: admin subscription alert failed: %s", exc)
+        # Attach the membership-tier inline buttons so the tenant can tap-to-join
+        # instead of typing /join. The /join text CTA stays as a fallback.
         try:
-            if await send_message(str(profile.user_id), user_text, parse_mode="HTML"):
+            from btc_edge.kings_picks.paybot import tier_selection_keyboard
+
+            markup = tier_selection_keyboard()
+        except Exception:  # noqa: BLE001 - a missing keyboard must not block the alert
+            markup = None
+        try:
+            if await send_message(
+                str(profile.user_id), user_text, parse_mode="HTML", reply_markup=markup
+            ):
                 report["user_sent"].append(profile.user_id)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
