@@ -601,6 +601,11 @@ class TradingLoop:
         # demoted to shadow at runtime, keyed by strategy_id. Populated by
         # ``_enforce_strategy_health_guards``; re-armed only on restart.
         self._health_demoted: set[str] = set()
+        # Calibrated-edge reject-reason histogram (fed to the Supervisor's
+        # Executive Pulse so a quiet bot is immediately explainable).
+        self._reject_reasons: dict[str, int] = {}
+        # Live fill counter across the 15m lanes (for the zero-fill watchdog).
+        self._live_fills = 0
 
     @property
     def ollama_gate(self) -> OllamaGate | None:
@@ -1235,6 +1240,8 @@ class TradingLoop:
         at +15s / +60s so adverse selection is measurable; settlement markout is
         written later by ``_settle_positions``.
         """
+        # Live-fill counter (feeds the Supervisor's zero-fill watchdog).
+        self._live_fills += 1
         ds = self._get_brain_dataset()
         if ds is None:
             return
@@ -3378,6 +3385,9 @@ class TradingLoop:
             # Register every tick so a failed tick resets the streak to zero.
             confirmed = self._confirmation.register(key, decision.should_trade)
             if not decision.should_trade:
+                self._reject_reasons[decision.reject_reason] = (
+                    self._reject_reasons.get(decision.reject_reason, 0) + 1
+                )
                 logger.info(
                     "calibrated-edge reject (%s %s %s): %s raw_edge=%+.4f cal_edge=%+.4f ev=%+.4f",
                     venue, asset, d.side, decision.reject_reason,

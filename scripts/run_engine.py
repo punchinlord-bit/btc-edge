@@ -1018,6 +1018,49 @@ def main() -> int:
     # Register the trader so the dashboard can switch the aggressiveness preset live.
     set_trading_loop(trader)
 
+    # 🧠 Brain Advisor + Autonomous Supervisor: active intelligence feed + truthful
+    # Admin Telegram reporting (Executive Pulse on boot + every 4h, plus a zero-fill
+    # / settlement-stall watchdog checked every 60s). All reads are best-effort.
+    from btc_edge.ml.brain_advisor import BrainAdvisor
+    from btc_edge.monitoring.autonomous_supervisor import (
+        AutonomousSupervisor,
+        PULSE_INTERVAL_SEC,
+    )
+
+    _brain_advisor = BrainAdvisor()
+    _autonomous_supervisor = AutonomousSupervisor(
+        loop=trader,
+        ledger=getattr(trader, "_shadow_ledger", None),
+        advisor=_brain_advisor,
+        alerter=getattr(trader, "_alerter", None),
+    )
+
+    async def _supervisor_loop() -> None:
+        _alerter_obj = getattr(trader, "_alerter", None)
+        await _autonomous_supervisor.send_pulse()
+        _last_pulse = time.time()
+        while True:
+            await asyncio.sleep(60.0)
+            try:
+                alert = _autonomous_supervisor.zero_fill_alert()
+                if alert and _alerter_obj is not None:
+                    with contextlib.suppress(Exception):
+                        await _alerter_obj.send_dm(alert)
+                stall = _autonomous_supervisor.check_settlement_advancing()
+                if stall and _alerter_obj is not None:
+                    with contextlib.suppress(Exception):
+                        await _alerter_obj.send_dm(stall)
+                if time.time() - _last_pulse >= PULSE_INTERVAL_SEC:
+                    await _autonomous_supervisor.send_pulse()
+                    _last_pulse = time.time()
+            except Exception as exc:  # noqa: BLE001 - the supervisor must never die
+                logging.getLogger("autonomous_supervisor").warning(
+                    "autonomous supervisor tick error: %s", exc
+                )
+
+    loop.create_task(_supervisor_loop())
+
+
     # Warm-start the Kalshi model on real settled windows (best-effort, async).
     loop.create_task(trader.seed_from_history())
 
