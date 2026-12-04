@@ -462,27 +462,41 @@ class ShipmateWalletExecutor:
             except (TypeError, ValueError):
                 price_cents = 1
             max_chase_cents = max(1, min(99, hard_max_cents - price_cents))
-            resp = await client.submit_guaranteed_order(
-                ticker=plan["ticker"],
-                side=plan["side"],
-                action="buy",
-                count=int(plan["contracts"]),
-                price=float(plan["price"]),
-                maker_first=False,
-                max_slippage_cents=max_chase_cents,
-                hard_max_price_cents=hard_max_cents,
-                # AFTER-FEE EV GUARD — present on ALL THREE lanes so a retry can
-                # never chase an unbounded price. It is anchored to the CEILING
-                # (+1 tick of fee slack) rather than the whale's cap: anchoring to
-                # the cap — as the ADMIN lane does — refuses every retry above
-                # ``cap - fee - min_edge``, which silently re-creates the missed
-                # wagers the widened budget exists to fix. The ceiling remains the
-                # real price bound; this guard only refuses a rung beyond it.
-                min_edge=0.0,
-                p_win=min(0.99, (hard_max_cents + 2) / 100.0),
-                lane="whale",
-                bypass_exposure_cap=True,
-            )
+            # IOC-FIRST: never rests, so the cancel_status=none trap can't fire.
+            ioc_submit = getattr(client, "submit_instant_ioc_entry", None)
+            if callable(ioc_submit):
+                resp = await ioc_submit(
+                    ticker=plan["ticker"],
+                    side=plan["side"],
+                    action="buy",
+                    count=int(plan["contracts"]),
+                    price=float(plan["price"]),
+                    max_dynamic_cents=hard_max_cents,
+                    close_ts=getattr(signal, "target_close_ts", None),
+                    lane="shipmate",
+                )
+            else:
+                resp = await client.submit_guaranteed_order(
+                    ticker=plan["ticker"],
+                    side=plan["side"],
+                    action="buy",
+                    count=int(plan["contracts"]),
+                    price=float(plan["price"]),
+                    maker_first=False,
+                    max_slippage_cents=max_chase_cents,
+                    hard_max_price_cents=hard_max_cents,
+                    # AFTER-FEE EV GUARD — present on ALL THREE lanes so a retry can
+                    # never chase an unbounded price. It is anchored to the CEILING
+                    # (+1 tick of fee slack) rather than the whale's cap: anchoring to
+                    # the cap — as the ADMIN lane does — refuses every retry above
+                    # ``cap - fee - min_edge``, which silently re-creates the missed
+                    # wagers the widened budget exists to fix. The ceiling remains the
+                    # real price bound; this guard only refuses a rung beyond it.
+                    min_edge=0.0,
+                    p_win=min(0.99, (hard_max_cents + 2) / 100.0),
+                    lane="whale",
+                    bypass_exposure_cap=True,
+                )
         except Exception as exc:  # noqa: BLE001 - fault isolation
             # NEVER swallow the real reason: type + message + HTTP status + raw
             # Kalshi body all travel with the outcome so "unknown error" is gone.

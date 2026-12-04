@@ -1352,21 +1352,38 @@ class DualKalshiExecutor:
             # SAME call. Clamp to a positive minimum; the ceiling still bounds every rung.
             _cap_cents = _hard_max_cents_for(plan)
             _chase_cents = max(1, _cap_cents - _pc)
-            resp = await client.submit_guaranteed_order(
-                ticker=plan["ticker"],
-                side=plan["side"],
-                action="buy",
-                count=int(plan["contracts"]),
-                price=float(plan["price"]),
-                maker_first=False,
-                # The ACCEPTED CEILING (whale cap + slippage), never the bare
-                # starting ask — the starting ask pins the ladder to zero slippage.
-                hard_max_price_cents=_cap_cents,
-                max_slippage_cents=_chase_cents,
-                lane="whale",
-                bypass_exposure_cap=True,
-                client_order_id=cid,
-            )
+            # IOC-FIRST: never rests, so the cancel_status=none trap can't fire
+            # (it killed hourly KXBTCD whale entries). Fall back to the legacy
+            # maker/taker ladder only when the client predates IOC support.
+            ioc_submit = getattr(client, "submit_instant_ioc_entry", None)
+            if callable(ioc_submit):
+                resp = await ioc_submit(
+                    ticker=plan["ticker"],
+                    side=plan["side"],
+                    action="buy",
+                    count=int(plan["contracts"]),
+                    price=float(plan["price"]),
+                    max_dynamic_cents=_cap_cents,
+                    close_ts=plan.get("close_ts") or plan.get("target_close_ts"),
+                    lane="whale",
+                    client_order_id=cid,
+                )
+            else:
+                resp = await client.submit_guaranteed_order(
+                    ticker=plan["ticker"],
+                    side=plan["side"],
+                    action="buy",
+                    count=int(plan["contracts"]),
+                    price=float(plan["price"]),
+                    maker_first=False,
+                    # The ACCEPTED CEILING (whale cap + slippage), never the bare
+                    # starting ask — the starting ask pins the ladder to zero slippage.
+                    hard_max_price_cents=_cap_cents,
+                    max_slippage_cents=_chase_cents,
+                    lane="whale",
+                    bypass_exposure_cap=True,
+                    client_order_id=cid,
+                )
         except Exception as exc:  # noqa: BLE001
             # NEVER swallow the real reason. A blind ``(unknown error)`` is what made
             # the 8:51 PM ADMIN rejection undiagnosable: the HTTP status, the Kalshi
