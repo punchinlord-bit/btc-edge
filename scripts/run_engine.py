@@ -1147,10 +1147,25 @@ def main() -> int:
             # the paper fills, never from this placeholder. Paper-only.
             gross_edge_cents=3.0,
         )
+        # Paper bankroll so the isolated lane actually SIZES a position instead of
+        # skipping on a $0 balance. Uses the real ADMIN Kalshi equity when the
+        # authed client is available, else a fixed paper bankroll.
+        async def _ws_balance() -> float:
+            try:
+                from btc_edge.kings_picks.executor import fetch_equity
+
+                equity, _cash = await fetch_equity(_ws_kalshi)
+                if equity and float(equity) > 0:
+                    return float(equity)
+            except Exception:  # noqa: BLE001 - fall back to the paper bankroll
+                pass
+            return float(os.getenv("WHALE_SHARK_PAPER_BANKROLL", "1000"))
+
         _whale_shark_runner = WhaleSharkRunner(
             kalshi_client=_ws_kalshi,
             coinbase_buffer=_StateSpotBuffer(engine_state),
             window_source=_ws_source,
+            wallet_balance_source=_ws_balance,
         )
         _whale_shark_runner.start_background()
         print("Whale Shark runner armed (paper-only, live KXBTC15M + spot + whale window source)")

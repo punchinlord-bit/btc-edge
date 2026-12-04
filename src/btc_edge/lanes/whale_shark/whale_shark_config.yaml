@@ -3,7 +3,7 @@
 # any tenant. Editing config/config.yaml has no effect on this lane.
 
 # Lifecycle: UNDER_DEVELOPMENT -> PAPER_TESTING -> LIVE (default UNDER_DEVELOPMENT)
-lane_status: UNDER_DEVELOPMENT
+lane_status: PAPER_TESTING
 
 # Hard execution guard. While True (the default), live Kalshi order placement is
 # PHYSICALLY blocked at the execution adapter — never merely hidden in the UI.
