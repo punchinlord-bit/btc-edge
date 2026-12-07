@@ -24,6 +24,7 @@ import hmac
 import os
 import time
 from collections import deque
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -46,10 +47,22 @@ app = FastAPI(title="Black Pearl Relay", docs_url=None, redoc_url=None)
 # Serve the full Black Pearl dashboard's static assets (css/js/boat/rocket).
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 
+#: Telemetry older than this is flagged stale so a frozen strike can never be
+#: mistaken for a live one (the engine pushes every 1s; 6s == ~6 missed pushes).
+TELEM_STALE_MS = 6000
+#: Cache-Control for the HTML entry points so a deploy is never trapped in a
+#: browser/webview cache (the "Mini App still shows the old build" failure mode).
+NO_STORE = "no-store, no-cache, must-revalidate, max-age=0"
+
 _latest: dict[str, Any] = {}
 _candles: deque[dict[str, Any]] = deque(maxlen=CANDLE_BUFFER_SIZE)
 _last_push_at: float = 0.0
 _connected: set[WebSocket] = set()
+_telem_sockets: set[WebSocket] = set()
+#: Monotonic push counter: telemetry sockets send the moment this changes, so a
+#: new engine push reaches the radar with <150ms added latency (no shared-Event
+#: race between multiple sockets).
+_push_seq: int = 0
 
 
 def _hmac_sha256(key: bytes, message: bytes) -> bytes:
@@ -95,21 +108,51 @@ def _authorized(request: Request) -> bool:
     return bool(init_data) and validate_init_data(init_data)
 
 
+def _ws_authorized(websocket: WebSocket) -> bool:
+    """True when a WebSocket handshake carries valid initData or the dev bypass.
+
+    Browsers cannot set headers on a WS handshake, so the credential must ride the
+    query string (``?token=`` / ``?initData=``); the access log is disabled on the
+    unit so it is never written to disk.
+    """
+    bypass = websocket.query_params.get("token") or ""
+    if DEV_BYPASS_TOKEN and bypass and hmac.compare_digest(bypass, DEV_BYPASS_TOKEN):
+        return True
+    init_data = websocket.query_params.get("initData") or websocket.query_params.get("init_data") or ""
+    return bool(init_data) and validate_init_data(init_data)
+
+
 async def _broadcast(payload: dict[str, Any]) -> None:
-    """Fan a tick out to every connected socket (best-effort, never raises)."""
+    """Fan a tick out to every connected ``/ws`` socket (best-effort, never raises).
+
+    Each send is bounded by a hard timeout so one back-pressured client can never
+    stall the push handler (and therefore the engine's 1.5s publish budget) for
+    everyone else; a slow/dead socket is dropped instead.
+    """
     import json
 
     if not _connected:
         return
     text = json.dumps(payload, separators=(",", ":"), default=str)
-    stale: list[WebSocket] = []
-    for ws in list(_connected):
+    await _fanout(_connected, text)
+
+
+async def _fanout(sockets: set[WebSocket], text: str) -> None:
+    """Best-effort send to ``sockets`` with a per-socket timeout; prune the dead."""
+    if not sockets:
+        return
+    targets = list(sockets)
+
+    async def _one(ws: WebSocket) -> WebSocket | None:
         try:
-            await ws.send_text(text)
-        except Exception:  # noqa: BLE001 - a dead socket is pruned, never fatal
-            stale.append(ws)
-    for ws in stale:
-        _connected.discard(ws)
+            await asyncio.wait_for(ws.send_text(text), timeout=1.0)
+        except Exception:  # noqa: BLE001 - dead or back-pressured socket -> prune
+            return ws
+        return None
+
+    for dead in await asyncio.gather(*(_one(ws) for ws in targets)):
+        if dead is not None:
+            sockets.discard(dead)
 
 
 
@@ -125,9 +168,10 @@ async def api_push(request: Request, x_pearl_secret: str = Header(default="")) -
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="invalid payload")
 
-    global _latest, _last_push_at
+    global _latest, _last_push_at, _push_seq
     _latest = payload
     _last_push_at = time.time()
+    _push_seq += 1
 
     for candle in payload.get("candles") or []:
         if not isinstance(candle, dict):
@@ -237,51 +281,93 @@ async def api_status(request: Request) -> JSONResponse:
 
 @app.get("/naval")
 async def naval_radar() -> HTMLResponse:
-    """Serve the Black Pearl vs Royal Navy tactical radar (full-screen view)."""
+    """Serve the Black Pearl vs Royal Navy tactical radar (full-screen view).
+
+    ``no-store`` so a redeploy is never trapped in a browser/webview cache, and
+    ``no-referrer`` so the ``?token=``/``?initData=`` in the URL never leaks via
+    a Referer header on any outbound navigation.
+    """
     html_path = BASE_DIR / "static" / "naval_battle_radar.html"
+    headers = {"Cache-Control": NO_STORE, "Referrer-Policy": "no-referrer"}
     if html_path.exists():
-        return HTMLResponse(html_path.read_text(encoding="utf-8"))
-    return HTMLResponse("<h1>Naval Radar</h1><p>Asset not deployed.</p>")
+        return HTMLResponse(html_path.read_text(encoding="utf-8"), headers=headers)
+    return HTMLResponse("<h1>Naval Radar</h1><p>Asset not deployed.</p>", headers=headers)
+
+
+def _telemetry_frame() -> dict[str, Any]:
+    """Build the compact radar frame with freshness + window scoping baked in.
+
+    ``age_ms`` / ``stale`` let the radar refuse to treat a frozen strike as live;
+    ``window_start`` / ``window_end`` let it scope the strike to the 15m window it
+    was computed for (a rollover can never inherit the previous window's strike);
+    ``server_time_ms`` lets the radar align its countdown to the engine clock.
+    """
+    tele = _reconstruct_telemetry(_latest)
+    kalshi = (tele.get("venues") or {}).get("kalshi") or {}
+    now = time.time()
+    age_ms = int(max(0.0, now - _last_push_at) * 1000) if _last_push_at else -1
+    window_end = kalshi.get("windowEnd")
+    window_start = kalshi.get("windowStart")
+    if window_start is None and window_end is not None:
+        try:
+            window_start = int(window_end) - 900
+        except (TypeError, ValueError):
+            window_start = None
+    frame: dict[str, Any] = {
+        "type": "telemetry",
+        "server_time_ms": int(now * 1000),
+        "age_ms": age_ms,
+        "stale": (age_ms < 0) or (age_ms > TELEM_STALE_MS),
+        "window_start": window_start,
+        "window_end": window_end,
+        "strike_source": "ENGINE" if kalshi.get("strike") else "NONE",
+        "strike": kalshi.get("strike"),
+        "spot": kalshi.get("price"),
+    }
+    # The engine's model P(up) is a PROBABILITY, not a Kalshi contract price.
+    # Expose it honestly as ``p_up`` (the radar renders "MODEL P↑", never a ¢).
+    p_up = kalshi.get("modelProbUp")
+    if p_up is not None:
+        with suppress(TypeError, ValueError):
+            frame["p_up"] = max(0.0, min(1.0, float(p_up)))
+    return frame
 
 
 @app.websocket("/ws/telemetry")
 async def ws_telemetry(websocket: WebSocket) -> None:
-    """Compact 15m radar telemetry (strike/spot/yes/no) rebuilt from the last push.
+    """Event-driven 15m radar telemetry: strike/spot/p_up + freshness + window id.
 
-    Auth matches ``/ws``: a Telegram ``initData`` HMAC or the ``DEV_BYPASS_TOKEN``.
+    Sends a frame immediately on connect, then one *the moment* a new engine push
+    lands (woken by the ``_push_seq`` counter, ~<150ms added latency) with a 1s
+    heartbeat fallback so a stalled engine is still reported as ``stale`` rather
+    than silently frozen. Auth mirrors ``/ws``: Telegram ``initData`` HMAC or the
+    ``DEV_BYPASS_TOKEN``.
     """
     import json
 
-    init_data = websocket.query_params.get("initData") or websocket.query_params.get("init_data") or ""
-    bypass = websocket.query_params.get("token") or ""
-    authorized = False
-    if DEV_BYPASS_TOKEN and bypass and hmac.compare_digest(bypass, DEV_BYPASS_TOKEN):
-        authorized = True
-    elif init_data and validate_init_data(init_data):
-        authorized = True
-    if not authorized:
+    if not _ws_authorized(websocket):
         await websocket.close(code=4401)
         return
     await websocket.accept()
+    _telem_sockets.add(websocket)
+    last_seq = -1
+    last_sent = 0.0
     try:
         while True:
-            tele = _reconstruct_telemetry(_latest)
-            kalshi = (tele.get("venues") or {}).get("kalshi") or {}
-            prob_up = kalshi.get("modelProbUp")
-            payload: dict[str, Any] = {
-                "type": "telemetry",
-                "strike": kalshi.get("strike"),
-                "spot": kalshi.get("price"),
-            }
-            if prob_up is not None:
-                payload["yes"] = prob_up
-                payload["no"] = max(0.0, min(1.0, 1.0 - float(prob_up)))
-            await websocket.send_text(json.dumps(payload, separators=(",", ":"), default=str))
-            await asyncio.sleep(1.0)
+            now = time.monotonic()
+            if _push_seq != last_seq or (now - last_sent) >= 1.0:
+                last_seq = _push_seq
+                last_sent = now
+                await websocket.send_text(
+                    json.dumps(_telemetry_frame(), separators=(",", ":"), default=str)
+                )
+            await asyncio.sleep(0.1)
     except WebSocketDisconnect:
         return
     except Exception:  # noqa: BLE001 - a dead socket is pruned, never fatal
         return
+    finally:
+        _telem_sockets.discard(websocket)
 
 
 @app.websocket("/ws")
@@ -289,14 +375,7 @@ async def ws_endpoint(websocket: WebSocket) -> None:
     """Stream live ticks to an authenticated Telegram client."""
     import json
 
-    init_data = websocket.query_params.get("initData") or websocket.query_params.get("init_data") or ""
-    bypass = websocket.query_params.get("token") or ""
-    authorized = False
-    if DEV_BYPASS_TOKEN and bypass and hmac.compare_digest(bypass, DEV_BYPASS_TOKEN):
-        authorized = True
-    elif init_data and validate_init_data(init_data):
-        authorized = True
-    if not authorized:
+    if not _ws_authorized(websocket):
         await websocket.close(code=4401)
         return
 
@@ -320,14 +399,27 @@ async def ws_endpoint(websocket: WebSocket) -> None:
 
 @app.get("/")
 async def index() -> HTMLResponse:
-    """Serve the Telegram Mini App dashboard."""
+    """Serve the Telegram Mini App dashboard (no-store so redeploys always land)."""
     html_path = BASE_DIR / "static" / "index.html"
+    headers = {"Cache-Control": NO_STORE, "Referrer-Policy": "no-referrer"}
     if html_path.exists():
-        return HTMLResponse(html_path.read_text(encoding="utf-8"))
-    return HTMLResponse("<h1>Black Pearl Relay</h1><p>Mini App not deployed.</p>")
+        return HTMLResponse(html_path.read_text(encoding="utf-8"), headers=headers)
+    return HTMLResponse("<h1>Black Pearl Relay</h1><p>Mini App not deployed.</p>", headers=headers)
 
 
 @app.api_route("/healthz", methods=["GET", "HEAD"])
 async def healthz(request: Request) -> JSONResponse:
-    """Liveness probe (no auth) for Caddy / systemd. Supports HEAD for curl -I."""
-    return JSONResponse({"ok": True, "last_push_at": _last_push_at})
+    """Liveness + freshness probe (no auth) for Caddy / systemd / the runbook.
+
+    ``age_sec`` is how long since the last engine push (``-1`` if none yet);
+    ``stale`` mirrors the telemetry rule so a watchdog can alert on a dead feed.
+    """
+    age = (time.time() - _last_push_at) if _last_push_at else -1.0
+    return JSONResponse({
+        "ok": True,
+        "last_push_at": _last_push_at,
+        "age_sec": round(age, 1),
+        "stale": (age < 0) or (age * 1000 > TELEM_STALE_MS),
+        "ws_clients": len(_connected),
+        "telem_clients": len(_telem_sockets),
+    })

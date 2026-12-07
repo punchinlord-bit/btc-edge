@@ -135,7 +135,8 @@ var TELEM_ON = !SIM && TELEM_URL && TELEM_URL !== 'off';
 var CB_URL = 'wss://ws-feed.exchange.coinbase.com';
 
 var WINDOW_MS = 900000;       // 15 minutes
-var STALE_MS = 1500;
+var STALE_MS = 1500;                 // Coinbase spot-tape watchdog (WS messages)
+var TELEM_STALE_MS = 6000;           // engine-push freshness (relay -> radar)
 var CVD_WINDOW_MS = 30000;
 var CVD_SCALE = 4;            // BTC of 30s CVD at which the pressure signal reaches ~0.76
 var BPS_SCALE = 6;            // bps of spot-vs-strike at which the drift signal reaches ~0.76
@@ -156,6 +157,7 @@ var S = {
   telemStrike: NaN, telemWin: -1, telemSrc: 'BACKEND',
   autoStrike: NaN, autoWin: -1, autoLate: false,
   yes: NaN, no: NaN, telemImb: NaN, telemImbAt: -1e9,
+  telemAt: -1e9, telemStale: true, telemWinStart: -1, pUp: NaN, telemAgeMs: -1,
   lastTick: performance.now(), stale: false, staleSince: 0,
   cvd: 0, cvdN: 0, dN: 0, imb: 0, score: 0, edge: 0,
   rem: WINDOW_MS, decay: 0, bps: 0, delta: 0,
@@ -165,7 +167,11 @@ var S = {
   simDropout: false
 };
 var simClockMs = 0;
-function clockMs() { return SIM ? simClockMs : Date.now(); }
+// Clock alignment: the engine/relay wall clock is authoritative for the 15m
+// window (the browser clock can be skewed). ``clockOff`` is set from the
+// telemetry frame's ``server_time_ms``.
+var clockOff = 0;
+function clockMs() { return SIM ? simClockMs : Date.now() + clockOff; }
 
 /* ================================================================== */
 /* DOM                                                                 */
@@ -554,12 +560,31 @@ function onTelemMessage(data) {
   var m;
   try { m = JSON.parse(data); } catch (e) { return; }
   if (!m || typeof m !== 'object') return;
+
+  // 1) Clock alignment — trust the server clock for the 15m window boundary.
+  var st = +m.server_time_ms;
+  if (st > 0) clockOff = st - Date.now();
+  S.telemAt = performance.now();
+  S.telemAgeMs = (m.age_ms != null) ? +m.age_ms : -1;
+  S.telemStale = (m.stale === true) || (S.telemAgeMs < 0) || (S.telemAgeMs > TELEM_STALE_MS);
+
+  // 2) Window scoping — a strike only applies to the CURRENT 15m window. A late/
+  //    stale push from the previous window can never masquerade as the live strike.
+  var winStart = (m.window_start != null) ? Math.floor(+m.window_start) : -1;
+  var curWinStart = Math.floor(clockMs() / WINDOW_MS) * (WINDOW_MS / 1000);
+  S.telemWinStart = winStart;
   var k = +(m.strike != null ? m.strike : m.strike_price);
-  if (k > 0) { S.telemStrike = k; S.telemWin = Math.floor(clockMs() / WINDOW_MS); S.telemSrc = 'BACKEND'; }
+  var sameWin = winStart <= 0 || Math.abs(winStart - curWinStart) <= 2;
+  if (k > 0 && !S.telemStale && sameWin) {
+    S.telemStrike = k;
+    S.telemWin = Math.floor(clockMs() / WINDOW_MS);
+    S.telemSrc = (winStart <= 0) ? 'BACKEND' : 'ENGINE';
+  }
+
+  // 3) Spot fallback (only until the Coinbase tape arrives), model P(up) (a
+  //    PROBABILITY, not a contract price), and optional deeper-book imbalance.
   var sp = +m.spot; if (sp > 0 && !(S.spot > 0)) S.spot = sp;
-  var y = +m.yes, n = +m.no;
-  if (isFinite(y) && m.yes != null) S.yes = y;
-  if (isFinite(n) && m.no != null) S.no = n;
+  var pu = +m.p_up; if (m.p_up != null && isFinite(pu)) S.pUp = clamp(pu, 0, 1);
   var im = +m.imbalance;
   if (m.imbalance != null && isFinite(im)) { S.telemImb = clamp(im, -1, 1); S.telemImbAt = performance.now(); }
 }
@@ -651,14 +676,17 @@ el.strikeIn.addEventListener('keydown', function (e) { if (e.key === 'Enter') ap
 function resolveStrike(win) {
   S.strikeWarn = '';
   if (S.manualStrike > 0 && S.manualWin === win) { S.strike = S.manualStrike; S.strikeSrc = 'MANUAL'; return; }
-  if (S.telemStrike > 0 && S.telemWin === win) { S.strike = S.telemStrike; S.strikeSrc = S.telemSrc; return; }
+  if (S.telemStrike > 0 && S.telemWin === win && !S.telemStale) { S.strike = S.telemStrike; S.strikeSrc = S.telemSrc; return; }
+  var telemStale = (!SIM && S.telemStrike > 0 && S.telemStale && S.telemWin === win);
   if (S.autoStrike > 0 && S.autoWin === win) {
     S.strike = S.autoStrike;
     S.strikeSrc = S.autoLate ? 'AUTO (spot at page load)' : 'AUTO (spot at window open)';
     if (S.autoLate) S.strikeWarn = 'VERIFY STRIKE';
+    else if (telemStale) S.strikeWarn = 'ENGINE STALE';
     return;
   }
   if (S.manualStrike > 0) { S.strike = S.manualStrike; S.strikeSrc = 'MANUAL (PRIOR WINDOW)'; S.strikeWarn = 'STALE STRIKE'; return; }
+  if (telemStale) { S.strike = NaN; S.strikeSrc = 'ENGINE STALE - ENTER STRIKE'; return; }
   S.strike = NaN; S.strikeSrc = 'NONE - ENTER STRIKE';
 }
 
@@ -1195,6 +1223,11 @@ function cents(v) { return (v <= 1 ? v * 100 : v).toFixed(0) + 'c'; }
 function hudTick() {
   var now = performance.now(), clock = clockMs(), win = Math.floor(clock / WINDOW_MS);
 
+  // Engine-telemetry freshness: once the relay/engine stops pushing for
+  // TELEM_STALE_MS the ENGINE strike is frozen out (it can never masquerade as
+  // live) and the manual/AUTO override path + a warning take over.
+  if (!SIM && S.telemAt > 0 && (now - S.telemAt) > TELEM_STALE_MS) S.telemStale = true;
+
   if (S.autoWin !== win && S.spot > 0) {
     S.autoStrike = S.spot; S.autoWin = win;
     S.autoLate = (clock % WINDOW_MS) > 5000;
@@ -1208,7 +1241,7 @@ function hudTick() {
   setClass(el.sStrike, S.strikeWarn ? 's warn' : 's');
   setText(el.vSpot, hasSpot ? usd(S.spot) : '--');
   var sSpot = 'BTC-USD';
-  if (isFinite(S.yes) && isFinite(S.no)) sSpot = 'YES ' + cents(S.yes) + ' / NO ' + cents(S.no);
+  if (isFinite(S.pUp)) sSpot = 'MODEL P(up) ' + (S.pUp * 100).toFixed(0) + '%';
   else if (!hasSpot) sSpot = SIM ? 'sim starting' : 'waiting for feed';
   setText(el.sSpot, sSpot);
 
@@ -1234,14 +1267,15 @@ function hudTick() {
 
   // edge badge
   if (S.stale) { setText(el.vEdge, 'FEED STALE - HOLD'); setClass(el.cellEdge, 'cell stale'); }
+  else if (!SIM && S.telemStale && !(S.manualStrike > 0 && S.manualWin === win)) { setText(el.vEdge, 'STRIKE STALE - STAND DOWN'); setClass(el.cellEdge, 'cell stale'); }
   else if (S.edge > 0) { setText(el.vEdge, 'PEARL ADVANTAGE - YES'); setClass(el.cellEdge, 'cell pearl'); }
   else if (S.edge < 0) { setText(el.vEdge, 'NAVY ADVANTAGE - NO'); setClass(el.cellEdge, 'cell navy'); }
   else { setText(el.vEdge, 'CHOP / CROSSFIRE - HOLD'); setClass(el.cellEdge, 'cell chop'); }
   el.cellEdge.id = 'cellEdge';
 
-  // ship sub-labels
-  S.pearlSub = 'BULL / YES' + (isFinite(S.yes) ? '  ' + cents(S.yes) : '');
-  S.navySub = 'BEAR / NO' + (isFinite(S.no) ? '  ' + cents(S.no) : '');
+  // ship sub-labels (model P(up) is a probability, shown honestly — never a ¢)
+  S.pearlSub = 'BULL / YES' + (isFinite(S.pUp) ? '  P\u2191 ' + (S.pUp * 100).toFixed(0) + '%' : '');
+  S.navySub = 'BEAR / NO' + (isFinite(S.pUp) ? '  P\u2193 ' + ((1 - S.pUp) * 100).toFixed(0) + '%' : '');
 
   // stale sub-line
   if (S.stale) {
@@ -1265,7 +1299,8 @@ function hudTick() {
     else if (cb.status === 'open') { setText(el.chipCb, 'COINBASE SILENT'); setClass(el.chipCb, 'chip bad'); }
     else { setText(el.chipCb, 'COINBASE ' + (cb.status === 'connecting' ? 'CONNECTING' : 'RECONNECT #' + cb.attempt) + (cbErr ? ' (' + cbErr.slice(0, 24) + ')' : '')); setClass(el.chipCb, 'chip mid'); }
     if (!TELEM_ON) { setText(el.chipTl, 'telemetry off'); setClass(el.chipTl, 'chip'); }
-    else if (tl.status === 'open') { setText(el.chipTl, 'TELEMETRY LIVE'); setClass(el.chipTl, 'chip ok'); }
+    else if (tl.status === 'open' && !S.telemStale) { setText(el.chipTl, 'TELEMETRY LIVE'); setClass(el.chipTl, 'chip ok'); }
+    else if (tl.status === 'open') { setText(el.chipTl, 'TELEMETRY STALE ' + Math.max(0, Math.round(S.telemAgeMs / 1000)) + 's'); setClass(el.chipTl, 'chip bad'); }
     else { setText(el.chipTl, 'telemetry offline (optional)'); setClass(el.chipTl, 'chip'); }
   }
   var dtp = (now - hudLastT) / 1000;

@@ -112,14 +112,104 @@ def test_naval_route_serves_radar(monkeypatch):
     assert "/rocket" not in home.text
 
 
+def _push(mod, client, snapshot=None, **extra):
+    body = {"snapshot": snapshot or {}, **extra}
+    return client.post("/api/push", json=body, headers={"X-Pearl-Secret": "push-secret"})
+
+
+def test_telemetry_frame_has_freshness_and_window(monkeypatch):
+    """A fresh push yields a frame carrying age, freshness, window and P(up)."""
+    from fastapi.testclient import TestClient
+
+    mod = _load_server(monkeypatch)
+    client = TestClient(mod.app)
+    close_ts = (int(time.time()) // 900 + 1) * 900
+    _push(mod, client, snapshot={
+        "open_strike": 97000.0, "btc_price": 97050.0,
+        "model_prob": {"kalshi": 0.62}, "kalshi_market": {"close_time": close_ts},
+    })
+    with client.websocket_connect("/ws/telemetry?token=dev-token") as ws:
+        frame = json.loads(ws.receive_text())
+    assert frame["type"] == "telemetry"
+    assert frame["strike"] == 97000.0
+    assert frame["p_up"] == 0.62
+    assert frame["strike_source"] == "ENGINE"
+    assert frame["stale"] is False
+    assert frame["age_ms"] >= 0
+    assert frame["window_end"] == close_ts
+    assert frame["window_start"] == close_ts - 900
+    assert frame["server_time_ms"] > 0
+
+
+def test_telemetry_frame_stale_when_push_is_old(monkeypatch):
+    """A frozen engine (old push) is reported stale so the strike can't masquerade."""
+    from fastapi.testclient import TestClient
+
+    mod = _load_server(monkeypatch)
+    client = TestClient(mod.app)
+    _push(mod, client, snapshot={"open_strike": 97000.0})
+    mod._last_push_at = time.time() - 30
+    frame = mod._telemetry_frame()
+    assert frame["stale"] is True
+    assert frame["age_ms"] >= 29000
+
+
+def test_entry_points_are_no_store(monkeypatch):
+    """``/`` and ``/naval`` must defeat browser/webview caching (stale-Mini-App trap)."""
+    from fastapi.testclient import TestClient
+
+    mod = _load_server(monkeypatch)
+    client = TestClient(mod.app)
+    for path in ("/", "/naval"):
+        r = client.get(path)
+        assert r.status_code == 200
+        assert "no-store" in r.headers.get("cache-control", "")
+        assert r.headers.get("referrer-policy") == "no-referrer"
+
+
+def test_healthz_reports_freshness(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    mod = _load_server(monkeypatch)
+    client = TestClient(mod.app)
+    d = client.get("/healthz").json()
+    assert d["ok"] is True and d["stale"] is True and d["age_sec"] == -1.0
+    _push(mod, client, snapshot={"open_strike": 97000.0})
+    d2 = client.get("/healthz").json()
+    assert d2["stale"] is False and d2["age_sec"] >= 0
+    assert "telem_clients" in d2 and "ws_clients" in d2
+
+
+@pytest.mark.asyncio
+async def test_fanout_prunes_dead_and_delivers_to_live(monkeypatch):
+    """Backpressure isolation: a broken socket is pruned, the live one still gets it."""
+    mod = _load_server(monkeypatch)
+
+    class _Good:
+        def __init__(self):
+            self.sent = None
+
+        async def send_text(self, text):
+            self.sent = text
+
+    class _Bad:
+        async def send_text(self, text):
+            raise RuntimeError("half-open")
+
+    good, bad = _Good(), _Bad()
+    sockets = {good, bad}
+    await mod._fanout(sockets, "{}")
+    assert bad not in sockets
+    assert good in sockets and good.sent == "{}"
+
+
 def test_ws_telemetry_requires_auth(monkeypatch):
     from fastapi.testclient import TestClient
 
     mod = _load_server(monkeypatch)
     client = TestClient(mod.app)
-    with pytest.raises(Exception):  # noqa: B017 - server closes with 4401 before accept
-        with client.websocket_connect("/ws/telemetry") as ws:
-            ws.receive_text()
+    with pytest.raises(Exception), client.websocket_connect("/ws/telemetry") as ws:  # noqa: B017
+        ws.receive_text()
 
 
 def test_ws_telemetry_streams_with_token(monkeypatch):
