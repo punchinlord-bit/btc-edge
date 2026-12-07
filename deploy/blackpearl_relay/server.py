@@ -235,6 +235,55 @@ async def api_status(request: Request) -> JSONResponse:
     return JSONResponse(_latest.get("snapshot") or {})
 
 
+@app.get("/naval")
+async def naval_radar() -> HTMLResponse:
+    """Serve the Black Pearl vs Royal Navy tactical radar (full-screen view)."""
+    html_path = BASE_DIR / "static" / "naval_battle_radar.html"
+    if html_path.exists():
+        return HTMLResponse(html_path.read_text(encoding="utf-8"))
+    return HTMLResponse("<h1>Naval Radar</h1><p>Asset not deployed.</p>")
+
+
+@app.websocket("/ws/telemetry")
+async def ws_telemetry(websocket: WebSocket) -> None:
+    """Compact 15m radar telemetry (strike/spot/yes/no) rebuilt from the last push.
+
+    Auth matches ``/ws``: a Telegram ``initData`` HMAC or the ``DEV_BYPASS_TOKEN``.
+    """
+    import json
+
+    init_data = websocket.query_params.get("initData") or websocket.query_params.get("init_data") or ""
+    bypass = websocket.query_params.get("token") or ""
+    authorized = False
+    if DEV_BYPASS_TOKEN and bypass and hmac.compare_digest(bypass, DEV_BYPASS_TOKEN):
+        authorized = True
+    elif init_data and validate_init_data(init_data):
+        authorized = True
+    if not authorized:
+        await websocket.close(code=4401)
+        return
+    await websocket.accept()
+    try:
+        while True:
+            tele = _reconstruct_telemetry(_latest)
+            kalshi = (tele.get("venues") or {}).get("kalshi") or {}
+            prob_up = kalshi.get("modelProbUp")
+            payload: dict[str, Any] = {
+                "type": "telemetry",
+                "strike": kalshi.get("strike"),
+                "spot": kalshi.get("price"),
+            }
+            if prob_up is not None:
+                payload["yes"] = prob_up
+                payload["no"] = max(0.0, min(1.0, 1.0 - float(prob_up)))
+            await websocket.send_text(json.dumps(payload, separators=(",", ":"), default=str))
+            await asyncio.sleep(1.0)
+    except WebSocketDisconnect:
+        return
+    except Exception:  # noqa: BLE001 - a dead socket is pruned, never fatal
+        return
+
+
 @app.websocket("/ws")
 async def ws_endpoint(websocket: WebSocket) -> None:
     """Stream live ticks to an authenticated Telegram client."""

@@ -96,3 +96,39 @@ def test_snapshot_auth(monkeypatch):
     # tampered initData -> 401
     bad = init.rsplit("hash=", 1)[0] + "hash=" + "0" * 64
     assert client.get(f"/api/snapshot?initData={quote(bad, safe='')}").status_code == 401
+
+
+def test_naval_route_serves_radar(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    mod = _load_server(monkeypatch)
+    client = TestClient(mod.app)
+    r = client.get("/naval")
+    assert r.status_code == 200
+    assert "ROYAL NAVY" in r.text
+    # The dashboard now embeds the naval radar (rocket section removed).
+    home = client.get("/")
+    assert "naval_battle_radar.html" in home.text
+    assert "/rocket" not in home.text
+
+
+def test_ws_telemetry_requires_auth(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    mod = _load_server(monkeypatch)
+    client = TestClient(mod.app)
+    with pytest.raises(Exception):  # noqa: B017 - server closes with 4401 before accept
+        with client.websocket_connect("/ws/telemetry") as ws:
+            ws.receive_text()
+
+
+def test_ws_telemetry_streams_with_token(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    mod = _load_server(monkeypatch)
+    client = TestClient(mod.app)
+    with client.websocket_connect("/ws/telemetry?token=dev-token") as ws:
+        frame = json.loads(ws.receive_text())
+    assert frame.get("type") == "telemetry"
+    assert "strike" in frame and "spot" in frame
+

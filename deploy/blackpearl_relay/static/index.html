@@ -92,9 +92,9 @@
         <div class="chart-heading"><div><span class="section-emblem">âš“</span><span class="section-title">BTC 15 MINUTE VOYAGE (BITCOIN ONLY Â· COINBASE PRICE)</span></div><a class="tool-button" href="./boat.html" target="_blank" rel="noopener">OPEN FULL SCREEN</a></div>
         <iframe class="voyage" src="/static/boat.html" title="Pirate ship riding the live Bitcoin price"></iframe>
       </section>
-      <section class="chart-panel panel-frame">
-        <div class="chart-heading"><div><span class="section-emblem">🚀</span><span class="section-title">15M BTC AI ROCKET — LIVE PRICE VS STRIKE</span></div><a class="tool-button" href="/rocket" target="_blank" rel="noopener">OPEN FULL SCREEN</a></div>
-        <iframe class="voyage" src="/static/rocketChart.html" title="Rocket riding the live BTC price against the 15m strike"></iframe>
+            <section class="chart-panel panel-frame">
+        <div class="chart-heading"><div><span class="section-emblem">⚓</span><span class="section-title">BLACK PEARL vs ROYAL NAVY — 15M BTC TACTICAL RADAR</span></div><a class="tool-button" href="/naval" target="_blank" rel="noopener">OPEN FULL SCREEN</a></div>
+        <iframe class="voyage" src="/static/naval_battle_radar.html" allow="fullscreen" title="Black Pearl vs Royal Navy tactical radar of live BTC microstructure"></iframe>
       </section>
       <section class="chart-panel panel-frame">
         <div class="chart-heading">
@@ -102,10 +102,10 @@
           <div class="chart-tools">
             <span class="feed-chip" id="candleFeedState">â— CONNECTING</span>
             <button id="toggleCross" class="tool-button active" aria-pressed="true">CROSSHAIR</button>
-            <button id="zoomIn" class="icon-button" aria-label="Zoom in">ï¼‹</button>
-            <button id="zoomOut" class="icon-button" aria-label="Zoom out">ï¼</button>
+            <button id="zoomIn" class="icon-button" aria-label="Zoom in">+</button>
+            <button id="zoomOut" class="icon-button" aria-label="Zoom out">-</button>
             <button id="fullscreen" class="tool-button">FULLSCREEN</button>
-            <button id="resetZoom" class="icon-button" title="Latest candles" aria-label="Reset to latest">âŸ²</button>
+            <button id="resetZoom" class="icon-button" title="Latest candles" aria-label="Reset to latest">⟲</button>
             <button id="toggleForecast" class="tool-button active" aria-pressed="true">FORECAST</button>
             <button id="toggleVolume" class="tool-button active" aria-pressed="true">VOLUME</button>
           </div>
@@ -167,7 +167,7 @@
           <dl class="data-list feed-list">
             <div><dt>Spot</dt><dd id="feedSpot"><i class="feed-dot"></i> FALLBACK</dd></div>
             <div><dt>Kalshi</dt><dd id="feedKalshi"><i class="feed-dot"></i> WAITING</dd></div>
-            <div><dt>Rocket</dt><dd id="feedRocket"><i class="feed-dot"></i> WAITING</dd></div>
+            <div><dt>Radar</dt><dd id="feedRocket"><i class="feed-dot"></i> WAITING</dd></div>
             <div><dt>Age</dt><dd id="feedAge">â€”</dd></div>
           </dl>
         </article>

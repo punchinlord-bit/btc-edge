@@ -116,14 +116,20 @@ var Q = new URLSearchParams(location.search);
 var SIM = Q.get('sim') === '1' || Q.get('sim') === 'true';
 var SIM_SPEED = Math.min(60, Math.max(1, parseFloat(Q.get('speed')) || 10));
 var SIM_DROPOUT = Q.get('dropout') !== '0';
-// Same dashboard API key the rocket widget uses; passed as ?key= because browsers
-// cannot set custom headers on a WebSocket handshake.
+// Auth for the telemetry socket. On the VPS relay the parent dashboard injects
+// ?token=/?initData= into this iframe's src; on the local engine we fall back to
+// the dashboard API key (?key=). Browsers cannot set headers on a WS handshake.
 var API_KEY = (function () { try { return localStorage.getItem('btcApiKey') || 'btcmoney'; } catch (e) { return 'btcmoney'; } })();
+var TELEM_AUTH = (function () {
+  var t = Q.get('token'); if (t) return 'token=' + encodeURIComponent(t);
+  var id = Q.get('initData') || Q.get('init_data'); if (id) return 'initData=' + encodeURIComponent(id);
+  return 'key=' + encodeURIComponent(API_KEY);
+})();
 var TELEM_URL = Q.has('telemetry') ? Q.get('telemetry') : (function () {
   try {
     var base = location.host ? ((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host) : 'ws://localhost:8000';
-    return base + '/ws/telemetry?key=' + encodeURIComponent(API_KEY);
-  } catch (e) { return 'ws://localhost:8000/ws/telemetry?key=' + encodeURIComponent(API_KEY); }
+    return base + '/ws/telemetry?' + TELEM_AUTH;
+  } catch (e) { return 'ws://localhost:8000/ws/telemetry?' + TELEM_AUTH; }
 })();
 var TELEM_ON = !SIM && TELEM_URL && TELEM_URL !== 'off';
 var CB_URL = 'wss://ws-feed.exchange.coinbase.com';
