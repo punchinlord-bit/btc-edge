@@ -38,6 +38,7 @@ ZERO_FILL_COOLDOWN_SEC = 4 * 3600
 QM_DB = "data/quartermaster.db"
 WHALE_DB = "data/whale_shark_ledger.db"
 BRAIN_DB = "data/brain_dataset.db"
+SQUID_DB = "data/squid_trades.db"
 
 
 def top_reject_reasons(histogram: dict[str, int] | None, k: int = 3) -> list[tuple[str, int]]:
@@ -59,12 +60,14 @@ def build_pulse(
     quartermaster: dict[str, Any] | None = None,
     whale: dict[str, Any] | None = None,
     brain: dict[str, Any] | None = None,
+    squid: dict[str, Any] | None = None,
 ) -> str:
-    """Build the structured Executive Pulse text from four stat dicts."""
+    """Build the structured Executive Pulse text from five stat dicts."""
     s = shark or {}
     q = quartermaster or {}
     w = whale or {}
     b = brain or {}
+    sq = squid or {}
 
     def _reasons() -> str:
         top = top_reject_reasons(s.get("reject_reasons"), 3)
@@ -88,6 +91,10 @@ def build_pulse(
         "🐋 WHALE-SHARK",
         f"  paper fills: {w.get('fills', 'n/a')} | win rate: {w.get('win_rate', 'n/a')}",
         f"  paper pnl: {_fmt_dollars(w.get('pnl'))}",
+        "",
+        "🐙 KRAKEN",
+        f"  open plays: {sq.get('open', 'n/a')} | closed: {sq.get('closed', 'n/a')}",
+        f"  theoretical pnl: {_fmt_dollars(sq.get('theo_pnl'))}",
         "",
         "🧠 BRAIN",
         f"  resolved windows: {b.get('windows', 'n/a')} | last settlement: {b.get('last_settlement', 'n/a')}",
@@ -124,6 +131,7 @@ class AutonomousSupervisor:
         qm_db: str = QM_DB,
         whale_db: str = WHALE_DB,
         brain_db: str = BRAIN_DB,
+        squid_db: str = SQUID_DB,
     ) -> None:
         self.loop = loop
         self.ledger = ledger
@@ -132,9 +140,11 @@ class AutonomousSupervisor:
         self.qm_db = qm_db
         self.whale_db = whale_db
         self.brain_db = brain_db
+        self.squid_db = squid_db
         self._last_pulse_ts = 0.0
         self._last_zero_fill_alert_ts = 0.0
         self._last_stall_alert_ts = 0.0
+        self._last_hash: str | None = None
 
     def shark_stats(self) -> dict[str, Any]:
         loop = self.loop
@@ -162,16 +172,29 @@ class AutonomousSupervisor:
         try:
             con = sqlite3.connect(f"file:{self.qm_db}?mode=ro", uri=True)
             n_pos = con.execute("SELECT COUNT(*) FROM qm_positions").fetchone()[0]
-            n_orders = con.execute("SELECT COUNT(*) FROM qm_orders").fetchone()[0]
+            take_profit = con.execute(
+                "SELECT COUNT(*) FROM qm_orders WHERE action='sell' "
+                "AND reason_code LIKE 'PROFIT_LOCK%'"
+            ).fetchone()[0]
+            # Stop-loss = sustained-fade bailouts + endgame sweeps (both protect
+            # downside; an endgame coin-flip/danger sweep is a loss-cut, not a win).
+            stop_loss = con.execute(
+                "SELECT COUNT(*) FROM qm_orders WHERE action='sell' "
+                "AND (reason_code LIKE 'BAILOUT%' OR reason_code LIKE 'ENDGAME%')"
+            ).fetchone()[0]
+            # net saved/locked = realized PnL of QM exits: (exit - entry) * qty.
+            net_locked_cents = con.execute(
+                "SELECT COALESCE(SUM((price_cents - entry_price_cents) * filled_qty), 0) "
+                "FROM qm_orders WHERE action='sell' AND filled_qty > 0"
+            ).fetchone()[0]
             con.close()
         except Exception:  # noqa: BLE001
             return {}
         return {
             "positions": n_pos,
-            "orders": n_orders,
-            "take_profit": "n/a",
-            "stop_loss": "n/a",
-            "net_locked": None,
+            "take_profit": take_profit,
+            "stop_loss": stop_loss,
+            "net_locked": round(float(net_locked_cents) / 100.0, 2),
         }
 
     def whale_shark_stats(self) -> dict[str, Any]:
@@ -179,14 +202,45 @@ class AutonomousSupervisor:
             return {}
         try:
             con = sqlite3.connect(f"file:{self.whale_db}?mode=ro", uri=True)
-            try:
-                n_fills = con.execute("SELECT COUNT(*) FROM whale_shark_fills").fetchone()[0]
-            except Exception:  # noqa: BLE001
-                n_fills = 0
+            n_fills = con.execute("SELECT COUNT(*) FROM whale_shark_fills").fetchone()[0]
+            wins = con.execute(
+                "SELECT COUNT(*) FROM whale_shark_fills WHERE settlement_status='WON'"
+            ).fetchone()[0]
+            losses = con.execute(
+                "SELECT COUNT(*) FROM whale_shark_fills WHERE settlement_status='LOST'"
+            ).fetchone()[0]
+            pnl_cents = con.execute(
+                "SELECT COALESCE(SUM(pnl_cents),0) FROM whale_shark_fills"
+            ).fetchone()[0]
             con.close()
         except Exception:  # noqa: BLE001
             return {}
-        return {"fills": n_fills, "win_rate": "n/a", "pnl": None}
+        settled = wins + losses
+        win_rate = f"{wins / settled * 100:.0f}%" if settled else "n/a"
+        return {
+            "fills": n_fills,
+            "win_rate": win_rate,
+            "pnl": round(float(pnl_cents) / 100.0, 2),
+        }
+
+    def squid_stats(self) -> dict[str, Any]:
+        if not os.path.exists(self.squid_db):
+            return {}
+        try:
+            con = sqlite3.connect(f"file:{self.squid_db}?mode=ro", uri=True)
+            open_n = con.execute(
+                "SELECT COUNT(*) FROM squid_trades WHERE status='OPEN'"
+            ).fetchone()[0]
+            closed_n = con.execute(
+                "SELECT COUNT(*) FROM squid_trades WHERE status IN ('CLOSED','SETTLED')"
+            ).fetchone()[0]
+            theo_pnl = con.execute(
+                "SELECT COALESCE(SUM(theo_pnl),0) FROM squid_trades WHERE theo_pnl IS NOT NULL"
+            ).fetchone()[0]
+            con.close()
+        except Exception:  # noqa: BLE001
+            return {}
+        return {"open": open_n, "closed": closed_n, "theo_pnl": round(float(theo_pnl), 2)}
 
     def brain_stats(self) -> dict[str, Any]:
         if not os.path.exists(self.brain_db):
@@ -220,13 +274,36 @@ class AutonomousSupervisor:
             shark=self.shark_stats(),
             quartermaster=self.quartermaster_stats(),
             whale=self.whale_shark_stats(),
+            squid=self.squid_stats(),
             brain=self.brain_stats(),
         )
 
+    def _activity_hash(self) -> str:
+        s = self.shark_stats()
+        q = self.quartermaster_stats()
+        w = self.whale_shark_stats()
+        sq = self.squid_stats()
+        # A QM exit (take-profit or stop-loss) moves this key, so a new exit
+        # triggers a delta-gated pulse.
+        qm_activity = int(q.get("positions", 0))
+        return f"{s.get('live_fills', 0)}:{qm_activity}:{w.get('fills', 0)}:{sq.get('closed', 0)}"
+
     async def send_pulse(self) -> bool:
-        """Send one Executive Pulse to the Admin DM; returns delivery status."""
+        """Send an Executive Pulse, delta-gated so empty/zeroed noise is suppressed.
+
+        A pulse is sent only when activity changed since the last pulse (a new
+        Shark fill / QM exit / Whale-Shark fill / Squid close) OR the heartbeat
+        window (``PULSE_INTERVAL_SEC``) elapsed. Otherwise it logs ``pulse
+        skipped: no activity`` and does NOT post to Telegram.
+        """
+        h = self._activity_hash()
+        heartbeat_due = time.time() - self._last_pulse_ts >= PULSE_INTERVAL_SEC
+        if h == self._last_hash and not heartbeat_due:
+            logger.info("pulse skipped: no activity")
+            return False
         text = self.build_pulse()
         self._last_pulse_ts = time.time()
+        self._last_hash = h
         if self.alerter is None:
             logger.info("supervisor: no alerter — pulse not sent")
             return False

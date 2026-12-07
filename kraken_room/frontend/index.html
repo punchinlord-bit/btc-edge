@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>Kraken Live Room</title>
+  <link rel="stylesheet" href="styles.css" />
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+</head>
+<body>
+  <div id="app">
+    <!-- Header / status bar -->
+    <header id="topbar">
+      <span id="brand">🦑 KR&#65;KEN</span>
+      <span id="stream-status" class="pill offline">OFFLINE</span>
+      <button id="fullscreen-btn" class="icon-btn" title="Fullscreen">⛶</button>
+    </header>
+
+    <!-- Main split: video+poll (left) / chat (right) -->
+    <main id="layout">
+      <section id="stage">
+        <div id="video-wrap">
+          <video id="video" muted autoplay playsinline></video>
+          <div id="waiting-overlay">Waiting for Host Stream…</div>
+          <button id="unmute-btn">🔇 Tap to Unmute</button>
+        </div>
+
+        <div id="prediction-bar">
+          <div id="prediction-empty" class="muted">No active prediction. Host will open one soon.</div>
+          <div id="prediction-active" hidden>
+            <div id="prediction-title"></div>
+            <div id="prediction-actions">
+              <button id="vote-up" class="vote-btn up">▲ UP</button>
+              <button id="vote-down" class="vote-btn down">▼ DOWN</button>
+            </div>
+            <div id="prediction-meter">
+              <div id="meter-up" class="meter-seg up"></div>
+              <div id="meter-down" class="meter-seg down"></div>
+            </div>
+            <div id="prediction-counts">
+              <span id="count-up" class="up">UP 0 (0%)</span>
+              <span id="count-down" class="down">DOWN 0 (0%)</span>
+            </div>
+            <div id="prediction-status" class="pill"></div>
+          </div>
+
+          <!-- Host controls (admin only) -->
+          <div id="host-controls" hidden>
+            <div id="host-quick">
+              <button data-pred="BTC 15m">+ BTC 15m</button>
+              <button data-pred="ETH 15m">+ ETH 15m</button>
+              <button id="host-custom">+ Custom</button>
+            </div>
+            <div id="host-round">
+              <button id="host-lock">Lock Votes</button>
+              <button id="host-settle-up" class="up">Settle UP</button>
+              <button id="host-settle-down" class="down">Settle DOWN</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <aside id="chat-panel">
+        <div id="chat-header"><span>LIVE CHAT</span><span id="viewer-count" class="muted">0</span></div>
+        <div id="chat-log"></div>
+        <form id="chat-form">
+          <input id="chat-input" type="text" maxlength="400" placeholder="Send a message…" autocomplete="off" />
+          <button type="submit" id="chat-send">➤</button>
+        </form>
+      </aside>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

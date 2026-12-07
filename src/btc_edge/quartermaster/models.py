@@ -197,6 +197,11 @@ class OrderRecord:
     price_cents: int = 0
     status: str = ""
     created_at_ms: int = 0
+    # Exit classification + entry basis so the Executive Pulse can report real
+    # take-profit / stop-loss counts and a realized "net saved/locked" dollar
+    # figure (exit - entry) * qty instead of hardcoded "n/a".
+    reason_code: str = ""
+    entry_price_cents: int = 0
 
 
 @dataclass(slots=True)

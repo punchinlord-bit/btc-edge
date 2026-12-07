@@ -61,14 +61,39 @@
       </div>
     </header>
 
+    <section class="kraken-mode-panel panel-frame" id="krakenModePanel" aria-label="Kraken mode control">
+      <div class="chart-heading">
+        <div><span class="section-emblem">🐙</span><span class="section-title">KRAKEN MODE</span></div>
+        <span class="feed-chip" id="krakenModeBadge">🐙 KRAKEN · CHECKING…</span>
+      </div>
+      <div class="kraken-mode-controls">
+        <button id="krakenModeToggle" class="tool-button" disabled aria-pressed="false">—</button>
+        <span class="feed-chip" id="krakenModeOverride" hidden style="color:#f59e0b">⚠️ ENV OVERRIDE ACTIVE</span>
+        <span class="feed-chip" id="krakenModeError" hidden style="color:#ff3b69">⚠️ TOGGLE FAILED</span>
+      </div>
+    </section>
+
+    <section class="rough-seas-panel panel-frame" id="roughSeasPanel" aria-label="Rough-seas mode control">
+      <div class="chart-heading">
+        <div><span class="section-emblem">🌊</span><span class="section-title">ROUGH SEAS MODE</span></div>
+        <span class="feed-chip" id="roughSeasBadge">🌊 ROUGH SEAS · CHECKING…</span>
+      </div>
+      <div class="kraken-mode-controls">
+        <button id="roughSeasToggle" class="tool-button" disabled aria-pressed="false">—</button>
+        <span class="feed-chip" id="roughSeasOverride" hidden style="color:#f59e0b">⚠️ ADMIN OVERRIDE</span>
+        <span class="feed-chip" id="roughSeasError" hidden style="color:#ff3b69">⚠️ TOGGLE FAILED</span>
+      </div>
+      <div class="feed-chip" id="roughSeasDetail" style="margin-top:6px">—</div>
+    </section>
+
     <main>
       <section class="chart-panel panel-frame">
-        <div class="chart-heading"><div><span class="section-emblem">âš“</span><span class="section-title">BTC 15 MINUTE VOYAGE (BITCOIN ONLY Â· COINBASE PRICE)</span></div><a class="tool-button" href="./boat.html" target="_blank" rel="noopener">OPEN FULL SCREEN</a></div>
+        <div class="chart-heading"><div><span class="section-emblem">⚓</span><span class="section-title">BTC 15 MINUTE VOYAGE (BITCOIN ONLY · COINBASE PRICE)</span></div><a class="tool-button" href="./boat.html" target="_blank" rel="noopener">OPEN FULL SCREEN</a></div>
         <iframe class="voyage" src="/static/boat.html" title="Pirate ship riding the live Bitcoin price"></iframe>
       </section>
       <section class="chart-panel panel-frame">
-        <div class="chart-heading"><div><span class="section-emblem">🚀</span><span class="section-title">15M BTC AI ROCKET — LIVE PRICE VS STRIKE</span></div><a class="tool-button" href="/rocket" target="_blank" rel="noopener">OPEN FULL SCREEN</a></div>
-        <iframe class="voyage" src="/static/rocketChart.html" title="Rocket riding the live BTC price against the 15m strike"></iframe>
+        <div class="chart-heading"><div><span class="section-emblem">⚓</span><span class="section-title">BLACK PEARL vs ROYAL NAVY — 15M BTC TACTICAL RADAR</span></div><a class="tool-button" href="/naval" target="_blank" rel="noopener">OPEN FULL SCREEN</a></div>
+        <iframe class="voyage" src="/static/naval_battle_radar.html" allow="fullscreen" title="Black Pearl vs Royal Navy tactical radar of live BTC microstructure"></iframe>
       </section>
       <section class="chart-panel panel-frame">
         <div class="chart-heading">
@@ -76,10 +101,10 @@
           <div class="chart-tools">
             <span class="feed-chip" id="candleFeedState">â— CONNECTING</span>
             <button id="toggleCross" class="tool-button active" aria-pressed="true">CROSSHAIR</button>
-            <button id="zoomIn" class="icon-button" aria-label="Zoom in">ï¼‹</button>
-            <button id="zoomOut" class="icon-button" aria-label="Zoom out">ï¼</button>
+            <button id="zoomIn" class="icon-button" aria-label="Zoom in">+</button>
+            <button id="zoomOut" class="icon-button" aria-label="Zoom out">-</button>
             <button id="fullscreen" class="tool-button">FULLSCREEN</button>
-            <button id="resetZoom" class="icon-button" title="Latest candles" aria-label="Reset to latest">âŸ²</button>
+            <button id="resetZoom" class="icon-button" title="Latest candles" aria-label="Reset to latest">⟲</button>
             <button id="toggleForecast" class="tool-button active" aria-pressed="true">FORECAST</button>
             <button id="toggleVolume" class="tool-button active" aria-pressed="true">VOLUME</button>
           </div>
@@ -141,7 +166,7 @@
           <dl class="data-list feed-list">
             <div><dt>Spot</dt><dd id="feedSpot"><i class="feed-dot"></i> FALLBACK</dd></div>
             <div><dt>Kalshi</dt><dd id="feedKalshi"><i class="feed-dot"></i> WAITING</dd></div>
-            <div><dt>Rocket</dt><dd id="feedRocket"><i class="feed-dot"></i> WAITING</dd></div>
+            <div><dt>Radar</dt><dd id="feedRocket"><i class="feed-dot"></i> WAITING</dd></div>
             <div><dt>Age</dt><dd id="feedAge">â€”</dd></div>
           </dl>
         </article>
@@ -195,5 +220,143 @@
     <footer class="footer"><span>THE BLACK PEARL TRADING TERMINAL</span><span class="footer-motto">SAIL SMART <b>â€¢</b> TRADE STRONG</span><span id="footerMode">CONNECTING</span></footer>
   </div>
   <script type="module" src="/static/js/app.js"></script>
+  <script>
+    // Kraken Mode kill-switch control (authenticated via DASHBOARD_API_KEY).
+    (function () {
+      'use strict';
+      var key = localStorage.getItem('btcApiKey') || 'btcmoney';
+      var badge = document.getElementById('krakenModeBadge');
+      var btn = document.getElementById('krakenModeToggle');
+      var override = document.getElementById('krakenModeOverride');
+      var errEl = document.getElementById('krakenModeError');
+      var current = null; // true = ON (live), false = OFF (halted)
+
+      function render() {
+        if (current === null) {
+          badge.textContent = '🐙 KRAKEN · CHECKING…';
+          btn.disabled = true; btn.textContent = '—'; return;
+        }
+        badge.textContent = current ? '🐙 KRAKEN · ON' : '🐙 KRAKEN · OFF';
+        badge.style.color = current ? '#00f59b' : '#ff3b69';
+        btn.disabled = false;
+        btn.textContent = current ? 'TURN OFF' : 'TURN ON';
+        btn.setAttribute('aria-pressed', String(current));
+      }
+
+      async function fetchState() {
+        try {
+          var r = await fetch('/api/admin/kraken-mode', { headers: { 'X-API-Key': key }, cache: 'no-store' });
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          var d = await r.json();
+          current = !!d.kraken_mode_enabled;
+          override.hidden = !d.env_override;
+          errEl.hidden = true;
+          render();
+        } catch (e) {
+          badge.textContent = '🐙 KRAKEN · AUTH/ERR';
+          badge.style.color = '#ff3b69';
+          btn.disabled = true; btn.textContent = '—';
+          override.hidden = true;
+        }
+      }
+
+      async function toggle() {
+        if (current === null || override.hidden === false) return; // env override blocks toggle
+        var next = !current;
+        // Confirm before resuming live broadcasts + copy-trades (OFF -> ON).
+        if (next && !window.confirm('Resume live Kraken broadcasts and copy-trade dispatch?')) return;
+        btn.disabled = true;
+        errEl.hidden = true;
+        try {
+          var r = await fetch('/api/admin/kraken-mode', {
+            method: 'POST',
+            headers: { 'X-API-Key': key, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: next }),
+          });
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          var d = await r.json();
+          current = !!d.kraken_mode_enabled; // strictly from server response
+          render();
+        } catch (e) {
+          errEl.hidden = false; // explicit error, never optimistic
+          setTimeout(fetchState, 1500); // re-sync real state
+        }
+      }
+
+      btn.addEventListener('click', toggle);
+      fetchState();
+    })();
+
+    // Rough-Seas (ROUGH_SEAS) volatility control (authenticated via DASHBOARD_API_KEY).
+    (function () {
+      'use strict';
+      var key = localStorage.getItem('btcApiKey') || 'btcmoney';
+      var badge = document.getElementById('roughSeasBadge');
+      var btn = document.getElementById('roughSeasToggle');
+      var overrideEl = document.getElementById('roughSeasOverride');
+      var errEl = document.getElementById('roughSeasError');
+      var detail = document.getElementById('roughSeasDetail');
+      var current = null; // true = ON (rough), false = OFF (calm)
+
+      function render() {
+        if (current === null) {
+          badge.textContent = '🌊 ROUGH SEAS · CHECKING…';
+          btn.disabled = true; btn.textContent = '—'; return;
+        }
+        badge.textContent = current ? '🌊 ROUGH SEAS · ON' : '🌊 ROUGH SEAS · OFF';
+        badge.style.color = current ? '#ff9f43' : '#00f59b';
+        btn.disabled = false;
+        btn.textContent = current ? 'TURN OFF' : 'TURN ON';
+        btn.setAttribute('aria-pressed', String(current));
+      }
+
+      async function fetchState() {
+        try {
+          var r = await fetch('/api/admin/rough-seas', { headers: { 'X-API-Key': key }, cache: 'no-store' });
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          var d = await r.json();
+          current = !!d.active;
+          overrideEl.hidden = !(d.override !== null || d.env_override);
+          errEl.hidden = true;
+          detail.textContent = 'trigger: ' + (d.trigger || 'none') +
+            ' · score ' + (d.score != null ? Number(d.score).toFixed(2) : 'n/a');
+          render();
+        } catch (e) {
+          badge.textContent = '🌊 ROUGH SEAS · AUTH/ERR';
+          badge.style.color = '#ff3b69';
+          btn.disabled = true; btn.textContent = '—';
+          overrideEl.hidden = true;
+        }
+      }
+
+      async function toggle() {
+        if (current === null) return;
+        var next = !current;
+        if (next && !window.confirm('Force ROUGH SEAS ON and warn paid members to pause their wallets?')) return;
+        btn.disabled = true;
+        errEl.hidden = true;
+        try {
+          var r = await fetch('/api/admin/rough-seas', {
+            method: 'POST',
+            headers: { 'X-API-Key': key, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: next }),
+          });
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          var d = await r.json();
+          current = !!d.active; // strictly from server response
+          overrideEl.hidden = !(d.override !== null || d.env_override);
+          detail.textContent = 'trigger: ' + (d.trigger || 'none') +
+            ' · score ' + (d.score != null ? Number(d.score).toFixed(2) : 'n/a');
+          render();
+        } catch (e) {
+          errEl.hidden = false; // explicit error, never optimistic
+          setTimeout(fetchState, 1500); // re-sync real state
+        }
+      }
+
+      btn.addEventListener('click', toggle);
+      fetchState();
+    })();
+  </script>
 </body>
 </html>

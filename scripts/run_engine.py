@@ -891,6 +891,28 @@ def main() -> int:
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     _install_crash_handlers(loop)
+
+    # 🦑 Squid DB init runs UP-FRONT — before ANY trading task is scheduled and
+    # before the HTTP server accepts traffic — so a Squid init failure fails the
+    # boot fast (CRITICAL traceback) and ``/api/health`` never reports "ok" with an
+    # un-initialized store. ``_squid_db`` stays ``None`` when Squid is disabled.
+    _squid_db = None
+    if os.getenv("ENABLE_SQUID", "false").strip().lower() in ("1", "true", "yes", "on"):
+        from btc_edge.squid import set_squid_db_status
+        from btc_edge.squid.squid_db import SquidDB
+
+        _squid_db = SquidDB("data/squid_trades.db")
+        try:
+            loop.run_until_complete(_squid_db.init())
+            set_squid_db_status("ready")
+            print("Kraken DB initialized (ready)")
+        except Exception:  # noqa: BLE001 - fail fast with a full traceback
+            set_squid_db_status("failed")
+            logging.getLogger("run_engine").critical(
+                "Kraken DB init failed — aborting boot", exc_info=True
+            )
+            return 1
+
     loop.create_task(_news_loop(settings, intelligence))
 
     # Start the live market feed (BTC price, Polymarket + Kalshi markets,
@@ -1321,14 +1343,14 @@ def main() -> int:
                 "close_ts": close_ts,
             }
 
-        from btc_edge.quartermaster import QuartermasterConfigStore
+        from btc_edge.quartermaster import QuartermasterConfigStore, QuartermasterStateStore
         from btc_edge.quartermaster.sentinel import QuartermasterSentinel
         from btc_edge.web.app import _alerter
 
         _sentinel_clients: dict[str, Any] = {"ADMIN": kalshi_client}
         _shipmate_client = getattr(_dual_executor, "_shipmate_client", None)
         if _shipmate_client is not None:
-            _sentinel_clients["1L1MAN"] = _shipmate_client
+            _sentinel_clients["SHIPMATE"] = _shipmate_client
         _sentinel = QuartermasterSentinel(
             config_store=QuartermasterConfigStore(),
             clients=_sentinel_clients,
@@ -1336,9 +1358,428 @@ def main() -> int:
             spot_fn=_sentinel_spot,
             strike_fn=_sentinel_strike,
             spot_history_fn=lambda: list(engine_state.price_history or []),
+            # Persist every executed exit into quartermaster.db so the Executive
+            # Pulse reports real numbers (not n/a).
+            state_store=QuartermasterStateStore(),
         )
         loop.create_task(_sentinel.run())
         print(f"Quartermaster Sentinel armed (dry-run={_sentinel.dry_run})")
+
+        # ⚓ Quartermaster supervisor (supervisor.py): the per-wallet dip-stalk +
+        # DeepSeek AI-validated King's-pick lane. Opt-in per wallet (master + sub
+        # toggles). Wired into the Discord bridge below so every King's pick is ALSO
+        # evaluated for armed wallets — with a cross-lane position check so it never
+        # stacks a duplicate order on a ticker/side the whale/shark/kraken lanes
+        # already own. Dry-run by default (no wallets have ``enabled=True`` until the
+        # operator arms them from the Telegram Quartermaster panel).
+        from btc_edge.quartermaster.ai_validator import DeepSeekValidator
+        from btc_edge.quartermaster.models import SignalEvent
+        from btc_edge.quartermaster.supervisor import Quartermaster
+
+        async def _qm_book_source(ticker: str):
+            """Fetch + parse the live book for ``ticker`` -> (book, updated_ms) | None."""
+            try:
+                payload = await kalshi_client.get_orderbook(ticker)
+                from btc_edge.connectors.kalshi_client import parse_orderbook
+
+                book = parse_orderbook(payload, ticker)
+                return book, int(time.time() * 1000)
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger("quartermaster").warning(
+                    "book source failed for %s: %s", ticker, exc
+                )
+                return None
+
+        async def _qm_position_check(ticker: str, side: str) -> int:
+            """Held contracts on the ADMIN wallet for (ticker, side).
+
+            This is the cross-lane duplicate guard: if the whale / shark / kraken
+            lane already opened a position, the Quartermaster must not stack a
+            second entry.
+            """
+            from btc_edge.quartermaster.sentinel import normalize_position
+
+            try:
+                data = await kalshi_client.get_positions(limit=200)
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger("quartermaster").warning("position check failed: %s", exc)
+                return 0
+            rows = (data.get("market_positions") or data.get("positions") or []) if isinstance(data, dict) else []
+            total = 0
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                if str(row.get("ticker") or "").strip().upper() != str(ticker).strip().upper():
+                    continue
+                pos = normalize_position(row)
+                if pos is not None and pos.side == side:
+                    total += pos.count
+            return total
+
+        def _qm_ai_validator() -> DeepSeekValidator | None:
+            key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+            if not key:
+                return None
+            return DeepSeekValidator(api_key=key, timeout_ms=1500)
+
+        def _qm_early_entry_gate():
+            """Build the King early-entry DeepSeek gate (None when unconfigured).
+
+            Gates EARLY King entries through a strict 3.5s DeepSeek scan; a
+            PREMATURE_FADE (or any gate error) vetoes the copy-entry. Falls back to
+            ``None`` (no interception) only when ``DEEPSEEK_API_KEY`` is absent.
+            """
+            from btc_edge.quartermaster.early_entry import build_gate_from_env
+
+            gate = build_gate_from_env()
+            return gate if gate.configured else None
+
+        _qm_supervisor = Quartermaster(
+            config_store=QuartermasterConfigStore(),
+            state_store=QuartermasterStateStore(),
+            kalshi_client=kalshi_client,
+            book_source=_qm_book_source,
+            ai_validator=_qm_ai_validator(),
+            early_entry_gate=_qm_early_entry_gate(),
+            position_check=_qm_position_check,
+        )
+
+        # The Quartermaster CONFIG store is SHARED with the Sentinel, so ADMIN /
+        # SHIPMATE / etc. already carry ``enabled=True`` for the position guard.
+        # Reusing that flag for the King's-pick entry lane would make the supervisor
+        # stack a second order on top of the whale lane. The King's-pick intake is
+        # therefore gated behind its OWN opt-in (default OFF) until the operator arms
+        # it explicitly — the guardrails below (idempotency key + cross-lane position
+        # check) keep it double-order-safe once armed.
+        _qm_kings_intake = os.getenv("QUARTERMASTER_KINGS_INTAKE", "").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
+
+        def _kings_signal_to_event(signal: Any, ticker: str) -> SignalEvent:
+            """Adapt a KingsSignal (Discord whale pick) into a Quartermaster SignalEvent."""
+            side = "yes" if str(getattr(signal, "side", "yes")).lower() in ("yes", "up") else "no"
+            tk = str(ticker or getattr(signal, "ticker", "") or "").strip().upper()
+            ref_cents = 50
+            mp = getattr(signal, "max_entry_price", None)
+            if mp is not None:
+                try:
+                    p = float(mp)
+                    ref_cents = max(1, min(99, int(round(p * 100))))
+                except (TypeError, ValueError):
+                    ref_cents = 50
+            strike = getattr(signal, "strike_price", None)
+            expires_ms = 0
+            tcs = getattr(signal, "target_close_ts", None)
+            if tcs:
+                try:
+                    expires_ms = int(float(tcs) * 1000)
+                except (TypeError, ValueError):
+                    expires_ms = 0
+            ts = getattr(signal, "timestamp", time.time())
+            signal_id = f"qm-kings:{tk}:{side}:{int(float(ts))}"
+            return SignalEvent(
+                signal_id=signal_id, received_at_ms=int(time.time() * 1000),
+                ticker=tk, side=side, reference_price_cents=ref_cents,
+                raw_note=str(getattr(signal, "raw_text", "") or ""),
+                underlying_symbol=str(getattr(signal, "asset", "BTC") or "BTC").upper(),
+                strike_price=float(strike) if strike is not None else None,
+                contract_expires_at_ms=expires_ms,
+            )
+
+        print(
+            "Quartermaster supervisor "
+            + ("ARMED for King's-pick intake" if _qm_kings_intake else "armed (King's-pick intake OFF — set QUARTERMASTER_KINGS_INTAKE=true to arm)")
+        )
+
+        # 🦑 Squid: real-time manual Kalshi trade listener -> theoretical
+        # $150/$300/$450 scaling -> Telegram topic 849 + Sparrow's Treasure Tally
+        # grading. The DB was already initialized UP-FRONT (before the trading
+        # loop); here we only wire the listener + settlement grader loop.
+        if _squid_db is not None:
+            from btc_edge.squid.squid_listener import SquidListener
+            from btc_edge.squid.kraken_control import KrakenBroadcaster
+
+            _squid_chat = os.getenv("SQUID_TG_CHAT_ID", "-1004487238478").strip()
+            _squid_thread = os.getenv("SQUID_TG_THREAD_ID", "849").strip()
+
+            async def _squid_send(text, *, chat_id="", thread_id="", reply_to=None):
+                import httpx
+
+                token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+                if not token:
+                    return None
+                payload = {
+                    "chat_id": chat_id or _squid_chat,
+                    "text": text,
+                    "disable_web_page_preview": True,
+                }
+                if thread_id:
+                    payload["message_thread_id"] = int(thread_id)
+                if reply_to:
+                    payload["reply_to_message_id"] = int(reply_to)
+                async with httpx.AsyncClient(timeout=15) as cli:
+                    resp = await cli.post(
+                        f"https://api.telegram.org/bot{token}/sendMessage", json=payload
+                    )
+                return resp.json()
+
+            async def _kraken_admin_ping(text):
+                import httpx
+
+                token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+                admin_id = os.getenv("TELEGRAM_ADMIN_ID", "").strip()
+                if not token or not admin_id:
+                    return None
+                payload = {
+                    "chat_id": int(admin_id),
+                    "text": text,
+                    "disable_web_page_preview": True,
+                }
+                async with httpx.AsyncClient(timeout=15) as cli:
+                    resp = await cli.post(
+                        f"https://api.telegram.org/bot{token}/sendMessage", json=payload
+                    )
+                return resp.json()
+
+            async def _kraken_send_dm(user_id, text):
+                import httpx
+
+                token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+                if not token:
+                    return None
+                payload = {"chat_id": int(user_id), "text": text, "disable_web_page_preview": True}
+                async with httpx.AsyncClient(timeout=15) as cli:
+                    resp = await cli.post(
+                        f"https://api.telegram.org/bot{token}/sendMessage", json=payload
+                    )
+                return resp.json()
+
+            async def _kraken_balance(account):
+                """Live equity for any copy-bot wallet (tenant OR static), else None."""
+                key = str(account or "").strip().upper()
+                if key.startswith("USER_"):
+                    from btc_edge.execution.tenant_fanout import tenant_client, tenant_user_id
+
+                    uid = tenant_user_id(account)
+                    if uid is None:
+                        return None
+                    client, _reason = tenant_client(uid)
+                    if client is None:
+                        return None
+                    bal = await client.get_balance()
+                    return (bal.get("balance") or 0) / 100.0 if isinstance(bal, dict) else None
+                if key == "PARTNER":
+                    from btc_edge.kings_picks.partner_executor import (
+                        build_partner_client,
+                        partner_fetch_balance,
+                    )
+
+                    client = build_partner_client()
+                    if client is None:
+                        return None
+                    equity, _cash = await partner_fetch_balance(client)
+                    return float(equity)
+                if key == "SHIPMATE":
+                    from btc_edge.kings_picks.shipmate_wallet import (
+                        build_shipmate_client,
+                        shipmate_fetch_balance,
+                    )
+
+                    client = build_shipmate_client()
+                    if client is None:
+                        return None
+                    equity, _cash = await shipmate_fetch_balance(client)
+                    return float(equity)
+                if key == "KAIDONNO":
+                    from btc_edge.kings_picks.kaidonno_wallet import (
+                        build_kaidonno_client,
+                        kaidonno_fetch_balance,
+                    )
+
+                    client = build_kaidonno_client()
+                    if client is None:
+                        return None
+                    equity, _cash = await kaidonno_fetch_balance(client)
+                    return float(equity)
+                return None
+
+            async def _kraken_submit(account, ticker, side, count, price, signal_id=""):
+                """Route ONE Kraken copy to the right wallet's OWN client (fault-isolated)."""
+                key = str(account or "").strip().upper()
+                if key.startswith("USER_"):
+                    from btc_edge.execution.tenant_fanout import tenant_submit
+
+                    return await tenant_submit(account, ticker, side, count, price, signal_id=signal_id)
+
+                client = None
+                if key == "PARTNER":
+                    from btc_edge.kings_picks.partner_executor import build_partner_client
+
+                    client = build_partner_client()
+                elif key == "SHIPMATE":
+                    from btc_edge.kings_picks.shipmate_wallet import build_shipmate_client
+
+                    client = build_shipmate_client()
+                elif key == "KAIDONNO":
+                    from btc_edge.kings_picks.kaidonno_wallet import build_kaidonno_client
+
+                    client = build_kaidonno_client()
+                if client is None:
+                    return {"status": "skipped", "reason": "no_client", "account": account}
+
+                try:
+                    resp = await client.submit_guaranteed_order(
+                        ticker=str(ticker),
+                        side="yes" if str(side).lower() in ("up", "yes") else "no",
+                        action="buy",
+                        count=int(count),
+                        price=float(price),
+                        maker_first=False,
+                        client_order_id=f"kp-{signal_id}" if signal_id else None,
+                        lane="whale",
+                        bypass_exposure_cap=True,
+                    )
+                except Exception as exc:  # noqa: BLE001 - fault isolation per wallet
+                    return {"status": "error", "reason": str(exc)[:160], "account": account}
+
+                order = (resp.get("order") or resp) if isinstance(resp, dict) else {}
+                status = str(order.get("status") or "").lower()
+                filled = 0
+                for k in ("filled_count", "filled_contracts", "yes_fill_count", "no_fill_count"):
+                    try:
+                        filled = int(order.get(k) or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if filled:
+                        break
+                return {
+                    "status": status or "placed",
+                    "account": account,
+                    "order_id": order.get("order_id"),
+                    "filled_count": filled,
+                }
+
+            async def _kraken_fanout(play):
+                from btc_edge.execution.tenant_fanout import (
+                    get_tenant_fanout_store,
+                    tenant_exit,
+                    tenant_position,
+                    tenant_submit,
+                )
+                from btc_edge.squid.kraken_fanout import fanout_kraken_play
+
+                # SELL_AND_FLIP: when the listener linked an opposite-side re-entry
+                # into a flip group, fan the verified two-step flip out to every
+                # enabled tenant (Step A flatten via reduce-only IOC, then Step B).
+                flip_gid = str(play.get("flip_group_id") or "")
+                if play.get("intent") == "sell_and_flip" or flip_gid:
+                    from btc_edge.squid.kraken_flip import fanout_sell_and_flip
+
+                    from btc_edge.kings_picks.wallet_store import get_wallet_config_store
+
+                    claim_store = get_tenant_fanout_store()
+                    summary = await fanout_sell_and_flip(
+                        play,
+                        store=get_wallet_config_store(),
+                        exit_fn=tenant_exit,
+                        open_fn=tenant_submit,
+                        get_position=tenant_position,
+                        get_balance=_kraken_balance,
+                        seconds_to_settlement=lambda: None,
+                        claim=claim_store.claim,
+                        release=claim_store.release,
+                    )
+                    logging.getLogger("squid").info(
+                        "kraken flip fanout: intent=%s results=%d for %s",
+                        summary.get("intent"), len(summary.get("results", [])),
+                        play.get("ticker"),
+                    )
+                    return summary
+
+                summary = await fanout_kraken_play(
+                    play,
+                    submit=_kraken_submit,
+                    send_dm=_kraken_send_dm,
+                    get_balance=_kraken_balance,
+                    notify_admin=_kraken_admin_ping,
+                )
+                logging.getLogger("squid").info(
+                    "kraken fanout: attempted=%d succeeded=%d skipped=%d failed=%d for %s",
+                    summary["attempted"], summary["succeeded"],
+                    summary["skipped"], summary["failed"], play.get("ticker"),
+                )
+                return summary
+
+            async def _squid_resolve(ticker, side):
+                from btc_edge.kings_picks.wager_grader import resolve_market_result
+
+                try:
+                    market = await kalshi_client.get_market(ticker)
+                except Exception:  # noqa: BLE001
+                    return None
+                winning = resolve_market_result(market)
+                if winning is None:
+                    return None
+                return winning == side
+
+            _squid = SquidListener(
+                db=_squid_db,
+                kalshi_client=kalshi_client,
+                send_telegram=_squid_send,
+                chat_id=_squid_chat,
+                thread_id=_squid_thread,
+                # Premium broadcast posts ONLY to @btcpearlblk. Topic 849 is already
+                # covered by ``_post`` (``send_telegram``), so a dual-destination
+                # broadcaster here would double-post topic 849 on every pick.
+                premium_send=KrakenBroadcaster(destinations=[
+                    {"chat_id": os.getenv("KRAKEN_CHANNEL", "@btcpearlblk"), "thread_id": ""},
+                ]).broadcast,
+                # Personal Admin confirmation DM on every detected manual pick.
+                admin_ping=_kraken_admin_ping,
+                # Kraken copy-trade fanout: auto-wager every paid user's copy-bot.
+                fanout_fn=_kraken_fanout,
+            )
+
+            async def _squid_loop():
+                while True:
+                    try:
+                        await _squid.grade_open_trades(_squid_resolve)
+                    except Exception as exc:  # noqa: BLE001
+                        logging.getLogger("squid").warning("kraken grade error: %s", exc)
+                    await asyncio.sleep(60.0)
+
+            # 🐙 KRAKEN FILL FEED — polls the ADMIN's personal Kalshi account for
+            # NEW fills and feeds them into SquidListener.handle_fill. REST polling
+            # (get_fills) is used for reliability; the ``squid_seen_fills`` table
+            # dedups by ``trade_id`` so a re-poll or restart never double-broadcasts.
+            # The FIRST poll only PRIMES the dedup table (marks pre-existing fills
+            # as seen WITHOUT broadcasting), so engine start never re-broadcasts
+            # history — only fills placed after startup are mirrored.
+            async def _squid_fill_loop():
+                from btc_edge.squid.squid_listener import normalize_kalshi_fill
+
+                primed = False
+                while True:
+                    try:
+                        data = await kalshi_client.get_fills(limit=100)
+                        for raw in data.get("fills") or []:
+                            fill_id = str(
+                                raw.get("trade_id") or raw.get("fill_id") or raw.get("id") or ""
+                            )
+                            if not fill_id:
+                                continue
+                            is_new = await _squid_db.mark_seen(fill_id)
+                            if not primed or not is_new:
+                                continue  # priming, or already broadcast
+                            await _squid.handle_fill(normalize_kalshi_fill(raw))
+                        primed = True
+                    except Exception as exc:  # noqa: BLE001 - a poll failure must not kill Kraken
+                        logging.getLogger("squid").warning("kraken fill poll failed: %s", exc)
+                    await asyncio.sleep(5.0)
+
+            loop.create_task(_squid_loop())
+            loop.create_task(_squid_fill_loop())
+            print(f"Kraken armed (manual-trade mirror -> topic {_squid_thread} + @btcpearlblk)")
         _kings_listener = DiscordKingsListener(
             _kings_config,
             executor=_dual_executor,
@@ -1365,6 +1806,18 @@ def main() -> int:
         _supervisor.register("discord-bridge", _kings_listener.run)
         desk_agent.kings_listener = _kings_listener
         set_kings_picks(_kings_listener)
+        # ⚓ Wire the Quartermaster supervisor into the King's-pick bridge so every
+        # whale call is ALSO evaluated for armed wallets (opt-in + fault-isolated).
+        # Gated behind QUARTERMASTER_KINGS_INTAKE so the shared Sentinel config can
+        # never silently stack a second order on the whale lane.
+        if _qm_kings_intake and "_qm_supervisor" in locals():
+            _kings_listener.quartermaster = _qm_supervisor
+            _kings_listener._qm_adapter = _kings_signal_to_event
+            # The supervisor holds the ADMIN Kalshi client (single-client design), so
+            # the intake routes ADMIN only. Override with a comma list to arm others.
+            _kings_listener._qm_wallets = [
+                w.strip() for w in os.getenv("QUARTERMASTER_KINGS_WALLETS", "ADMIN").split(",") if w.strip()
+            ]
         mode = "ARMED (60% royal wager)" if _kings_config.active else "SHADOW / WATCH ONLY (until /kings_on)"
         print(f"KingsPicks Discord bridge armed — {mode}")
 

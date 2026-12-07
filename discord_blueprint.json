@@ -1,0 +1,50 @@
+{
+  "guild_id": "1579198784179536097",
+  "server_name": "🏴‍☠️ The Black Pearl | 15M BTC",
+  "prune_channels": [
+    "sports-betting",
+    "sports-calls",
+    "nfl-nba-picks",
+    "dune-calls",
+    "altcoin-desk",
+    "extra-chatter",
+    "sports",
+    "alts"
+  ],
+  "roles": [
+    { "name": "🏴‍☠️ Captain", "color": "0xD4AF37", "hoist": true, "permissions": "administrator" },
+    { "name": "🧭 Quartermaster", "color": "0x00E5FF", "hoist": true, "permissions": "manage_messages" },
+    { "name": "🦈 Black Pearl Crew", "color": "0x10B981", "hoist": true, "permissions": "default" },
+    { "name": "⚓ Deckhand", "color": "0x94A3B8", "hoist": false, "permissions": "default" }
+  ],
+  "categories": [
+    {
+      "name": "⚓ THE QUARTERDECK (INFO)",
+      "channels": [
+        { "name": "📜-ship-manifest", "topic": "Welcome aboard The Black Pearl. Rules, onboarding, and Telegram link.", "read_only": true },
+        { "name": "📢-captains-dispatches", "topic": "Mirrored announcements and system updates from Telegram.", "read_only": true, "webhook": "announcements" }
+      ]
+    },
+    {
+      "name": "⚡ 15M BTC LIVE BRIDGE",
+      "channels": [
+        { "name": "🎯-15m-btc-live-calls", "topic": "Real-time mirrored 15-minute BTC entries and live calls.", "read_only": true, "webhook": "live_calls" },
+        { "name": "🌊-tape-and-alerts", "topic": "Live market structure, volatility alerts, and signal updates.", "read_only": true, "webhook": "alerts" }
+      ]
+    },
+    {
+      "name": "💰 TREASURE CHEST (PNL & SCORECARDS)",
+      "channels": [
+        { "name": "🏆-pnl-scorecards", "topic": "Verified PnL cards, win/loss scorecards, and daily settlement recaps.", "read_only": true, "webhook": "pnl_scorecards" },
+        { "name": "📊-daily-ledger", "topic": "End-of-day win rate, net PnL, and streak tracking.", "read_only": true, "webhook": "daily_ledger" }
+      ]
+    },
+    {
+      "name": "🏴‍☠️ CREW LOUNGE",
+      "channels": [
+        { "name": "🍻-galley-chat", "topic": "15m BTC discussion, setups, and crew banter.", "read_only": false },
+        { "name": "🛟-support-desk", "topic": "Account linking, bot setup, and trial help.", "read_only": false }
+      ]
+    }
+  ]
+}

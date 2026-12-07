@@ -1,0 +1,426 @@
+"""Telegram-to-Discord mirror worker (non-blocking, deduplicated, pirate embeds).
+
+Routes Telegram messages into the Black Pearl Discord channels via a decoupled
+``asyncio.Queue`` worker (max 500). Never blocks the Telegram listener: all HTTP
+sends run in the background with a 3-second timeout, and HTTP 429 sleeps the exact
+``retry_after`` + 0.25s jitter. A SQLite ``mirrored_messages`` table guarantees a
+message is never double-posted across restarts.
+
+Embed styling is color-coded: cyan live calls, green wins, red losses, gold
+ledgers, amber risk alerts. Images/scorecards under 8 MB are attached in-memory.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import io
+import logging
+import os
+import random
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+# Embed accent colors (Discord int form).
+COLOR_LIVE_CALL = 0x00E5FF
+COLOR_WIN = 0x00FF7F
+COLOR_LOSS = 0xDC2626
+COLOR_DAILY = 0xD4AF37
+COLOR_ALERT = 0xF59E0B
+COLOR_KRAKEN = 0x9B59B6  # Kraken purple (neutral ledger tag)
+
+FOOTER = "🏴‍☠️ The Black Pearl • 15M BTC Desk"
+
+TIMEOUT_SEC = 3.0
+QUEUE_MAXSIZE = 500
+MAX_CONTENT = 2000
+MAX_DESC = 4096
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+
+WEBHOOK_KEYS = ("live_calls", "pnl_scorecards", "daily_ledger", "announcements", "alerts")
+
+# webhook key -> (human label, default color)
+KEY_META: dict[str, tuple[str, int]] = {
+    "live_calls": ("15M BTC Live Call", COLOR_LIVE_CALL),
+    "pnl_scorecards": ("PnL Scorecard", COLOR_WIN),
+    "daily_ledger": ("Daily Ledger", COLOR_DAILY),
+    "announcements": ("Captain's Dispatch", COLOR_DAILY),
+    "alerts": ("System / Risk Alert", COLOR_ALERT),
+}
+
+MIRROR_DB_PATH = "data/discord_mirror.db"
+WEBHOOK_DB_PATH = "data/discord_webhooks.db"
+
+_WIN_WORDS = ("won", "win", "profit", "+$", "green", "✅", "🟢", "gain")
+_LOSS_WORDS = ("lost", "loss", "stop", "cut", "-$", "red", "❌", "🔴", "drawdown")
+
+
+def footer_text(ts: float | None = None) -> str:
+    ts = time.time() if ts is None else float(ts)
+    utc = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(ts))
+    est = time.strftime("%Y-%m-%d %H:%M EST", time.gmtime(ts - 5 * 3600))
+    return f"{FOOTER} • {utc} • {est}"
+
+
+def detect_outcome(text: str) -> str:
+    """Classify a PnL message as ``"win"`` / ``"loss"`` / ``"neutral"``."""
+    low = str(text or "").lower()
+    win = sum(low.count(w) for w in _WIN_WORDS)
+    loss = sum(low.count(w) for w in _LOSS_WORDS)
+    if loss > win:
+        return "loss"
+    if win > loss:
+        return "win"
+    return "neutral"
+
+
+def color_for(key: str, text: str = "") -> int:
+    if key == "pnl_scorecards":
+        outcome = detect_outcome(text)
+        if outcome == "loss":
+            return COLOR_LOSS
+        if outcome == "win":
+            return COLOR_WIN
+    return KEY_META.get(key, ("", COLOR_DAILY))[1]
+
+
+def ledger_prefix(source: str) -> str:
+    """Distinct embed title prefix for the two ledgers."""
+    if str(source).lower() == "kraken":
+        return "🐙 [KRAKEN LEDGER]"
+    return "📊 [NORMAL LEDGER]"
+
+
+LEDGER_NORMAL = "normal"
+LEDGER_KRAKEN = "kraken"
+
+#: Shared ``mirrored_messages`` namespace for ledger dedup. The backfill and the
+#: live settlement path both record ``ledger_dedup_key(...)`` under this namespace
+#: so a trade settled live is never re-posted by a backfill re-run (and vice-versa).
+LEDGER_MIRROR_NAMESPACE = "backfill"
+
+
+def ledger_dedup_key(source: str, record_id: Any) -> str:
+    """The single composite dedup key contract shared by backfill + mirror.
+
+    ``normal:<call_id>`` for ``whale_grader_ledger`` (Normal Ledger) and
+    ``kraken:<id>`` for ``squid_trades`` (Kraken Ledger). Both files MUST use this
+    exact format so a record posted by one is never re-posted by the other.
+    """
+    prefix = LEDGER_KRAKEN if str(source).lower() == "kraken" else LEDGER_NORMAL
+    return f"{prefix}:{record_id}"
+
+
+def mask_url(url: str) -> str:
+    """Mask a Discord webhook URL so the token is never printed."""
+    if not url:
+        return "<empty>"
+    parts = str(url).split("/")
+    if len(parts) >= 6:
+        return "/".join(parts[:5]) + "/<redacted>"
+    return "<configured>"
+
+
+class MirroredMessageStore:
+    """SQLite dedup table ``mirrored_messages`` (UNIQUE(tg_chat_id, tg_message_id))."""
+
+    def __init__(self, path: str = MIRROR_DB_PATH) -> None:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(path, check_same_thread=False)
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS mirrored_messages ("
+            "tg_chat_id TEXT, tg_message_id TEXT, discord_message_id TEXT, "
+            "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "
+            "UNIQUE(tg_chat_id, tg_message_id))"
+        )
+        self._conn.commit()
+        self._migrate_message_id_to_text()
+
+    def _migrate_message_id_to_text(self) -> None:
+        """Safely convert a legacy ``tg_message_id INTEGER`` column to TEXT."""
+        cols = {
+            row[1]: str(row[2] or "").upper()
+            for row in self._conn.execute("PRAGMA table_info(mirrored_messages)").fetchall()
+        }
+        if "TEXT" in cols.get("tg_message_id", ""):
+            return
+        try:
+            self._conn.execute("ALTER TABLE mirrored_messages RENAME TO mirrored_messages_old")
+            self._conn.execute(
+                "CREATE TABLE mirrored_messages ("
+                "tg_chat_id TEXT, tg_message_id TEXT, discord_message_id TEXT, "
+                "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "
+                "UNIQUE(tg_chat_id, tg_message_id))"
+            )
+            self._conn.execute(
+                "INSERT INTO mirrored_messages (tg_chat_id, tg_message_id, discord_message_id, created_at) "
+                "SELECT tg_chat_id, CAST(tg_message_id AS TEXT), discord_message_id, created_at "
+                "FROM mirrored_messages_old"
+            )
+            self._conn.execute("DROP TABLE mirrored_messages_old")
+            self._conn.commit()
+            logger.info("discord_mirror: migrated mirrored_messages.tg_message_id to TEXT")
+        except Exception as exc:  # noqa: BLE001 - a migration failure must not crash
+            logger.warning("discord_mirror: message-id migration failed: %s", exc)
+            self._conn.rollback()
+
+    def already_mirrored(self, tg_chat_id: Any, tg_message_id: Any) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM mirrored_messages WHERE tg_chat_id=? AND tg_message_id=?",
+            (str(tg_chat_id), str(tg_message_id)),
+        ).fetchone()
+        return row is not None
+
+    def record(self, tg_chat_id: Any, tg_message_id: Any, discord_message_id: str = "") -> None:
+        self._conn.execute(
+            "INSERT OR IGNORE INTO mirrored_messages (tg_chat_id, tg_message_id, discord_message_id) "
+            "VALUES (?,?,?)",
+            (str(tg_chat_id), str(tg_message_id), discord_message_id),
+        )
+        self._conn.commit()
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+class WebhookResolver:
+    """Read webhook URLs from SQLite ``discord_webhooks`` (fallback to ``.env``)."""
+
+    def __init__(self, db_path: str = WEBHOOK_DB_PATH) -> None:
+        self._urls: dict[str, str] = {}
+        try:
+            if Path(db_path).exists():
+                con = sqlite3.connect(db_path)
+                for row in con.execute("SELECT key, url FROM discord_webhooks"):
+                    self._urls[str(row[0])] = str(row[1])
+                con.close()
+        except Exception as exc:  # noqa: BLE001 - fall back to env
+            logger.debug("discord_mirror: webhook db read failed: %s", exc)
+        # .env fallback: DISCORD_WEBHOOK_<UPPERCASE_KEY>
+        for key in WEBHOOK_KEYS:
+            if key not in self._urls:
+                url = os.getenv(f"DISCORD_WEBHOOK_{key.upper()}", "").strip()
+                if url:
+                    self._urls[key] = url
+
+    def url_for(self, key: str) -> str:
+        return self._urls.get(key, "")
+
+    def configured(self) -> bool:
+        return bool(self._urls)
+
+
+#: env var name -> webhook key (Telegram chat id routing).
+_ROUTING_ENV: dict[str, str] = {
+    "TG_MIRROR_LIVE_CALLS_CHAT_ID": "live_calls",
+    "TG_MIRROR_PNL_SCORECARDS_CHAT_ID": "pnl_scorecards",
+    "TG_MIRROR_DAILY_LEDGER_CHAT_ID": "daily_ledger",
+    "TG_MIRROR_ANNOUNCEMENTS_CHAT_ID": "announcements",
+    "TG_MIRROR_ALERTS_CHAT_ID": "alerts",
+}
+
+
+def load_routing(env: Any = None) -> dict[str, str]:
+    """Map Telegram chat id -> webhook key (from ``.env`` ``TG_MIRROR_*_CHAT_ID``)."""
+    source = os.environ if env is None else env
+    routing: dict[str, str] = {}
+    for env_key, webhook_key in _ROUTING_ENV.items():
+        chat_id = str(source.get(env_key, "") or "").strip()
+        if chat_id:
+            routing[chat_id] = webhook_key
+    return routing
+
+
+async def _post_webhook(
+    url: str, data: dict[str, Any], files: dict[str, Any] | None = None
+) -> tuple[int, dict[str, str], str]:
+    import httpx
+
+    async with httpx.AsyncClient(timeout=TIMEOUT_SEC) as cli:
+        if files:
+            resp = await cli.post(url, data=data, files=files)
+        else:
+            resp = await cli.post(url, json=data)
+        return resp.status_code, dict(resp.headers), resp.text
+
+
+class DiscordMirror:
+    """Non-blocking Telegram->Discord mirror worker (dedup + rate-limit aware)."""
+
+    def __init__(
+        self,
+        *,
+        webhooks: WebhookResolver | None = None,
+        store: MirroredMessageStore | None = None,
+        routing: dict[str, str] | None = None,
+        queue_size: int = QUEUE_MAXSIZE,
+        send: Any = None,
+    ) -> None:
+        self._webhooks = webhooks or WebhookResolver()
+        self._store = store or MirroredMessageStore()
+        self._routing = routing if routing is not None else load_routing()
+        self._send = send or _post_webhook
+        self._queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=queue_size)
+        self._worker_task: asyncio.Task | None = None
+        self._bucket: dict[str, dict[str, float]] = {}
+
+    @property
+    def configured(self) -> bool:
+        return self._webhooks.configured()
+
+    def route(self, tg_chat_id: Any) -> str | None:
+        return self._routing.get(str(tg_chat_id))
+
+    def build_payload(
+        self, text: str, *, key: str, image_bytes: bytes | None = None
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Build a Discord webhook payload (data, files)."""
+        label, _color = KEY_META.get(key, (key, COLOR_DAILY))
+        color = color_for(key, text)
+        content = str(text or "").strip()
+        if len(content) > MAX_CONTENT:
+            content = content[: MAX_CONTENT - 3] + "…"
+        embed: dict[str, Any] = {
+            "title": label,
+            "description": content[:MAX_DESC],
+            "color": color,
+            "footer": {"text": footer_text()},
+        }
+        files = None
+        if image_bytes and len(image_bytes) <= MAX_IMAGE_BYTES:
+            embed["image"] = {"url": "attachment://scorecard.png"}
+            files = {"file": ("scorecard.png", io.BytesIO(image_bytes), "image/png")}
+        return {"content": "", "embeds": [embed]}, files
+
+    def enqueue(
+        self,
+        tg_chat_id: Any,
+        tg_message_id: Any,
+        text: str,
+        *,
+        image_bytes: bytes | None = None,
+    ) -> bool:
+        """Non-blocking enqueue; returns False when skipped/undeliverable."""
+        key = self.route(tg_chat_id)
+        if not key:
+            return False
+        url = self._webhooks.url_for(key)
+        if not url:
+            return False
+        if self._store.already_mirrored(tg_chat_id, tg_message_id):
+            return False
+        data, files = self.build_payload(text, key=key, image_bytes=image_bytes)
+        try:
+            self._queue.put_nowait(
+                {"key": key, "url": url, "data": data, "files": files,
+                 "tg_chat_id": str(tg_chat_id), "tg_message_id": int(tg_message_id)}
+            )
+        except asyncio.QueueFull:
+            logger.warning("discord_mirror: queue full, dropping %s/%s", tg_chat_id, tg_message_id)
+            return False
+        return True
+
+    async def start(self) -> None:
+        if self._worker_task is None or self._worker_task.done():
+            self._worker_task = asyncio.create_task(self._worker())
+
+    async def stop(self) -> None:
+        if self._worker_task is not None:
+            self._worker_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._worker_task
+            self._worker_task = None
+
+
+
+    async def _worker(self) -> None:
+        while True:
+            item = await self._queue.get()
+            try:
+                await self._deliver(item)
+            except Exception as exc:  # noqa: BLE001 - never kill the worker
+                logger.warning("discord_mirror: deliver failed: %s", exc)
+            finally:
+                self._queue.task_done()
+
+    async def _deliver(self, item: dict[str, Any]) -> None:
+        url = item["url"]
+        await self._wait_if_limited(url)
+        for _attempt in range(2):
+            status, headers, body = await self._send(url, item["data"], item["files"])
+            self._update_bucket(url, headers)
+            if status in (200, 204):
+                self._store.record(
+                    item["tg_chat_id"], item["tg_message_id"],
+                    discord_message_id=self._discord_id(body),
+                )
+                return
+            if status == 429:
+                retry_after = float(headers.get("retry-after") or 1.0) + 0.25
+                logger.warning("discord_mirror 429 on %s, sleep %.2fs", item["key"], retry_after)
+                await asyncio.sleep(retry_after)
+                continue
+            logger.warning("discord_mirror rejected HTTP %s: %s", status, str(body)[:160])
+            return
+
+    @staticmethod
+    def _discord_id(body: str) -> str:
+        try:
+            import json
+
+            return str((json.loads(body) or {}).get("id", "") or "")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    async def _wait_if_limited(self, url: str) -> None:
+        bucket = self._bucket.get(url)
+        if bucket and bucket.get("remaining", 1) <= 0:
+            wait = float(bucket.get("reset_after", 0.0))
+            if wait > 0:
+                await asyncio.sleep(wait + random.uniform(0, 0.25))
+
+    def _update_bucket(self, url: str, headers: dict[str, str]) -> None:
+        remaining = headers.get("x-ratelimit-remaining")
+        reset_after = headers.get("x-ratelimit-reset-after")
+        if remaining is None and reset_after is None:
+            return
+        try:
+            rem = float(remaining) if remaining is not None else 1.0
+        except (TypeError, ValueError):
+            rem = 1.0
+        try:
+            reset = float(reset_after) if reset_after is not None else 0.0
+        except (TypeError, ValueError):
+            reset = 0.0
+        self._bucket[url] = {"remaining": rem, "reset_after": reset}
+
+
+__all__ = [
+    "COLOR_ALERT",
+    "COLOR_DAILY",
+    "COLOR_KRAKEN",
+    "COLOR_LIVE_CALL",
+    "COLOR_LOSS",
+    "COLOR_WIN",
+    "DiscordMirror",
+    "FOOTER",
+    "KEY_META",
+    "LEDGER_KRAKEN",
+    "LEDGER_MIRROR_NAMESPACE",
+    "LEDGER_NORMAL",
+    "MirroredMessageStore",
+    "WEBHOOK_KEYS",
+    "WebhookResolver",
+    "color_for",
+    "detect_outcome",
+    "footer_text",
+    "ledger_dedup_key",
+    "ledger_prefix",
+    "load_routing",
+    "mask_url",
+]
+

@@ -107,11 +107,15 @@ $Identity  = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $Principal = New-ScheduledTaskPrincipal -UserId $Identity -LogonType Interactive -RunLevel Limited
 
 # -- action ------------------------------------------------------------------
-# cmd.exe carries the ``--quiet`` switch; the path has no spaces so no nested
-# quoting (which cmd mis-parses) is required.
+# Headless: wscript.exe runs the VBS wrapper with window style 0 so Windows
+# never allocates a visible console (the old ``cmd.exe /c`` flashed a window
+# on every trigger). The VBS preserves the .bat's health-check + orphan-cleanup
+# + idempotent launch logic.
+$VbsWrapper = Join-Path $Repo 'scripts\start_autonomous_task.vbs'
+if (-not (Test-Path -LiteralPath $VbsWrapper)) { throw "Headless wrapper not found: $VbsWrapper" }
 $Action = New-ScheduledTaskAction `
-    -Execute 'cmd.exe' `
-    -Argument '/c scripts\start_autonomous_bot.bat --quiet' `
+    -Execute 'wscript.exe' `
+    -Argument ('//B //Nologo "' + $VbsWrapper + '"') `
     -WorkingDirectory $Repo
 
 # -- register ----------------------------------------------------------------

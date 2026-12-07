@@ -113,7 +113,7 @@ altcoin_guard:
   velocity_relief_min_remaining_sec: 180.0  # only fire into stale quotes before this
   # Unified 4-asset entry guard (BTC / ETH / SOL / XRP) - identical boundaries
   min_prob: 0.55                      # directional conviction floor (raised post leak-audit)
-  min_edge: 0.076                      # fee-adjusted edge floor (raised post leak-audit)
+  min_edge: 0.12                      # fee-adjusted edge floor (raised post leak-audit)
   early_min_entry_price: 0.4         # lower bound of the accepted price band
   max_entry_price: 0.69               # upper bound of the accepted price band
   max_edge: 0.425                      # cap model-vs-book divergence (anti-overconfidence)

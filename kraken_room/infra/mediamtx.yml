@@ -1,0 +1,35 @@
+# MediaMTX configuration for Kraken (WHIP ingest + WHEP egress).
+# Run: mediamtx mediamtx.yml
+
+# Global settings.
+logLevel: info
+
+# WebRTC (WHIP/WHEP) — signaling on 8889, media on 8189 (UDP + TCP fallback).
+webrtc: yes
+webrtcAddress: :8889
+webrtcLocalUDPAddress: :8189
+# TCP fallback is required for mobile cellular viewers (UDP is often blocked).
+webrtcLocalTCPAddress: :8189
+# The public host the Mini App reaches — mandatory for ICE host candidates on
+# mobile WebViews behind carrier NAT.
+webrtcAdditionalHosts:
+  - blackpearl-live.duckdns.org
+
+# Enable WHIP (publish) + WHEP (playback).
+whip: yes
+whep: yes
+
+# Auth.
+authInternalUsers: []
+authExternalURL: ""
+
+paths:
+  live:
+    # OBS publishes via WHIP with a bearer token (see README_DEPLOY.md).
+    runOnDemand: false
+    publishUser: ""
+    publishPass: ""
+    # WHEP playback is open (viewers need no auth); set a read token here if the
+    # room must be private.
+    readUser: ""
+    readPass: ""

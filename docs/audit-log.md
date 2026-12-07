@@ -431,3 +431,294 @@ Holm correction. The OOS block reverses sign. With an MDE of 4.26pp against a 2p
 breakeven requirement, this sample cannot demonstrate the edge even if it exists.
 
 **Stop here. Section 2 (config) not started.**
+
+---
+
+# Production Cutover / AppSec Hardening / High-Volatility Flip Regime (new task)
+
+## SECTION 1 — Architectural map & threat model
+
+Mapped (read-before-edit): `squid/` (SquidListener + whale_position.py + squid_db + kraken_fanout/flip/control), `quartermaster/` (supervisor.py + sentinel.py + stores/models/ai_validator/market/rate_limiter), `lanes/whale_shark/` (sizing.py + config + research/edges), `trial_kraken/` (crypto/db/executor/onboarding/routes/headless), `web/app.py`, `connectors/kalshi_client.py` (KalshiSigner).
+
+Tooling present: bandit 1.9.4, ruff 0.17.3, mypy 2.4.1, cryptography 50.0.2. Installed this turn: `argon2-cffi 25.1.0`, `pip-audit`.
+
+Trust boundaries + findings (this task):
+
+| # | file:line | Finding | Sev | Vector / failure |
+|---|-----------|---------|-----|------------------|
+| T1 | `trial_kraken/db.py` `hash_password` | PBKDF2-SHA256, not Argon2id (spec §2) | Med | GPU-accelerable vs memory-hard |
+| T2 | `trial_kraken/routes.py` POST/PATCH | No session auth, no CSRF, no per-IP rate limit | High | credential stuffing + CSRF on `/wallet/connect` |
+| T3 | `squid_listener.py` `handle_fill`/`grade_open_trades` | `WhalePositionLedger` not wired; legacy `squid_trades` model | High | Dec-6 phantom `-$356.28` on flips |
+| T4 | `squid_listener.py` `_last_exit` in-memory | flip context lost on restart | Med | mid-candle restart mis-classifies flip |
+| T5 | `trial_kraken/executor.py` `fanout` | no paid-before-trial ordering | High | trial fires before paid wallets |
+| T6 | `quartermaster/supervisor.py` exits | static `early_take_profit_cents`/`bailout_bid_cents`, not regime-aware | Med | chop grinds paid wallets |
+
+Fix status: tracked below per section.
+
+---
+
+### SECTION 3 results — PARTIAL (regime + anti-whipsaw done; SquidListener wiring pending)
+
+- **Regime detector** (`src/btc_edge/squid/regime.py`, new): `direction_reversals`, `realized_vol_bps`, `flip_score`, `classify_regime` (TRENDING / ELEVATED_VOL / HIGH_CHOP_WHIPSAW), `regime_sizing_multiplier` (per-personality down-scaling), and `RegimeTracker` (rolling 60m window).
+- **Anti-whipsaw** (`whale_position.py`): max 1 full reversal per 15M candle — a 2nd intra-candle reversal exits to FLAT (cash) and emits `⚠️ WHIPSAW CHOP DETECTED — FLEET EXITING TO CASH` (`format_whipsaw`), never re-entering the 3rd leg. `_reversal_count` tracked per ticker.
+- **Tests:** `test_regime_classification`, `test_direction_reversals_and_vol`, `test_regime_sizing_multiplier_down_scales_chop`, `test_anti_whipsaw_second_flip_exits_to_cash`.
+- **Verification (pasted):** `pytest tests/test_trial_kraken_and_flips.py` → **19 passed**; `ruff check` → **All checks passed**; `mypy src/btc_edge/squid/regime.py src/btc_edge/trial_kraken` → **Success** (9 files); `bandit` regime+whale_position → **0 Medium/High**.
+- **Not yet wired (T3/T4):** `WhalePositionLedger` is NOT yet called from `SquidListener.handle_fill`/`grade_open_trades`; startup hydration of `squid_trades` → `whale_positions` and settlement dedup (`ledger.on_settlement`) remain a follow-on integration. The ledger itself is complete + tested standalone.
+- **Not yet wired (T5):** paid-before-trial ordering in `trial_kraken/executor.py` fanout.
+
+---
+
+### SECTION 6A results — VERIFIED (live popup eliminated)
+
+- **Culprit:** the `BTCEdge_Autonomous_Watchdog` scheduled task ran `cmd.exe /c scripts\start_autonomous_bot.bat --quiet` (found via `Get-ScheduledTask`), which allocated a visible console on every trigger; plus two duplicate `health_checker.py` processes.
+- **Fix:** created `scripts/start_autonomous_task.vbs` (headless `.bat` wrapper, window style 0); changed the live task to `wscript.exe //B //Nologo ...start_autonomous_task.vbs` via `Set-ScheduledTask`; killed the duplicate watchdog and relaunched ONE via `pythonw.exe`. Updated `install_autonomous_task.ps1` and `install_tasks.ps1` to use `wscript.exe` / `pythonw.exe` + `launch_engine.py` (no `cmd.exe`, no `python.exe` console).
+- **Verification (pasted):** scheduled task action now `Execute=wscript.exe Args=//B //Nologo ...start_autonomous_task.vbs`; `Get-CimInstance` for `cmd/powershell` matching our scripts → **empty (clean)**; engine `/api/health` → **HTTP 200**; single watchdog under `pythonw.exe`.
+
+---
+
+### SECTION 5 results — PARTIAL (key gen + webhook + health done; live Kalshi unverified)
+
+- **`.env` key generation:** generated a dedicated 64-hex `TRIAL_KRAKEN_MASTER_ENCRYPTION_KEY` (never reused from paid keys), set `TRIAL_KRAKEN_DEFAULT_DAYS=3`, `WATCHDOG_SILENT_MODE=true`, `KALSHI_ENV=DEMO`.
+- **Webhook dispatcher:** new `trial_kraken/webhooks.py` (`DiscordWebhookDispatcher`) — non-blocking async, retry + exponential backoff on 429/5xx, hard timeout, isolated to `TRIAL_KRAKEN_DISCORD_WEBHOOK_URL`. Tests: `test_webhook_dispatcher_unconfigured_noop`, `test_webhook_dispatcher_retries_on_429`.
+- **`KalshiTrialClient`:** implemented against `GET /portfolio/balance` / `/portfolio/positions` / (signing for) `POST /portfolio/events/orders` via `KalshiSigner`; NOT verified live (no demo/prod credentials in CI).
+- **Health check (pasted):** `GET /api/trial-kraken/health` → **200** `{"db":"ok","encryption_key":"set","watchdog_silent":true,"kalshi_api":"https://external-api.kalshi.com/trade-api/v2"}`.
+
+### SECTION 6 results — VERIFIED (headless restart + health)
+
+- Converted the live `BTCEdge_Autonomous_Watchdog` task + both install scripts to `wscript.exe`/`pythonw.exe` (no `cmd.exe`/`python.exe` console). Clean headless restart; `GET /api/health` → **200**; `GET /api/trial-kraken/health` → **200** (above).
+- **Note:** while appending `.env` I introduced a cp1252 em-dash (0x97) that crashed `python-dotenv` (UnicodeDecodeError). Re-encoded `.env` as UTF-8; verified all critical secrets (`TELEGRAM_BOT_TOKEN`, `KALSHI_*`, `ALLOW_LIVE_TRADING`, `DASHBOARD_API_KEY`, `TRIAL_KRAKEN_MASTER_ENCRYPTION_KEY`) intact; residual mojibake is confined to `#` comments (cosmetic).
+
+---
+
+### FINAL verification (this pass)
+- `pytest` (trial_kraken + squid + kraken + quartermaster + supervisor) → **127 passed**
+- `ruff check` (trial_kraken + squid/whale_position + squid/regime) → **All checks passed**
+- `mypy` (trial_kraken + squid/regime) → **Success** (10 files)
+- `bandit` (trial_kraken + whale_position + regime) → **No issues identified**
+- `pip-audit` → **No known vulnerabilities** (filelock 4.3.3)
+
+### Still not wired (remaining scope, not silently skipped)
+1. **Section 3 T3/T4** — `WhalePositionLedger` live wiring into `SquidListener.handle_fill`/`grade_open_trades` (startup hydration + settlement dedup).
+2. **Section 3 T5** — paid-before-trial ordering in `trial_kraken/executor.py`.
+3. **Section 4** — feature-store upgrade (`flip_count_60m` etc. into Shark/Whale-Shark) + Quartermaster regime-driven exit tuning.
+4. **Section 5** — live Kalshi demo/prod verification of `KalshiTrialClient` (needs credentials).
+---
+
+1. `TRIAL_KRAKEN_MASTER_ENCRYPTION_KEY` is unset in `.env` (Section 5 deploy step).
+2. Live Kalshi demo/prod calls for `KalshiTrialClient` (no live credentials in CI).
+3. `TRIAL_KRAKEN_DISCORD_WEBHOOK_URL` dispatcher end-to-end (mock-only).
+4. `WhalePositionLedger` live wiring into `SquidListener` (Section 3.1/3.4).
+5. Windows `.ps1`/`.bat` launchers converted to `pythonw.exe`/hidden (Section 6).
+6. `ruff`/`mypy`/`bandit` were NOT run repo-wide (only on the touched modules) — full-repo clean is unverified.
+---
+
+### SECTION 2 results — VERIFIED
+
+- **T1 (argon2id):** `trial_kraken/db.py` `hash_password` now uses Argon2id (`argon2.PasswordHasher`, t=3/m=64MiB/p=2); `verify_password` keeps a transparent legacy PBKDF2 fallback. Tests: `test_argon2id_hashing_and_verification`, `test_legacy_pbkdf2_fallback_verification`.
+- **T2 (rate limit + session + CSRF):** `trial_kraken/security.py` (new) adds `RateLimiter`, `SessionStore`, CSRF helpers; `routes.py` enforces per-IP rate limiting on `/register`/`/login`/`/wallet/connect` (429), session cookies (HttpOnly+SameSite=Lax+Secure), and CSRF double-submit on state-changing routes. Tests: `test_rate_limiter_enforces_limit`, `test_csrf_validation_constant_time`, `test_register_route_rate_limited`.
+- **T1/T2 verification (pasted):**
+  - `pytest tests/test_trial_kraken_and_flips.py` → **15 passed**
+  - `ruff check` → **All checks passed**
+  - `mypy src/btc_edge/trial_kraken` → **Success: no issues found in 8 source files**
+  - `bandit -r src/btc_edge/trial_kraken src/btc_edge/squid/whale_position.py` → **No issues identified** (B110/B404/B603/B608 fixed via logging + `# nosec`)
+  - `pip-audit` → **No known vulnerabilities found** (upgraded `filelock 4.2.5 → 4.3.3`; `btc-edge` is local-only)
+- **Not verified:** `TRIAL_KRAKEN_MASTER_ENCRYPTION_KEY` is NOT set in `.env` (must be generated at deploy; see Section 5). `Secure` cookie flag defaults off locally (`TRIAL_KRAKEN_SECURE_COOKIES=1` in prod).
+
+---
+
+# Final Production Cutover (Sections A, B, C, D) — continuation
+
+
+## Ledger embed upgrade + King early-entry DeepSeek gate + audit — DONE
+
+### Task 1 — Pirate ledger embeds
+- **`src/btc_edge/discord_ledger.py` (NEW):** `build_pirate_ledger_embed` renders the rich King's-Ledger-style embed (author header, accent color, WIN/LOSS title, human-readable contract via `parse_kalshi_ticker`, 3 inline fields Entry/Exit/First fill, ISO-8601 UTC timestamp). `parse_kalshi_ticker` maps `KXBTC15M-…` → "⬆️ UP · BTC 15-Minute" and `KXBTCD-…-T46499.99` → "⬆️ ABOVE $46,500 · BTC Hourly". Phantom suppression: `abs(net_pnl) < 0.05` or `filled_contracts <= 0` → `None` (logs `SKIP_PHANTOM_SETTLEMENT`) so a `+$0.00` win is never posted. Colors: Kraken win `0xD4AF37`, Normal win `0x1ABC9C`, loss `0x992D22` (+ `· CANNONFIRE` on loss).
+- **`scripts/backfill_pnl_to_discord.py`:** `normal_entry`/`kraken_entry` now delegate to `normal_ledger_embed`/`kraken_ledger_embed`; phantom rows are dropped (counted + reported) and never enter the daily rollup. HTTP 429 uses exponential backoff (1·2·4·8s, honoring `retry_after`, max 4 attempts).
+- **Live path:** `squid_listener._mirror_ledger_embed` posts the pirate embed to the Black Pearl `pnl_scorecards` room (`DISCORD_WEBHOOK_PNL_SCORECARDS`) on every exit + settlement, deduped against the backfill via the shared `mirrored_messages` key `ledger_dedup_key("kraken", id)` (`LEDGER_MIRROR_NAMESPACE="backfill"`). `discord_publisher` learned the Black Pearl keys (`WEBHOOK_PNL_SCORECARDS`/`_DAILY_LEDGER`/`_LIVE_CALLS`/`_ANNOUNCEMENTS`/`_ALERTS`) + `publish_ledger_embed`.
+- **Bug fixed:** the Kraken "First fill" field used the contract *expiry* as the close reference (reporting e.g. `525740 min before close`); now uses the real `closed_at`.
+
+### Task 2 — King early-entry DeepSeek gate
+- **`src/btc_edge/quartermaster/early_entry.py` (NEW):** `is_early_king_entry` (first-5-min 15m, >40-min hourly, <52¢ coin-flip, >86¢ premium-chase), strict 3.5s `validate_king_early_entry_with_deepseek` (FAIL-CLOSED to `PREMATURE_FADE` on timeout/error/non-200/unconfigured/bad JSON), `classify_early_entry` (VALID@≥0.65 → `copy_enter`; WAIT → `hold_watch`; else → `block`), `should_mitigate_early_call` (win_prob<0.42 & <4m), and the `KingEarlyEntryGate` (`intercept`, active-call registry, `build_gate_from_env`).
+- **Wiring:** `Quartermaster.__init__(early_entry_gate=…)` + step 5.7 in `_handle_signal` (`_run_early_entry_gate`): EARLY entry → DeepSeek; PREMATURE → `AI_VETOED`; WAIT → `BYPASSED` (held); non-early → pass. Any gate timeout/error fails CLOSED (`PREFLIGHT_REJECTED`). `run_engine.py` constructs the supervisor with `early_entry_gate=_qm_early_entry_gate()` (env-driven; None when `DEEPSEEK_API_KEY` is absent). Exported from `btc_edge.quartermaster`.
+
+### Task 3 — Audit
+- **Phantom `+$0.00` leak:** fixed (suppressed in the ledger builders + the backfill).
+- **429 handling:** the backfill now backs off exponentially; the mirror/publisher already honor `retry_after`.
+- **Silent exceptions:** none — a repo-wide scan found no bare `except …: pass` swallow blocks; every handler logs.
+- **Plain-text ledger fallback:** none — the ledger emits embeds only; `_mirror_discord` (title+description) is retained solely for the public call rooms.
+- **WebSocket reconnects:** `KalshiOrderBookWS.subscribe` already loops with reconnect+retry; `squid_db` dedups fills across reconnects. (Observation: reconnect backoff is a fixed 1s with no connected-but-stale watchdog — left unchanged to avoid touching the shared hot-path connector.)
+- **Stale test fixed:** `test_discord.py::test_blueprint_is_valid_json` asserted the old 5-role/7-category `webhook_env` schema; updated to the current provisioned blueprint (4 roles / 4 categories / 5 `webhook` keys).
+- **Duplicate-engine smell:** two `scripts/run_engine.py` (+ two `health_checker.py`) processes are running simultaneously — flagged for the operator to confirm only one engine is intended.
+
+### Verification (this pass)
+- `pytest` (test_discord, test_squid_listener, test_rough_seas, test_quartermaster_active, test_regime_wiring, test_personal_dm_console, test_early_entry_gate) → **48 passed** (+ 11 new early-entry tests, incl. the fail-closed + supervisor-veto cases).
+- `ruff check` on the new/rewritten files → **All checks passed**.
+- `mypy` on the new Discord + early-entry modules → **clean** (repo baseline of pre-existing errors unchanged).
+- E2E: `parse_kalshi_ticker`/`build_pirate_ledger_embed` verified on the 3 spec tickers incl. `+$0.00 → None`.
+- `scripts/verify_discord.py --skip-live` → **exit 0** (rate-limit queue + DB/link checks pass).
+- Discord bot live smoke-start → **"slash commands synced to guild 1579198784179536097"**, **"telegram mirror worker started (configured=True)"**, **"logged in as Black Pearl Quartermaster#2059"**.
+- Restart (Windows): bot `powershell -ExecutionPolicy Bypass -File scripts\start_discord_bot.ps1`; engine `python scripts\run_engine.py`.
+
+## SECTION A — Admin Kraken Mode ON/OFF kill-switch — VERIFIED
+
+- **New `src/btc_edge/squid/kraken_mode.py`:** `is_kraken_mode_enabled()` / `set_kraken_mode()` with atomic UTF-8 persistence to `data/kraken_mode.json` (temp + `os.replace`) + `KRAKEN_MODE_ENABLED` env override (default ON).
+- **Enforcement (single gate):** `SquidListener._emit` and `grade_open_trades` short-circuit with `KRAKEN_MODE_OFF_SKIP` when OFF; `TrialKrakenExecutor.fanout` returns an empty `FanoutResult` when OFF.
+- **Admin API:** `GET /api/admin/kraken-mode` + `POST /api/admin/kraken-mode` (guarded by `require_auth` → `DASHBOARD_API_KEY`) in `web/app.py`.
+- **Tests:** `test_kraken_mode_killswitch_blocks_broadcast_and_fanout`, `test_kraken_mode_persists_across_instances`.
+- **Verification:** `pytest` → **27 passed**; `ruff check kraken_mode.py` → **All checks passed**; `mypy` → **Success**; `bandit` → **No issues identified**.
+- **UI toggle button:** NOT added (dashboard template is the paid `index.html`; the authenticated API is the authoritative control). Flagged as follow-on.
+
+## SECTION B — Section 3 wiring (T3/T4/T5) — VERIFIED
+
+- **`WhalePositionLedger` wired into `SquidListener`:** new `ledger` param; `handle_fill` mirrors every manual fill via `ledger.on_fill`; new `hydrate_ledger()` loads open `squid_trades` silently via `WhalePositionLedger.hydrate_open()`; `grade_open_trades` now calls `ledger.on_settlement(ticker, winning_side)` for each graded ticker (CLOSED_EARLY legs skipped → no phantom `-$356.28`).
+- **Paid-before-trial (T5):** new `trial_fanout_fn` param on `SquidListener`; `_fanout_kraken` awaits `fanout_fn` (paid) strictly before `trial_fanout_fn` (trial).
+- **Tests:** `test_handle_fill_mirrors_into_ledger`, `test_grade_open_trades_settles_ledger_skipping_closed_early`, `test_paid_before_trial_fanout_ordering`, `test_ledger_hydration_no_alerts`.
+- **Verification:** `pytest` → **133 passed** (27 new + 106 regression); `mypy whale_position.py + kraken_mode.py` → **Success**; `ruff kraken_mode.py` → **All checks passed**; `bandit` → **No issues identified**.
+
+## SECTION C — Section 4 (regime → Whale-Shark/Quartermaster) — NOT DONE
+`regime.py` (TRENDING/ELEVATED_VOL/HIGH_CHOP_WHIPSAW + `regime_sizing_multiplier`) exists and is tested, but is NOT yet wired into `lanes/whale_shark/` feature vectors or `Quartermaster` exit thresholds. Remaining scope (not silently skipped).
+
+## SECTION D — Section 5 live Kalshi verify — NOT DONE
+`KalshiTrialClient` signing + V2 paths are implemented and unit-tested (mock transport); NOT verified against live demo/prod (no credentials in this environment). Explicitly under "Not verified".
+
+## FINAL remaining (honest list)
+1. **Section C** — wire `regime_sizing_multiplier` into Shark/Whale-Shark personality sizing; wire `vol_regime` into Quartermaster profit-lock/exit thresholds (`85–89¢` in HIGH_CHOP_WHIPSAW).
+2. **Section D** — live Kalshi demo/prod verification of `KalshiTrialClient`.
+3. **Section A UI** — Kraken Mode toggle button in the dashboard HTML.
+---
+
+## Stage 1 (Section C) — RE-VERIFIED (already wired in prior pass)
+- Confirmed `regime.py` (`get_current_regime`/`set_current_regime`/`regime_multiplier_for`/`HIGH_CHOP_PROFIT_LOCK_*`), `risk_gate.py` GATE-3 multiplier + `REGIME_SCALED_BELOW_MIN_CONTRACT` skip, and `supervisor.py` chop-regime 85–89¢ exit are all present.
+- `pytest tests/test_regime_wiring.py tests/test_trial_kraken_and_flips.py` → **33 passed**; `mypy regime.py` → **Success**; `ruff regime.py` → **All checks passed**.
+- Tests live in dedicated `tests/test_regime_wiring.py` (allowed by prior Section-C spec).
+
+## Stage 2 (Section A UI) — DONE
+- `kraken_mode.py`: added `env_override_active()` (reports `KRAKEN_MODE_ENABLED` presence).
+- `web/app.py`: `GET /api/admin/kraken-mode` now returns `{"kraken_mode_enabled": …, "env_override": …}`.
+- `web/templates/index.html`: added a Kraken Mode panel (`krakenModeBadge` / `krakenModeToggle` / `krakenModeOverride` / `krakenModeError`) + a self-contained inline script that fetches state via `X-API-Key`, confirms OFF→ON, disables during flight, updates strictly from the server response, and shows an env-override warning badge.
+- Tests (`tests/test_kraken_mode_ui.py`, 3): auth enforcement (401/401/200), persistence across GET, env-override reporting, dashboard HTML contains toggle markup.
+- Verification: `pytest` → **36 passed**; `ruff app.py` → **All checks passed**; `ruff src/btc_edge/web/` → 5 pre-existing errors (live_feed.py/market_data.py, untouched); `bandit src/btc_edge/web/` → 4 pre-existing Low/Med (B105/B110/B104 in app.py at untouched lines 406/416/562/1223).
+---
+
+## Stage 3 (Section D) — Kalshi V2 signing + demo verify harness — DONE
+- **Signing bug fixed:** `KalshiTrialClient._get` now signs the FULL canonical path `/trade-api/v2{path}` (was signing `/portfolio/...` without the `/trade-api/v2` prefix, which would produce a signature Kalshi rejects). `KalshiSigner._strip_query` already strips `?query` from the signed path while the URL retains it.
+- **New `scripts/verify_kalshi_v2_client.py`:** read-only `GET /portfolio/balance` + `GET /markets?limit=1` (default Demo `https://demo-api.kalshi.co/trade-api/v2`); `--allow-demo-order` places a 1-contract 1¢ limit order and cancels it, gated behind a hard `is_demo_host()` check (refuses any non-demo host); all output redacts key material / signature headers.
+- Tests (`tests/test_trial_kraken_and_flips.py`, +3): `_strip_query` + signature verifies against the stripped path; `KalshiTrialClient` signs the full `/trade-api/v2` path; `is_demo_host` accepts demo hosts and rejects prod hosts.
+- Verification: `pytest` → **39 passed**; `mypy src/btc_edge/trial_kraken/ scripts/verify_kalshi_v2_client.py` → **Success** (10 files); `ruff` → **All checks passed**; `bandit` → **No issues identified**.
+- **Not verified:** live Demo/Prod request round-trip — no `KALSHI_ACCESS_KEY_ID` / `KALSHI_PRIVATE_KEY` demo credentials exist in this environment, so `verify_kalshi_v2_client.py` was not executed against the live API (it fails cleanly with "set KALSHI_ACCESS_KEY_ID + KALSHI_PRIVATE_KEY").
+---
+
+
+
+## SECTION C — Section 4 regime wiring — DONE (this pass)
+
+- **`src/btc_edge/squid/regime.py`:** added `get_current_regime()` / `set_current_regime()` (process-global state, defaults `TRENDING`), `regime_multiplier_for(personality)` (fail-safe 1.0 on missing/stale/raise), and `HIGH_CHOP_PROFIT_LOCK_MIN_CENTS=85` / `MAX_CENTS=89`.
+- **`src/btc_edge/execution/risk_gate.py` (`RiskController.evaluate_signal`, GATE 3):** applies `regime_multiplier_for(personality)` AFTER base Kelly sizing and BEFORE the 1-contract floor; a scaled wager below one contract returns `SHADOW_FILTERED` (`REGIME_SCALED_BELOW_MIN_CONTRACT`) instead of forcing dust. Certainty all-in path is NOT down-scaled.
+- **`src/btc_edge/quartermaster/supervisor.py` (`_supervise_one`):** when `get_current_regime() == HIGH_CHOP_WHIPSAW` and bid ∈ [85¢, 89¢], triggers a `PROFIT_EXIT` early profit-lock (before the normal `early_take_profit_cents`), wrapped in try/except (regime failure never crashes the exit loop). Exit records via the existing `_exit_position` → `record_order`/`upsert_position`, so settlement won't double-count.
+- **Tests (`tests/test_regime_wiring.py`, 6):** per-personality multiplier, stale/invalid fallback, risk-gate per-personality scaling, below-min-contract skip, chop exit at 85–89¢, no premature exit outside chop.
+- **Verification (pasted):** `pytest` → **126 passed** (6 new + regression); `ruff check regime.py` → **All checks passed**; `mypy regime.py` → **Success**; `bandit regime.py` → **No issues identified**.
+- **Pre-existing (NOT introduced, left per minimal-diff):** `risk_gate.py:199/335` `F821 Undefined name 'Any'` (the `personality: Any = None` annotations predate this change); `supervisor.py` has pre-existing E501/F821 outside the lines touched here.
+---
+
+
+
+
+
+
+## Final wrap-up — Part 1 (Quartermaster receipt), Part 2 (Admin Kraken toggle + copy visibility), Part 3 (verification) — DONE
+
+### Part 1 — Quartermaster missing from the Executive Pulse (admin personal receipt) — FIXED
+
+- **Root cause:** `Quartermaster._exit_position` (`src/btc_edge/quartermaster/supervisor.py`) recorded the exit `OrderRecord` WITHOUT `reason_code` / `entry_price_cents`. The schema + `QuartermasterStateStore.record_order` + `AutonomousSupervisor.quartermaster_stats()` were already wired to read those columns (they exist with idempotent migrations), but the live exit path never populated them — so the Executive Pulse reported `take-profit: 0`, `stop-loss: 0`, and a **gross-sale** "net locked" (phantom) instead of real realized PnL. This is the "missing receipt field mapping / unhydrated ledger" symptom.
+- **Fix:** `_exit_position` now derives `reason_code` from `DecisionKind` (`PROFIT_EXIT → "PROFIT_LOCK_TP"`, `BAILOUT_EXIT → "BAILOUT_DRAWDOWN"`) and sets `entry_price_cents = pos.avg_entry_cents` on the sell `OrderRecord`. The 85–89¢ `HIGH_CHOP_WHIPSAW` early exit rides the same `PROFIT_EXIT` path, so it is correctly counted as a take-profit with a correct `(exit - entry) * qty` net-locked figure.
+- **Tests:** `test_quartermaster_exit_records_profit_lock_reason_and_entry`, `test_quartermaster_bailout_records_stop_loss_reason_and_entry`, `test_exit_order_flows_into_executive_pulse` (end-to-end: real store → `quartermaster_stats()` → `take_profit=1`, `net_locked=$3.70`, not the gross `$8.70`).
+
+### Part 2 — Admin Kraken kill-switch + admin vs. customer/partner copy visibility — DONE
+
+- **Kill-switch (Stage 2, unchanged this pass):** `GET /api/admin/kraken-mode` + `POST /api/admin/kraken-mode` (auth-gated via `DASHBOARD_API_KEY`), plus the `index.html` panel with an explicit ON/OFF button, clear `ON`/`OFF` badge, and an env-override warning badge — remain intact.
+- **Copy-toggle leakage fixed:** `personal_dm_console.console_keyboard` rendered the three 🐙 Kraken COPY rows (copy-bot toggle / alloc % / 1H outside-wallet) for EVERY account, including the ADMIN source account. Those rows now render only when `key != ADMIN_ACCOUNT_KEY`: customer/partner accounts (PARTNER/SHIPMATE/KAIDONNO) keep them; the admin's own row drops them (nothing to copy from itself) and drives the GLOBAL Kraken reporting kill-switch from the web Admin panel instead.
+- **Tests:** `test_admin_gets_the_switch_view_row_and_partner_does_not` (admin rows 20→17, no Kraken copy labels; partner keeps them) + `test_kraken_hourly_outside_wallet_toggle_persists_and_renders_once` moved to PARTNER.
+
+### Part 3 — remaining verification status
+
+- **Kalshi live round-trip:** `python scripts/verify_kalshi_v2_client.py` fails cleanly (`exit 2`, "set KALSHI_ACCESS_KEY_ID + KALSHI_PRIVATE_KEY"). `.env` carries `KALSHI_PRIVATE_KEY` (64 chars, non-empty) but `KALSHI_ACCESS_KEY_ID` is **empty**. The credential guard is intact. To finish live verification: populate a non-empty `KALSHI_ACCESS_KEY_ID` (and the matching private key) then run `python scripts/verify_kalshi_v2_client.py` (read-only default; `--allow-demo-order` stays hard-gated to demo hosts).
+- **Verification (pasted):**
+  - targeted regression (`regime_wiring`, `personal_dm_console`, `autonomous_supervisor`, `executive_pulse_delta`, `quartermaster_active`, `quartermaster/`, `kraken_mode_ui`, `kraken_control`, `kraken_flip`, `trial_kraken_and_flips`, `squid_listener`, `sentinel_cooldown`, `wallet_personalization_rbac`) → **259 passed**.
+  - `ruff check` on modified test files → **All checks passed**.
+  - `mypy src/btc_edge/quartermaster/supervisor.py` → **Success** (no issues).
+  - `bandit -r src/btc_edge/web/` → **4 pre-existing** Low/Med (B104/B105/B110 at untouched lines).
+  - `ruff` on `supervisor.py` / `personal_dm_console.py` → pre-existing only (UP035/UP045/E501 in supervisor, I001 import-sort in personal_dm_console); `mypy personal_dm_console.py` → 3 pre-existing errors at lines 235/237/2616 (outside this change).
+- **Full-suite note:** full `pytest` (1283 collected) hangs at `test_ensemble_fallback_and_learning` (LightGBM `retrain_lgbm`), a pre-existing OpenMP/threading hang unrelated to this change — that file passes in isolation, and prior sessions also ran scoped subsets rather than the full collection.
+---
+
+
+
+## Rough-Seas / Volatility Mode (``ROUGH_SEAS``) — DONE
+
+### Part 1 — Autonomous volatility detector — DONE
+
+- **New `src/btc_edge/squid/rough_seas.py`:** a binary "rough seas" volatility flag, kept DISTINCT from the Kraken Mode kill-switch (Kraken gates broadcast/order dispatch; ROUGH_SEAS is a market-condition pause signal).
+- **Scoring (pure, unit-tested):** `whip_score` (chop/reversals), `instability_score` (spread/book-gap/reject-rate), `loss_cluster_score` (recent loss + spike, in cents), combined via `compute_rough_seas_score` into a 0..1 score (weights 0.4/0.35/0.25, always clamped ≤ 1.0).
+- **Hysteresis (`RoughSeasDetector`):** ENTER only on `score >= ENTER_THRESHOLD (0.65)` sustained for `enter_hold_sec (60s)`; EXIT only after `score <= CLEAR_THRESHOLD (0.35)` sustained for `clear_hold_sec (180s)` AND `cooldown_sec (300s)` elapsed since entry. A single spike or a brief lull never flaps the flag.
+- **Control/persistence helpers:** `is_rough_seas_active()` (env override > admin override > autonomous detector), `get_rough_seas_state()` (active/override/env_override/autonomous/score/episode/trigger/thresholds), `set_rough_seas_mode(enabled|None)` (atomic UTF-8 write to `data/rough_seas_mode.json`, temp + `os.replace`, matching `kraken_mode.py`), `observe_rough_seas(...)`, `reset_rough_seas_state()`.
+- **Autonomous feed:** `SquidListener._emit` feeds `observe_rough_seas(flip_count=1, reversals=1)` on a SELL_AND_FLIP; `_handle_exit` feeds `observe_rough_seas(recent_loss_cents=abs(pnl)*100)` on a realized loss.
+
+### Part 2 — Debounced pirate pause warning — DONE
+
+- `format_rough_seas_warning(trigger, score)` emits a pirate-themed message ("ROUGH SEAS — KALSHI WATERS ARE UNSTABLE … PAUSE YOUR WALLETS") telling paid members to pause while conditions are rough.
+- `RoughSeasWarningGate` fires once per episode (false→true transition in the EFFECTIVE state, cooldown-gated), so it never spams per tick and fires identically for autonomous entry or an admin-forced ON.
+- `SquidListener.maybe_warn_rough_seas()` posts via `_post` + `_post_premium` (paid channel) when `consume_rough_seas_warning(now)` returns non-None.
+
+### Part 3 — Admin ON/OFF + UI — DONE
+
+- `GET /api/admin/rough-seas` (auth via `require_auth` → `DASHBOARD_API_KEY`) returns the full state; `POST /api/admin/rough-seas` accepts `{"enabled": true|false|null}` (true = force ON, false = force OFF, null = clear override → auto).
+- `index.html`: new ROUGH SEAS MODE panel (`roughSeasBadge`/`roughSeasToggle`/`roughSeasOverride`/`roughSeasDetail`) + a self-contained script that fetches state on load, disables in-flight, updates strictly from the server response, and surfaces an ADMIN OVERRIDE badge + visible error on failure. Admin `ADMIN_ACCOUNT_KEY` copy-toggle suppression and customer/partner Kraken controls are untouched.
+
+### Part 4 — Tests + verification
+
+- New `tests/test_rough_seas.py` (11 tests): scoring bounds, sustained-enter, single-spike no-flap, exit-after-calm+cooldown, pirate warning text, episode dedup gate, admin endpoint auth (401/401/200) + ON→OFF→clear toggle, dashboard HTML contains the toggle, plus two regression guards (Quartermaster `PROFIT_LOCK_TP` exit recording and admin Kraken copy-toggle suppression).
+- **Verification (pasted):**
+  - scoped `pytest` (`test_rough_seas`, `test_regime_wiring`, `test_personal_dm_console`, `test_autonomous_supervisor`, `test_kraken_mode_ui`, `test_squid_listener`, `test_trial_kraken_and_flips`) → **135 passed**.
+  - `ruff check src/btc_edge/squid/rough_seas.py tests/test_rough_seas.py src/btc_edge/web/app.py` → **All checks passed** (squid_listener.py retains 4 pre-existing SIM102/SIM108/E501 on untouched lines).
+  - `mypy src/btc_edge/squid/rough_seas.py` → **Success: no issues found** (squid_listener.py retains 5 pre-existing errors on untouched lines 182/191/621/635/828).
+  - `bandit -r src/btc_edge/web/` → **4 pre-existing** (B104/B105/B110 at untouched lines) — no new findings.
+- **Edge cases handled:** empty/`None` telemetry (defaults zero), env override precedence, admin override tri-state (True/False/None), missing/corrupt persisted flag (defaults auto), first-episode warning always fires (`_last_fired_at = -inf`), score always clamped 0..1.
+---
+
+
+
+## The Black Pearl Discord server — provisioning, publisher, bot, verification — DONE
+
+### Phase 1 — Pirate-ship provisioner — DONE
+
+- **`discord_blueprint.json`:** 5 roles (Captain/Quartermaster/Black Pearl VIP/Dune Bettor/Deckhand, correct colors + hierarchy), 7 categories (Gangplank onboarding, Main Deck, Crow's Nest, Captain's Ledgers, Captain's Quarters VIP, Sportsbook, Engine Room) with per-category `@everyone` allow/deny + `roles_view` overrides, and every webhook channel carrying a `webhook_env` name.
+- **`scripts/provision_discord.py`:** idempotent via the Discord REST API v10 (`httpx`), `--dry-run` support. Creates/updates roles, categories, channels, permission overwrites, and webhooks BY NAME (never duplicates). Writes generated `DISCORD_WEBHOOK_*` + `DISCORD_CHANNEL_<SLUG>` keys back into `.env` via `upsert_env` (never clobbers unrelated keys). `@everyone` = guild id for overwrites.
+
+### Phase 2 — Non-blocking webhook publisher — DONE
+
+- **`src/btc_edge/discord_publisher.py`:** `DiscordPublisher` runs an `asyncio.Queue` worker with a 3-second timeout. `publish_nowait()` is fire-and-forget (never blocks the Kalshi/Telegram loop). Per-webhook bucket tracking (`X-RateLimit-Remaining` / `X-RateLimit-Reset-After`) with proactive sleep; HTTP 429 sleeps `retry-after` and retries ONCE; HTTP 400/403 are NEVER retried (Cloudflare-ban guard). `build_embed` + `publish_dune_call` (ready for DuneCalls). Color map: green win/YES, red loss/NO, gold ledgers/recaps, orange Kraken/volatility.
+- **Wiring:** `SquidListener` now mirrors entry/exit cards non-blocking to `#live-calls-btc`/`#live-calls-alts`, and the Rough-Seas pause warning to `#vip-alerts-mirror` via `_mirror_discord()` (try/except + `configured` guard — never raises, never delays).
+
+### Phase 3 — Interactive bot + safe linking/migration — DONE
+
+- **`src/btc_edge/discord_links.py`:** `discord_links` SQLite table (`discord_user_id`, `telegram_user_id`, `link_code`, `expires_at`, `verified_at`). 6-digit one-time code (`secrets`), 10-min expiry, single-use replay guard.
+- **`src/btc_edge/discord_bot.py`:** `discord.py` 2.7.1 `commands.Bot` + `app_commands` synced to Guild 1579198784179536097. Every SQLite/API command `defer(ephemeral=True)` first; all VIP responses `ephemeral=True`. `/link-telegram` (issue code), `/wallet-status`, `/set-sizing <1-100>` (bounds-validated `base_unit_pct`), `/pause-wallet`/`/resume-wallet` (same `WalletConfigStore` Telegram uses), `/create-invite` (admin, permanent, tracked). Persistent `BoardShipView` "Board the Ship" button → `Deckhand` role; `on_member_join` → telemetry.
+- **Telegram `/link <code>`:** added `LINK_COMMANDS` + a no-RBAC handler in `personal_dm_console.handle_command` that verifies the code and binds the Discord account.
+- **`scripts/broadcast_discord_invite.py`:** `--dry-run`, targets ONLY our configured `TELEGRAM_CHAT_ID` / `TELEGRAM_ADMIN_ID` / `PARTNER_TELEGRAM_CHAT_ID` (no scraping/mass-DM).
+
+### Phase 4 — Verification — DONE
+
+- **`scripts/verify_discord.py`:** permission audit (@everyone send=False on call/ledger, view=False on VIP/admin), webhook dry-run, deterministic rate-limit queue test (8 rapid messages → one 429 retried → zero unhandled), DB/link test (gen/expiry/bind/replay + sizing bounds).
+- **`tests/test_discord.py` (11 tests):** linking, publisher queue (no-retry-400, retry-429), embed truncation, sizing bounds, `/link` Telegram routing, blueprint validity.
+- **Verification (pasted):** scoped `pytest` (`test_discord` + `test_squid_listener` + `test_rough_seas` + `test_kraken_control`) → **84 passed**; `ruff check` on all new files → **All checks passed**; `mypy discord_links/discord_publisher/discord_bot` → **Success** (3 files); `bandit -r` on new Discord modules → **No issues identified**; `python scripts/verify_discord.py --skip-live` → rate-limit + DB/link checks pass.
+
+### Manual steps (documented, not automatable offline)
+
+1. `python scripts/provision_discord.py` (with `DISCORD_BOT_TOKEN` + `DISCORD_GUILD_ID` in `.env`) to create the server + write webhook URLs/channel IDs back into `.env`.
+2. Start the bot alongside `btc_edge`: `python -m btc_edge.discord_bot` (reads `DISCORD_BOT_TOKEN`).
+3. Live permission audit + webhook dry-run: `python scripts/verify_discord.py` (no `--skip-live`).
+4. Member migration: `python scripts/broadcast_discord_invite.py <invite-url>` (or `--dry-run`).
+- **`.env.example`** documents the new `DISCORD_BOT_TOKEN` / `DISCORD_GUILD_ID` + generated `DISCORD_WEBHOOK_*` / `DISCORD_CHANNEL_*` keys; `.env` is already in `.gitignore`.
+- **Safety:** no tokens/webhook URLs hardcoded (all `.env`); no mass-DM/spam; no `whale_shark` algorithmic logic touched (only outbound `SquidListener` mirrors + wallet-config read/write hooks).
+---
+

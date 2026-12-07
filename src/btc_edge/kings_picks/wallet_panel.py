@@ -23,6 +23,7 @@ from btc_edge.kings_picks.wallet_store import (
     ACCOUNT_KEYS,
     ADMIN_ACCOUNT_KEY,
     KAIDONNO_ACCOUNT_KEY,
+    KRAKEN_BOUNDS_PRESETS,
     PARTNER_ACCOUNT_KEY,
     SHIPMATE_ACCOUNT_KEY,
     SHARK_HOURLY_SCALE_CHOICES,
@@ -45,6 +46,11 @@ WALLET_CALLBACK_PREFIX = "w_cfg:"
 #   ``s_cfg:scale:ADMIN:25``      15m allocation/scaling percentage
 #   ``s_cfg:h1scale:ADMIN:10``    🦈 Shark 1H TRIAL sub-scale percentage
 SHARK_CALLBACK_PREFIX = "s_cfg:"
+# 🐙 KRAKEN callbacks ride their OWN namespace so a Kraken tap can never collide
+# with a Whale-Watch or Shark tap. Payload shape:
+#   ``kraken:toggle_hourly_outside_wallet:ADMIN`` — flip the 1H "run outside the
+#   wallet" switch for one account.
+KRAKEN_CALLBACK_PREFIX = "kraken:"
 
 
 def _fmt_pct(value: Any) -> str:
@@ -452,6 +458,64 @@ def _apply_wallet_action(
             f"{'live-fired' if cfg.whale_hourly_enabled else 'skipped (15m KXBTC15M only)'}.\n"
             f"{cfg.summary()}"
         )
+    if action == "kraken":
+        # 🐙 KRAKEN (rebranded Squid) — the manual-trade mirror ON/OFF. OFF by
+        # default. ``value`` is on/off (explicit) or absent (plain toggle).
+        want = str(value or "").strip().lower()
+        if want in {"on", "true", "1", "enable", "enabled", "arm", "armed"}:
+            cfg = store.set_kraken_enabled(account_key, True)
+            headline = "✅ KRAKEN MIRROR ARMED 🟢"
+        elif want in {"off", "false", "0", "disable", "disabled", "disarm"}:
+            cfg = store.set_kraken_enabled(account_key, False)
+            headline = "⏸️ KRAKEN MIRROR DISARMED 🔴"
+        else:
+            cfg = store.toggle_kraken_enabled(account_key)
+            headline = (
+                "✅ KRAKEN MIRROR ARMED 🟢"
+                if cfg.kraken_enabled
+                else "⏸️ KRAKEN MIRROR DISARMED 🔴"
+            )
+        return wallet_scope_text(
+            f"{headline}\n"
+            f"{account_key}: 🐙 Kraken {'ON' if cfg.kraken_enabled else 'OFF'} — "
+            f"${cfg.kraken_wager_floor_usd:.0f}-${cfg.kraken_wager_ceiling_usd:.0f} wagers, "
+            f"{_fmt_pct(cfg.kraken_alloc_pct)} slice.\n"
+            f"{cfg.summary()}"
+        )
+    if action == "kraken_alloc":
+        # 🐙 KRAKEN COPY % — the % of this wallet's bankroll to wager per Kraken play.
+        pct = _parse_pct(value)
+        if pct is None:
+            return f"❌ kraken_alloc: invalid percentage {value!r}"
+        cfg = store.set_kraken_alloc_pct(account_key, pct)
+        return wallet_scope_text(
+            f"✅ {account_key}: 🐙 Kraken copy wager → {_fmt_pct(pct)} of bankroll\n"
+            f"{cfg.summary()}"
+        )
+    if action == "kraken_bounds":
+        # 🐙 KRAKEN wager-bounds PRESETS. ``value`` is the preset key
+        # (conservative/standard/aggressive). Unknown presets are rejected, and
+        # ``set_kraken_wager_bounds`` re-validates floor <= ceiling before write.
+        key = str(value or "").strip().lower()
+        preset = KRAKEN_BOUNDS_PRESETS.get(key)
+        if preset is None:
+            choices = ", ".join(KRAKEN_BOUNDS_PRESETS)
+            return f"❌ Unknown Kraken bounds preset {value!r} (choose: {choices})"
+        floor, ceiling = preset
+        try:
+            cfg = store.set_kraken_wager_bounds(account_key, floor, ceiling)
+        except ValueError as exc:
+            return f"❌ {exc}"
+        label = {
+            "conservative": "CONSERVATIVE ($150–$300)",
+            "standard": "STANDARD ($150–$500)",
+            "aggressive": "AGGRESSIVE ($300–$500)",
+        }.get(key, key)
+        return wallet_scope_text(
+            f"✅ {account_key}: 🐙 Kraken bounds → {label}\n"
+            f"${cfg.kraken_wager_floor_usd:.0f}-${cfg.kraken_wager_ceiling_usd:.0f} per wager.\n"
+            f"{cfg.summary()}"
+        )
     if action == "rebuild":
         # 🚀 ONE-TAP 100% REBUILD MODE. Unlocks the vault AND opens the full base
         # unit so every Regular 50-60c Whale Call compounds the ENTIRE available
@@ -656,6 +720,50 @@ def callback_shark_account(callback_data: Any) -> str:
     return ""
 
 
+async def handle_kraken_callback(
+    callback_data: str,
+    user_id: Any,
+    username: Any = None,
+    chat_id: Any = None,
+) -> str:
+    """Handle a 🐙 Kraken button press (``kraken:<action>:<ACCOUNT>``).
+
+    Kept in its own namespace so a Kraken tap can never collide with a Whale or
+    Shark callback. Currently supports ``toggle_hourly_outside_wallet``.
+    """
+    if not str(callback_data or "").startswith(KRAKEN_CALLBACK_PREFIX):
+        return "❌ Invalid kraken callback data"
+    identity = rbac.classify_identity(user_id, username, chat_id)
+    blob = str(callback_data)[len(KRAKEN_CALLBACK_PREFIX):]
+    pieces = blob.split(":")
+    action = pieces[0].strip().lower() if pieces else ""
+    account_key = str(pieces[1] if len(pieces) > 1 else "").strip().upper()
+    if not account_key:
+        return "❌ Missing account"
+    denial = _deny(identity, account_key)
+    if denial:
+        logger.warning(
+            "kraken callback denied: user=%r action=%r account=%r",
+            user_id, action, account_key,
+        )
+        return denial
+
+    store = get_wallet_config_store()
+    if action == "toggle_hourly_outside_wallet":
+        cfg = store.toggle_kraken_hourly_outside_wallet(account_key)
+        state = "🟢 ON" if cfg.kraken_hourly_outside_wallet else "🔴 OFF"
+        note = (
+            "Hourly Kraken copies now size OUTSIDE the locked-reserve budget."
+            if cfg.kraken_hourly_outside_wallet
+            else "Hourly Kraken copies size inside the wallet budget."
+        )
+        return wallet_scope_text(
+            f"✅ {account_key}: 🐙 Kraken 1H 'run outside the wallet' → {state}\n{note}\n"
+            f"{cfg.summary()}"
+        )
+    return "❌ Unknown kraken action"
+
+
 async def handle_wallet_callback(
     callback_data: str,
     user_id: Any,
@@ -789,6 +897,7 @@ def callback_account(callback_data: Any) -> str:
 
 
 __all__ = [
+    "KRAKEN_CALLBACK_PREFIX",
     "SHARK_CALLBACK_PREFIX",
     "WALLET_CALLBACK_PREFIX",
     "account_balance",
@@ -798,6 +907,7 @@ __all__ = [
     "build_wallet_text",
     "callback_account",
     "callback_shark_account",
+    "handle_kraken_callback",
     "handle_shark_callback",
     "handle_wallet_callback",
     "set_wallet_field",

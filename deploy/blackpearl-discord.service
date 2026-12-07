@@ -1,0 +1,18 @@
+[Unit]
+Description=The Black Pearl Discord bot (isolated from the btc_edge execution loop)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/blackpearl
+EnvironmentFile=/opt/blackpearl/.env
+ExecStart=/opt/blackpearl/.venv/bin/python -m btc_edge.discord_bot
+Restart=always
+RestartSec=5
+StandardOutput=append:/var/log/blackpearl-discord.log
+StandardError=append:/var/log/blackpearl-discord.log
+
+[Install]
+WantedBy=multi-user.target

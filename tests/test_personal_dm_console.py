@@ -201,7 +201,7 @@ def test_keyboard_has_organised_rows_for_one_account(telegram):
     """
     kb = console.console_keyboard(PARTNER_ACCOUNT_KEY)
     rows = kb["inline_keyboard"]
-    assert len(rows) == 16
+    assert len(rows) == 19
     labels = [b["text"] for row in rows for b in row]
     for needle in (
         "Turn Whale Bot ON",
@@ -225,6 +225,7 @@ def test_keyboard_has_organised_rows_for_one_account(telegram):
         "Whale 1H Calls",
         "Sync Live Kalshi Balance",
         "View 3-Family Whale Grader",
+        "Kraken 1H Outside Wallet",
     ):
         assert any(needle in label for label in labels), needle
 
@@ -243,6 +244,7 @@ def test_every_callback_data_is_under_telegram_64_byte_limit(telegram):
                         console.CONSOLE_CALLBACK_PREFIX,
                         console.SHARK_CALLBACK_PREFIX,
                         console.SHARK_CTRL_PREFIX,
+                        console.KRAKEN_CALLBACK_PREFIX,
                         console.quartermaster_ui.QM_CALLBACK_PREFIX,
                     )
                 ), payload
@@ -252,15 +254,23 @@ def test_every_callback_data_is_under_telegram_64_byte_limit(telegram):
 def test_admin_gets_the_switch_view_row_and_partner_does_not(telegram):
     admin_kb = console.console_keyboard(ADMIN_ACCOUNT_KEY, switch_targets=("PARTNER",))
     # 15 settings rows + 1 ⚓ Quartermaster row (defaults OFF → master toggle only)
-    # + the 🚀 Switch View row.
+    # + the 🚀 Switch View row. The admin is the Kraken SOURCE, so the three 🐙
+    # Kraken COPY rows (copy bot / alloc % / 1H outside wallet) are NOT rendered.
     assert len(admin_kb["inline_keyboard"]) == 17
     admin_labels = [b["text"] for row in admin_kb["inline_keyboard"] for b in row]
     # The switch button shows a SHORT name ("🔀 Partner"), not the long
     # "🔀 Switch View: PARTNER" text.
     assert "🔀 Partner" in admin_labels
+    # No customer/partner Kraken copy controls leak onto the admin's own row.
+    assert not any("Kraken Copy Bot" in label for label in admin_labels)
+    assert not any("Kraken 1H Outside Wallet" in label for label in admin_labels)
 
     partner_kb = console.console_keyboard(PARTNER_ACCOUNT_KEY, switch_targets=("PARTNER",))
-    assert len(partner_kb["inline_keyboard"]) == 16
+    assert len(partner_kb["inline_keyboard"]) == 19
+    partner_labels = [b["text"] for row in partner_kb["inline_keyboard"] for b in row]
+    # Customer/partner accounts KEEP their Kraken copy controls.
+    assert any("Kraken Copy Bot" in label for label in partner_labels)
+    assert any("Kraken 1H Outside Wallet" in label for label in partner_labels)
 
 
 def test_full_console_message_contains_dashboard_and_guide(telegram):
@@ -934,3 +944,25 @@ def test_message_router_applies_plain_english_in_a_dm(telegram):
     assert _row(ADMIN_ACCOUNT_KEY).bot_enabled is False
     sends = telegram.payloads("sendMessage")
     assert any("bot OFF" in s["text"] for s in sends)
+
+
+def test_kraken_hourly_outside_wallet_toggle_persists_and_renders_once(telegram):
+    store = get_wallet_config_store()
+    cfg = store.get_or_create(PARTNER_ACCOUNT_KEY)
+    assert cfg.kraken_hourly_outside_wallet is False
+
+    toggled = store.toggle_kraken_hourly_outside_wallet(PARTNER_ACCOUNT_KEY)
+    assert toggled.kraken_hourly_outside_wallet is True
+
+    # Re-read from a fresh store bound to the same DB to prove persistence.
+    assert _row(PARTNER_ACCOUNT_KEY).kraken_hourly_outside_wallet is True
+
+    # Label updates in place + exactly ONE Kraken 1H-outside-wallet toggle renders
+    # on the customer/partner console (the admin is the SOURCE, so it renders none).
+    kb = console.console_keyboard(PARTNER_ACCOUNT_KEY)
+    cb = [b["callback_data"] for row in kb["inline_keyboard"] for b in row]
+    toggles = [d for d in cb if d.startswith(console.KRAKEN_CALLBACK_PREFIX)]
+    assert len(toggles) == 1
+    assert toggles[0] == "kraken:toggle_hourly_outside_wallet:PARTNER"
+    labels = [b["text"] for row in kb["inline_keyboard"] for b in row]
+    assert any("Kraken 1H Outside Wallet: 🟢 ON" in label for label in labels)

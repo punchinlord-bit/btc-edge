@@ -491,7 +491,20 @@ def health() -> JSONResponse:
 
     sup = get_tunnel_supervisor()
     tunnel = sup.snapshot() if sup is not None else {"up": None, "enabled": False}
-    return JSONResponse({"status": "ok", "tunnel": tunnel})
+    try:
+        from btc_edge.squid import get_squid_db_status
+
+        kraken_db = get_squid_db_status()
+    except Exception:  # noqa: BLE001 - Kraken is an optional add-on
+        kraken_db = "disabled"
+    # ``kraken_db`` is the user-facing key; ``squid_db`` is retained for
+    # backward-compatibility with any existing dashboard consumers.
+    return JSONResponse({
+        "status": "ok",
+        "tunnel": tunnel,
+        "kraken_db": kraken_db,
+        "squid_db": kraken_db,
+    })
 
 
 @app.get("/api/nightly-analysis", dependencies=[Depends(require_auth)])
@@ -550,6 +563,65 @@ async def whale_mode(request: Request) -> JSONResponse:
         pass
 
     return JSONResponse({"whale_mode": engine_state.whale_mode})
+
+
+@app.get("/api/admin/kraken-mode", dependencies=[Depends(require_auth)])
+async def get_kraken_mode() -> JSONResponse:
+    """Return the persisted Admin Kraken Mode flag + env-override status."""
+    from btc_edge.squid.kraken_mode import env_override_active, is_kraken_mode_enabled
+
+    return JSONResponse({
+        "kraken_mode_enabled": is_kraken_mode_enabled(),
+        "env_override": env_override_active(),
+    })
+
+
+@app.post("/api/admin/kraken-mode", dependencies=[Depends(require_auth)])
+async def set_kraken_mode(request: Request) -> JSONResponse:
+    """Toggle Admin Kraken Mode ON/OFF (persisted, atomic).
+
+    When OFF, SquidListener stops broadcasting to chat channels and stops
+    dispatching copy-trades to paid wallets + Trial Kraken users.
+    """
+    from btc_edge.squid.kraken_mode import set_kraken_mode
+
+    try:
+        payload = await request.json()
+    except Exception:  # noqa: BLE001
+        payload = {}
+    enabled = bool(payload.get("enabled", True))
+    set_kraken_mode(enabled)
+    return JSONResponse({"kraken_mode_enabled": enabled})
+
+
+@app.get("/api/admin/rough-seas", dependencies=[Depends(require_auth)])
+async def get_rough_seas() -> JSONResponse:
+    """Return the Rough-Seas (``ROUGH_SEAS``) volatility state + trigger summary."""
+    from btc_edge.squid.rough_seas import get_rough_seas_state
+
+    return JSONResponse(get_rough_seas_state())
+
+
+@app.post("/api/admin/rough-seas", dependencies=[Depends(require_auth)])
+async def set_rough_seas(request: Request) -> JSONResponse:
+    """Toggle Rough-Seas (``ROUGH_SEAS``) mode ON/OFF via the admin override.
+
+    ON forces the flag active (the paid-member pirate pause-warning fires,
+    deduped per episode); OFF forces it inactive. ``enabled: null`` clears the
+    override back to the autonomous detector. Distinct from the Kraken Mode
+    kill-switch (``/api/admin/kraken-mode``), which only gates broadcast/order
+    dispatch.
+    """
+    from btc_edge.squid.rough_seas import get_rough_seas_state, set_rough_seas_mode
+
+    try:
+        payload = await request.json()
+    except Exception:  # noqa: BLE001
+        payload = {}
+    enabled = payload.get("enabled")
+    enabled = None if enabled is None else bool(enabled)
+    set_rough_seas_mode(enabled)
+    return JSONResponse(get_rough_seas_state())
 
 
 @app.get("/api/brain", dependencies=[Depends(require_auth)])
@@ -1107,6 +1179,22 @@ def ops_page() -> HTMLResponse:
     )
 
 
+@app.get("/naval", response_class=HTMLResponse)
+def naval_radar() -> HTMLResponse:
+    """Black Pearl vs Royal Navy tactical radar (standalone full-screen view)."""
+    path = STATIC_DIR / "naval_battle_radar.html"
+    if not path.exists():
+        return HTMLResponse("<html><body><h1>Naval Radar</h1><p>Asset missing.</p></body></html>")
+    return HTMLResponse(
+        path.read_text(encoding="utf-8"),
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )
+
+
 @app.post("/api/assistant", dependencies=[Depends(require_auth)])
 async def assistant() -> JSONResponse:
     reply = await _assistant.explain(engine_state.snapshot())
@@ -1158,6 +1246,36 @@ def favicon() -> FileResponse:
     return FileResponse(icon)
 
 
+@app.websocket("/ws/telemetry")
+async def ws_telemetry(ws: WebSocket, key: str | None = None) -> None:
+    """Compact 15m microstructure telemetry stream for the naval radar.
+
+    Emits ``{type, strike, spot, yes, no}`` once per second from in-memory engine
+    state (never makes an outbound call). Auth mirrors the other admin surfaces:
+    when ``DASHBOARD_API_KEY`` is set, the ``?key=`` query must match it.
+    """
+    expected = os.getenv("DASHBOARD_API_KEY", "") or _settings.dashboard_api_key
+    if expected and key != expected:
+        await ws.close(code=1008)  # policy violation
+        return
+    await ws.accept()
+    try:
+        while True:
+            prob_up = engine_state.model_prob.get("kalshi")
+            payload: dict[str, Any] = {
+                "type": "telemetry",
+                "strike": engine_state.open_strike,
+                "spot": engine_state.btc_price or engine_state.spot_prices.get("kalshi"),
+            }
+            if prob_up is not None:
+                payload["yes"] = prob_up
+                payload["no"] = max(0.0, min(1.0, 1.0 - prob_up))
+            await ws.send_json(payload)
+            await asyncio.sleep(1.0)
+    except WebSocketDisconnect:
+        return
+
+
 @app.websocket("/ws/live")
 async def ws_live(ws: WebSocket, x_api_key: str | None = Header(default=None)) -> None:
     expected = os.getenv("DASHBOARD_API_KEY", "") or _settings.dashboard_api_key
@@ -1182,3 +1300,40 @@ def run(host: str = "0.0.0.0", port: int = 8000) -> None:
     import uvicorn
 
     uvicorn.run(app, host=host, port=port)
+
+
+# --- Public Trial Kraken (isolated self-serve copy-trading lane) -------------
+# Registered ONLY when the lane's master encryption key is configured, so a
+# missing key can never break the paid dashboard. The isolated store/router are
+# kept fully separate from paid wallet routing and permissions.
+def _trial_kraken_enabled() -> bool:
+    return bool(os.getenv("TRIAL_KRAKEN_MASTER_ENCRYPTION_KEY", "").strip())
+
+
+if _trial_kraken_enabled():
+    from btc_edge.trial_kraken.db import TrialKrakenStore
+    from btc_edge.trial_kraken.routes import (
+        create_trial_kraken_router,
+        trial_kraken_web_ui,
+    )
+
+    _tk_store = TrialKrakenStore(os.getenv("TRIAL_KRAKEN_DB", "data/trial_kraken.db"))
+
+    async def _tk_ensure_initialized() -> None:
+        if _tk_store._conn is None:  # type: ignore[attr-defined]
+            await _tk_store.init()
+
+    app.include_router(create_trial_kraken_router(_tk_store))
+    _tk_pages = trial_kraken_web_ui()
+    app.add_api_route("/trial-kraken/register", lambda: _tk_pages["register"], methods=["GET"])
+    app.add_api_route("/trial-kraken/login", lambda: _tk_pages["login"], methods=["GET"])
+    app.add_api_route("/trial-kraken/dashboard", lambda: _tk_pages["dashboard"], methods=["GET"])
+
+    @app.on_event("startup")
+    async def _trial_kraken_startup() -> None:
+        try:
+            await _tk_ensure_initialized()
+        except Exception as exc:  # noqa: BLE001 - trial lane must never break startup
+            import logging
+            logging.getLogger("trial_kraken").warning("trial kraken store init failed: %s", exc)
+

@@ -85,6 +85,17 @@ def test_ioc_completely_unfilled_exhausts_attempts():
     assert all(c["order_type"] == "ioc" for c in client.calls)
 
 
+def test_ioc_unfilled_reports_unfilled_not_acknowledged():
+    # A 0-filled IOC must surface an EXPLICIT "unfilled" — never a misleading
+    # "partially_filled" / "placed" / "acknowledged" that reads as if a wager
+    # was actually entered.
+    client = _FakeIOC([_fill(0, 10), _fill(0, 10), _fill(0, 10)])
+    result = _run(client, max_attempts=3)
+    assert result["filled_count"] == 0
+    assert result["order"]["status"] == "unfilled"
+    assert result["order"]["status"] not in ("partially_filled", "placed", "acknowledged")
+
+
 def test_ioc_expiry_cutoff_guard_blocks_reentry():
     # Contract has ~10s left (< 35s cutoff) -> abort immediately, zero attempts.
     client = _FakeIOC([])

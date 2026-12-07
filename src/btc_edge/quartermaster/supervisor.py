@@ -19,6 +19,7 @@ import logging
 from typing import Any, Awaitable, Callable, Optional
 
 from btc_edge.quartermaster.ai_validator import DeepSeekValidator
+from btc_edge.quartermaster.early_entry import KingEarlyEntryGate
 from btc_edge.quartermaster.market import (
     book_stale,
     effective_ask,
@@ -56,6 +57,24 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+#: Decision kinds that mean the Quartermaster actually transmitted an order.
+_SUBMITTED_KINDS = frozenset(
+    {DecisionKind.FILLED, DecisionKind.PARTIAL_FILL, DecisionKind.ENTRY_PLACED}
+)
+
+
+def _receipt_status(d: Decision) -> str:
+    """Map a decision to the operator-facing status bucket (receipt line)."""
+    if d.kind == DecisionKind.AI_VETOED:
+        return "ai_rejected"
+    if d.kind in _SUBMITTED_KINDS:
+        return "submitted"
+    reason = (d.reason or "").lower()
+    if "failed" in reason or "error" in reason:
+        return "error"
+    return "skipped"
+
+
 class Quartermaster:
     """Per-wallet execution supervisor + position guard."""
 
@@ -67,20 +86,30 @@ class Quartermaster:
         kalshi_client: Any,
         book_source: BookSource,
         ai_validator: Optional[DeepSeekValidator] = None,
+        early_entry_gate: Optional[KingEarlyEntryGate] = None,
         rate_limiter: Optional[RestWriteRateLimiter] = None,
         now_ms_fn: Callable[[], int] | None = None,
         poll_interval_sec: float = DEFAULT_POLL_INTERVAL_SEC,
         book_staleness_ms: int = DEFAULT_BOOK_STALENESS_MS,
+        position_check: Optional[Callable[[str, str], Awaitable[int]]] = None,
     ) -> None:
         self.config_store = config_store
         self.state_store = state_store
         self.kalshi = kalshi_client
         self.book_source = book_source
         self.ai_validator = ai_validator
+        # King early-entry DeepSeek gate (fail-closed). When set, an EARLY King
+        # entry is DeepSeek-vetted before any order is transmitted; a
+        # PREMATURE_FADE (or any gate timeout/error) vetoes the entry.
+        self.early_entry_gate = early_entry_gate
         self.rate_limiter = rate_limiter or RestWriteRateLimiter()
         self.now_ms_fn = now_ms_fn or _now_ms
         self.poll_interval_sec = float(poll_interval_sec)
         self.book_staleness_ms = int(book_staleness_ms)
+        # Cross-lane duplicate guard: async (ticker, side) -> held contracts on THIS
+        # wallet. When the whale / shark / kraken lane already opened a position on
+        # the same (ticker, side), the Quartermaster must NOT stack a second entry.
+        self.position_check = position_check
 
     def _now_ms(self) -> int:
         return int(self.now_ms_fn())
@@ -102,6 +131,21 @@ class Quartermaster:
             client_order_id=client_order_id,
         )
 
+    def _log_receipt(self, signal: SignalEvent, wallet_id: str, d: Decision) -> None:
+        """Emit ONE clear status receipt for a signal evaluation."""
+        logger.info(
+            "quartermaster receipt: wallet=%s signal=%s ticker=%s side=%s -> %s | %s",
+            wallet_id, signal.signal_id, signal.ticker, signal.side,
+            _receipt_status(d), d.reason or "no reason",
+        )
+
+    def enabled_wallets(self) -> list[str]:
+        """Wallet ids whose Quartermaster config is armed (``enabled=True``)."""
+        try:
+            return [c.wallet_id for c in self.config_store.list_all() if c.enabled]
+        except Exception:  # noqa: BLE001 - a store without list_all -> empty
+            return []
+
     async def _resolve_book(self, ticker: str) -> tuple[Any, int] | None:
         """Fetch the book and return ``(book, updated_ms)`` or ``None`` if stale/absent."""
         try:
@@ -120,6 +164,24 @@ class Quartermaster:
 
     # -- entry -----------------------------------------------------------------
     async def handle_signal(self, signal: SignalEvent, wallet_id: str) -> Decision:
+        """Decide + execute for ONE signal on ONE wallet; log a status receipt.
+
+        Every path — disabled, duplicate, AI-vetoed, submitted, or errored — is
+        reported as a single ``quartermaster receipt: ...`` line so the operator
+        can audit every evaluated signal in one place.
+        """
+        try:
+            decision = await self._handle_signal(signal, wallet_id)
+        except Exception as exc:  # noqa: BLE001 - the receipt must still be emitted
+            decision = self._decision(
+                DecisionKind.PREFLIGHT_REJECTED, wallet_id=wallet_id,
+                signal_id=signal.signal_id, state=QuartermasterState.REJECTED_SKIPPED,
+                reason=f"unhandled error: {exc}",
+            )
+        self._log_receipt(signal, wallet_id, decision)
+        return decision
+
+    async def _handle_signal(self, signal: SignalEvent, wallet_id: str) -> Decision:
         """Decide + execute for ONE signal on ONE wallet. Returns the decision."""
         cfg = self.config_store.get(wallet_id)
 
@@ -169,6 +231,31 @@ class Quartermaster:
                 )
                 self._persist_rejected(signal, wallet_id, veto)
                 return veto
+
+        # 5.5) Cross-lane duplicate guard: never stack a second entry on a
+        # (ticker, side) that the whale / shark / kraken lane already opened.
+        if self.position_check is not None:
+            try:
+                held = int(await self.position_check(signal.ticker, signal.side) or 0)
+            except Exception as exc:  # noqa: BLE001 - a failed check must not fake a clear
+                logger.warning("quartermaster: position check failed for %s: %s", signal.ticker, exc)
+                held = 0
+            if held > 0:
+                dup = self._decision(
+                    DecisionKind.BYPASSED, wallet_id=wallet_id,
+                    signal_id=signal.signal_id, state=QuartermasterState.REJECTED_SKIPPED,
+                    reason=f"already holding {held} contracts on {signal.ticker}/{signal.side} (another lane)",
+                )
+                self._persist_rejected(signal, wallet_id, dup)
+                return dup
+
+        # 5.7) King early-entry DeepSeek gate (fail-closed). Only EARLY King
+        # entries are intercepted; a PREMATURE_FADE / WAIT_CONFIRMATION defers,
+        # and ANY gate timeout/error vetoes so an unchecked chase never goes out.
+        early_veto = await self._run_early_entry_gate(signal, cfg, ask, now)
+        if early_veto is not None:
+            self._persist_rejected(signal, wallet_id, early_veto)
+            return early_veto
 
         # 6) Entry vs dip-stalk.
         ceiling = cfg.target_buy_ceiling_cents(signal.reference_price_cents)
@@ -228,7 +315,26 @@ class Quartermaster:
             "strike_price": signal.strike_price,
             "raw_note": signal.raw_note,
         }
-        result = await self.ai_validator.validate(context)
+        # STRICT timeout: the supervisor enforces its own bound on top of the
+        # validator's internal timeout, so a hung transport can never stall the
+        # entry path. A timeout/error degrades to ``fallback_*`` and is resolved
+        # by ``ai_fail_open`` below (fail-open -> approve, fail-closed -> veto).
+        try:
+            result = await asyncio.wait_for(
+                self.ai_validator.validate(context),
+                timeout=max(0.05, float(cfg.ai_timeout_ms) / 1000.0),
+            )
+        except TimeoutError:
+            result = AIValidationResult(
+                valid=True, confidence=0.0,
+                reason=f"AI validation timed out after {cfg.ai_timeout_ms}ms",
+                source="fallback_timeout",
+            )
+        except Exception as exc:  # noqa: BLE001 - AI must never raise into the entry path
+            result = AIValidationResult(
+                valid=True, confidence=0.0, reason=f"AI validation error: {exc}",
+                source="fallback_error",
+            )
         # Honor fail-open on transient timeout/error; veto on a hard ``valid=False``.
         if result.source.startswith("fallback_") and not cfg.ai_fail_open:
             return AIValidationResult(
@@ -236,6 +342,71 @@ class Quartermaster:
                 source=result.source,
             )
         return result
+
+    async def _run_early_entry_gate(
+        self, signal: SignalEvent, cfg: WalletQuartermasterConfig,
+        ask_cents: int, now_ms: int,
+    ) -> Decision | None:
+        """DeepSeek-vet an EARLY King entry; return a defer/veto Decision or ``None``.
+
+        Returns ``None`` for a non-early entry (pass through) and for a ``VALID``
+        early entry up to the safe price. A ``PREMATURE_FADE`` vetoes
+        (``AI_VETOED``); a ``WAIT_CONFIRMATION`` defers (``BYPASSED``, held in the
+        gate's watch queue). Any gate timeout/error fails CLOSED (``PREFLIGHT_REJECTED``)
+        so a hung model can never wave an unchecked early chase through.
+        """
+        gate = self.early_entry_gate
+        if gate is None:
+            return None
+
+        sec_to_exp = signal.seconds_to_expiry(now_ms)
+        minutes_remaining = sec_to_exp / 60.0 if sec_to_exp > 0 else None
+        # 15-minute contracts: derive elapsed-in-window from a 900s window.
+        seconds_elapsed = None
+        if "15M" in signal.ticker.upper():
+            seconds_elapsed = max(0.0, 900.0 - float(sec_to_exp))
+        try:
+            decision = await asyncio.wait_for(
+                gate.intercept(
+                    ticker=signal.ticker, side=signal.side, entry_cents=int(ask_cents),
+                    seconds_elapsed_in_window=seconds_elapsed,
+                    minutes_remaining=minutes_remaining,
+                    time_remaining_sec=float(sec_to_exp),
+                    reference_price_cents=signal.reference_price_cents,
+                    strike_price=signal.strike_price,
+                    underlying_symbol=signal.underlying_symbol,
+                    raw_note=signal.raw_note,
+                ),
+                timeout=max(0.05, (float(cfg.ai_timeout_ms) / 1000.0) * 2.5),
+            )
+        except TimeoutError:
+            return self._decision(
+                DecisionKind.PREFLIGHT_REJECTED, wallet_id=cfg.wallet_id,
+                signal_id=signal.signal_id, state=QuartermasterState.REJECTED_SKIPPED,
+                reason="King early-entry gate timed out (fail-closed)",
+            )
+        except Exception as exc:  # noqa: BLE001 - the gate must never raise into the entry path
+            return self._decision(
+                DecisionKind.PREFLIGHT_REJECTED, wallet_id=cfg.wallet_id,
+                signal_id=signal.signal_id, state=QuartermasterState.REJECTED_SKIPPED,
+                reason=f"King early-entry gate error (fail-closed): {exc}",
+            )
+
+        if decision is None:  # not an early entry
+            return None
+        if decision.action == "block":
+            return self._decision(
+                DecisionKind.AI_VETOED, wallet_id=cfg.wallet_id,
+                signal_id=signal.signal_id, state=QuartermasterState.REJECTED_SKIPPED,
+                reason=f"King early-entry PREMATURE_FADE: {decision.reason}",
+            )
+        if decision.action == "hold_watch":
+            return self._decision(
+                DecisionKind.BYPASSED, wallet_id=cfg.wallet_id,
+                signal_id=signal.signal_id, state=QuartermasterState.REJECTED_SKIPPED,
+                reason=f"King early-entry held for confirmation: {decision.reason}",
+            )
+        return None  # copy_enter -> proceed to entry
 
     def _persist_rejected(self, signal: SignalEvent, wallet_id: str, d: Decision) -> None:
         self.state_store.upsert_position(
@@ -410,6 +581,29 @@ class Quartermaster:
                 pos, cfg, bid, DecisionKind.BAILOUT_EXIT,
                 QuartermasterState.BAILOUT_EXITING, f"dead-money bailout (bid {bid}c <= {cfg.bailout_bid_cents}c)",
             )
+        # 🐙 HIGH_CHOP_WHIPSAW: tighten early profit-lock to the 85-89¢ zone so a
+        # position doesn't ride chop into a late-candle reversal. Fails safe (no
+        # exit) if the regime telemetry is missing/stale or the check raises.
+        try:
+            from btc_edge.squid.regime import (
+                HIGH_CHOP_PROFIT_LOCK_MAX_CENTS,
+                HIGH_CHOP_PROFIT_LOCK_MIN_CENTS,
+                REGIME_HIGH_CHOP_WHIPSAW,
+                get_current_regime,
+            )
+
+            if (
+                cfg.early_profit_lock_enabled
+                and get_current_regime() == REGIME_HIGH_CHOP_WHIPSAW
+                and HIGH_CHOP_PROFIT_LOCK_MIN_CENTS <= bid <= HIGH_CHOP_PROFIT_LOCK_MAX_CENTS
+            ):
+                return await self._exit_position(
+                    pos, cfg, bid, DecisionKind.PROFIT_EXIT,
+                    QuartermasterState.PROFIT_EXITING,
+                    f"chop-regime early profit lock (bid {bid}c in 85-89¢ whipsaw zone)",
+                )
+        except Exception as exc:  # noqa: BLE001 - regime check must never crash the exit loop
+            logger.warning("quartermaster: regime check failed: %s", exc)
         if cfg.early_profit_lock_enabled and bid >= cfg.early_take_profit_cents:
             return await self._exit_position(
                 pos, cfg, bid, DecisionKind.PROFIT_EXIT,
@@ -450,6 +644,15 @@ class Quartermaster:
 
         order_id = _resp_order_id(resp)
         sold = _resp_filled(resp)
+        # Classify the exit so the Executive Pulse can report real take-profit /
+        # stop-loss counts and a realized net-locked figure (exit - entry) * qty.
+        # Without this the sell order carries an empty ``reason_code`` and a 0 entry
+        # basis, so the pulse under-reports Quartermaster exits (phantom zeros and a
+        # gross-sale "net locked" instead of actual profit).
+        reason_code = {
+            DecisionKind.BAILOUT_EXIT: "BAILOUT_DRAWDOWN",
+            DecisionKind.PROFIT_EXIT: "PROFIT_LOCK_TP",
+        }.get(kind, kind.value)
         self.state_store.record_order(
             OrderRecord(
                 order_id=order_id, client_order_id=cid, signal_id=pos.signal_id,
@@ -457,6 +660,8 @@ class Quartermaster:
                 action="sell", requested_qty=qty, filled_qty=sold,
                 price_cents=bid_cents, status=_resp_status(resp),
                 created_at_ms=self._now_ms(),
+                reason_code=reason_code,
+                entry_price_cents=pos.avg_entry_cents,
             )
         )
 

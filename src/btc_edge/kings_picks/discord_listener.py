@@ -314,6 +314,17 @@ class DiscordKingsListener:
     ) -> None:
         self.config = config
         self.executor = executor
+        # ⚓ Quartermaster lane (optional, wired by run_engine). ``None`` by default so
+        # the bridge stays hermetic for tests; the engine injects a real supervisor +
+        # a KingsSignal -> SignalEvent adapter. Its own guardrails (disabled toggles,
+        # cross-lane position check, idempotency) prevent double-ordering.
+        self.quartermaster: Any = None
+        self._qm_adapter: Any = None
+        #: Wallet ids the King's-pick intake feeds the Quartermaster for. Defaults
+        #: to [] (no wallets) so the lane can never fire until run_engine arms it
+        #: explicitly — and it only ever routes the wallet(s) whose Kalshi client the
+        #: supervisor actually holds (single-client design -> ADMIN only by default).
+        self._qm_wallets: list[str] = []
         self.logger = logger or WhaleAlphaLogger()
         from btc_edge.kings_picks.grader import KingsPicksGrader
 
@@ -1113,6 +1124,28 @@ class DiscordKingsListener:
         except Exception as exc:  # noqa: BLE001
             logger.debug("kings watermark prime failed: %s", exc)
 
+    async def _run_quartermaster_lane(self, signal: KingsSignal, ticker: str) -> None:
+        """Feed ONE King's pick through the Quartermaster for every armed wallet.
+
+        Fault-isolated: a Quartermaster error must never break the whale call. The
+        supervisor's own guardrails (master/sub-toggle disabled checks, cross-lane
+        position check, deterministic idempotency key, AI timeout) guarantee it
+        never stacks a duplicate order alongside the whale/shark/kraken lanes.
+        """
+        qm = self.quartermaster
+        adapter = self._qm_adapter
+        if qm is None or adapter is None:
+            return
+        # Only wallets explicitly armed for the intake (never auto-derived from the
+        # shared Sentinel config, which would stack orders on the whale lane).
+        wallets = list(self._qm_wallets or [])
+        for wallet_id in wallets:
+            try:
+                event = adapter(signal, ticker)
+                await qm.handle_signal(event, wallet_id)
+            except Exception as exc:  # noqa: BLE001 - one wallet must not kill the rest
+                logger.warning("quartermaster lane: %s failed: %s", wallet_id, exc)
+
     async def handle_message(self, msg: dict[str, Any]) -> None:
         """Parse + enrich + log + alert (+ execute when active) one message."""
         text = self._extract_text(msg)
@@ -1332,6 +1365,16 @@ class DiscordKingsListener:
                     )
                 except Exception as exc:  # noqa: BLE001 - notices are best-effort
                     logger.warning("kings listener: personal wager notices failed: %s", exc)
+
+                # ⚓ Quartermaster lane: evaluate the SAME pick for every armed
+                # wallet AFTER the whale lane, fault-isolated. Its guardrails
+                # (disabled toggles + cross-lane position check + idempotency)
+                # prevent it from stacking a duplicate order.
+                if self.quartermaster is not None:
+                    try:
+                        await self._run_quartermaster_lane(signal, display_ticker)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("kings listener: quartermaster lane failed: %s", exc)
             self.logger.log_signal(
                 signal, outcome.get("status"),
                 order_id=outcome.get("order_id"), filled=outcome.get("filled", 0),

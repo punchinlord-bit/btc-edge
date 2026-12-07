@@ -111,10 +111,67 @@ def test_check_settlement_advancing_fresh_is_none(tmp_path):
 def test_whale_shark_stats_is_read_only(tmp_path):
     db = str(tmp_path / "ws.db")
     con = sqlite3.connect(db)
-    con.execute("CREATE TABLE whale_shark_fills (id INTEGER PRIMARY KEY)")
+    con.execute("""CREATE TABLE whale_shark_fills (
+        id INTEGER PRIMARY KEY, ts REAL, ticker TEXT, asset TEXT, venue TEXT,
+        side TEXT, contracts INTEGER, entry_price_cents INTEGER, fee_cents INTEGER,
+        is_paper INTEGER, edge_name TEXT, order_id TEXT, pnl_cents INTEGER,
+        settlement_status TEXT)""")
     for i in range(3):
-        con.execute("INSERT INTO whale_shark_fills (id) VALUES (?)", (i,))
+        con.execute(
+            "INSERT INTO whale_shark_fills (ts,ticker,asset,venue,side,contracts,"
+            "entry_price_cents,fee_cents,is_paper,edge_name,order_id,pnl_cents,settlement_status) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (float(i), "T", "BTC", "kalshi", "yes", 1, 50, 1, 1, "e", "o", 0, "OPEN"),
+        )
     con.commit()
     con.close()
     sup = AutonomousSupervisor(whale_db=db)
     assert sup.whale_shark_stats()["fills"] == 3
+
+
+def test_quartermaster_stats_computes_real_numbers(tmp_path):
+    from btc_edge.quartermaster.models import OrderRecord, PositionRecord, QuartermasterState
+    from btc_edge.quartermaster.stores import QuartermasterStateStore
+
+    db = str(tmp_path / "qm.db")
+    store = QuartermasterStateStore(db)
+    # Profit-lock: entry 50c -> exit 90c x10 = +$4.00.
+    store.record_order(OrderRecord(
+        client_order_id="o1", signal_id="s1", wallet_id="ADMIN", ticker="T1",
+        side="yes", action="sell", requested_qty=10, filled_qty=10,
+        price_cents=90, status="executed", reason_code="PROFIT_LOCK_TP",
+        entry_price_cents=50, created_at_ms=1,
+    ))
+    # Bailout (stop-loss): entry 50c -> exit 20c x5 = -$1.50.
+    store.record_order(OrderRecord(
+        client_order_id="o2", signal_id="s2", wallet_id="ADMIN", ticker="T2",
+        side="no", action="sell", requested_qty=5, filled_qty=5,
+        price_cents=20, status="executed", reason_code="BAILOUT_DRAWDOWN",
+        entry_price_cents=50, created_at_ms=2,
+    ))
+    # Endgame sweep also counts as a stop-loss (loss-cut, not a win).
+    store.record_order(OrderRecord(
+        client_order_id="o3", signal_id="s3", wallet_id="ADMIN", ticker="T3",
+        side="yes", action="sell", requested_qty=1, filled_qty=1,
+        price_cents=30, status="executed", reason_code="ENDGAME_COINFLIP_SWEEP",
+        entry_price_cents=60, created_at_ms=3,
+    ))
+    for sid, ticker, s in (("s1", "T1", "yes"), ("s2", "T2", "no"), ("s3", "T3", "yes")):
+        store.upsert_position(PositionRecord(
+            signal_id=sid, wallet_id="ADMIN", ticker=ticker, side=s,
+            state=QuartermasterState.SETTLED, filled_qty=0,
+        ))
+    store.close()
+
+    sup = AutonomousSupervisor(qm_db=db)
+    stats = sup.quartermaster_stats()
+    assert stats["positions"] == 3
+    assert stats["take_profit"] == 1
+    assert stats["stop_loss"] == 2
+    # net locked = +400 - 150 - 30 = +220 cents = $2.20
+    assert stats["net_locked"] == 2.2
+
+    text = build_pulse(quartermaster=stats)
+    assert "take-profit: 1" in text
+    assert "stop-loss: 2" in text
+    assert "$+2.20" in text

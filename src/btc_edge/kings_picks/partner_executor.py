@@ -500,7 +500,7 @@ class PartnerExecutor:
                     pass
 
         outcome = {
-            "status": "filled" if filled > 0 else "acknowledged",
+            "status": "filled" if filled > 0 else "unfilled",
             "order_id": order_id,
             "filled_contracts": filled,
             "contracts": plan["contracts"],

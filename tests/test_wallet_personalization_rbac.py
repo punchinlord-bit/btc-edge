@@ -110,7 +110,9 @@ def test_locked_bankroll_math(db_path):
 def test_high_water_floor_holds_when_balance_decays(db_path):
     store = WalletConfigStore(db_path)
     store.update(ADMIN_ACCOUNT_KEY, locked_reserve_pct=0.40)
-    store.record_high_water(ADMIN_ACCOUNT_KEY, 100_000)
+    # Seed the peak explicitly (admin reset) — a single record_high_water no
+    # longer promotes immediately (it needs HWM_CONFIRM_READS confirmed reads).
+    store.admin_reset_high_water(ADMIN_ACCOUNT_KEY, 100_000, "test seed")
     sizing = store.compute_sizing(ADMIN_ACCOUNT_KEY, 70_000)
     # Reserve is 40% of the $1000 peak, not the $700 current balance.
     assert sizing.locked_reserve_cents == 40_000
@@ -129,7 +131,7 @@ def test_stranded_wallet_reanchors_floor(db_path):
     """
     store = WalletConfigStore(db_path)
     store.update(ADMIN_ACCOUNT_KEY, locked_reserve_pct=0.25)
-    store.record_high_water(ADMIN_ACCOUNT_KEY, 4_449)  # stale $44.49 peak
+    store.admin_reset_high_water(ADMIN_ACCOUNT_KEY, 4_449, "test seed")  # $44.49 peak
     sizing = store.compute_sizing(ADMIN_ACCOUNT_KEY, 1_110)  # current $11.10
     assert sizing.tradable_cents > 0, sizing
     # Floor re-anchored to 25% of the CURRENT balance, not the stale peak.

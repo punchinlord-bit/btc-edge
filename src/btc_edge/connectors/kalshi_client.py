@@ -2371,7 +2371,13 @@ class KalshiClient:
             filled_total,
             remaining=remaining,
             avg_price=avg_price,
-            status="filled" if filled_total > 0 and remaining <= 0 else "partially_filled",
+            status=(
+                "filled"
+                if filled_total > 0 and remaining <= 0
+                else "partially_filled"
+                if filled_total > 0
+                else "unfilled"
+            ),
         )
 
     @staticmethod

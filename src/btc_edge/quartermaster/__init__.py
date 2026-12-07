@@ -8,6 +8,13 @@ validity vetting, dead-money bailout, and early profit lock.
 Nothing here is placeholder. Each module is complete and unit-tested.
 """
 
+from btc_edge.quartermaster.early_entry import (
+    EarlyEntryDecision,
+    EarlyEntryVerdict,
+    KingEarlyEntryGate,
+    build_gate_from_env,
+    is_early_king_entry,
+)
 from btc_edge.quartermaster.models import (
     AIValidationResult,
     Decision,
@@ -28,6 +35,9 @@ __all__ = [
     "AIValidationResult",
     "Decision",
     "DecisionKind",
+    "EarlyEntryDecision",
+    "EarlyEntryVerdict",
+    "KingEarlyEntryGate",
     "OrderRecord",
     "PositionRecord",
     "Quartermaster",
@@ -36,4 +46,6 @@ __all__ = [
     "QuartermasterStateStore",
     "SignalEvent",
     "WalletQuartermasterConfig",
+    "build_gate_from_env",
+    "is_early_king_entry",
 ]

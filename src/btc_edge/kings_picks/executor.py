@@ -617,7 +617,16 @@ class KalshiExecutor:
         elif plan["filled"]:
             plan["status"] = "executed"
         else:
-            plan["status"] = "placed"
+            # Nothing filled. Surface the EXPLICIT exchange status ("unfilled" /
+            # "resting") instead of a misleading "placed" — "placed" must never mean
+            # "acknowledged but no wager actually entered". An unfilled IOC is an
+            # explicit "unfilled", not a phantom placement.
+            resp_status = (
+                str((resp.get("order") or {}).get("status") or "").lower()
+                if isinstance(resp, dict)
+                else ""
+            )
+            plan["status"] = resp_status or "unfilled"
         # NON-BLOCKING GROUP UPDATE on any unfilled remainder (partial fill or a
         # full miss). Fire-and-forget: the LLM generation + Telegram send run in a
         # detached task with a hard timeout, so they can never add latency to the

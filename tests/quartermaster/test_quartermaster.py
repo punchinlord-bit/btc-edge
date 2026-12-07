@@ -101,7 +101,7 @@ class _StaticAI:
         return self._result
 
 
-def _make_qm(tmp_path, *, kalshi=None, book_source=None, ai=None, limiter=None, now_ms_fn=None):
+def _make_qm(tmp_path, *, kalshi=None, book_source=None, ai=None, limiter=None, now_ms_fn=None, position_check=None):
     cfg_store = QuartermasterConfigStore(tmp_path / "qm.db")
     state_store = QuartermasterStateStore(tmp_path / "qm.db")
     qm = Quartermaster(
@@ -114,6 +114,7 @@ def _make_qm(tmp_path, *, kalshi=None, book_source=None, ai=None, limiter=None, 
         now_ms_fn=now_ms_fn,
         poll_interval_sec=0.01,
         book_staleness_ms=3000,
+        position_check=position_check,
     )
     return qm, cfg_store, state_store
 
@@ -421,6 +422,154 @@ def test_rate_limiter_blocks_excessive_writes(tmp_path):
     assert limiter.allow_write("W") is True
     # min_interval_sec=1.0 -> immediate second write is blocked.
     assert limiter.allow_write("W") is False
+
+
+# ---------------------------------------------------------------------------
+# King's-pick intake guardrails
+# ---------------------------------------------------------------------------
+class _HangingAI:
+    """An AI validator that never resolves (to exercise the supervisor timeout)."""
+
+    async def validate(self, context: dict[str, Any]) -> Any:
+        await asyncio.sleep(10.0)
+        return AIValidationResult(valid=True, source="deepseek")
+
+
+class _CountingAI:
+    def __init__(self, result: Any) -> None:
+        self._result = result
+        self.calls = 0
+
+    async def validate(self, context: dict[str, Any]) -> Any:
+        self.calls += 1
+        return self._result
+
+
+async def test_disabled_master_exits_cleanly(tmp_path):
+    # Master ``enabled=False`` -> BYPASSED with no order, no AI, no book.
+    kalshi = _FakeKalshi()
+    qm, cfg_store, _state = _make_qm(tmp_path, kalshi=kalshi, now_ms_fn=lambda: 1000)
+    cfg_store.upsert(WalletQuartermasterConfig(
+        wallet_id="W", enabled=False, dip_stalking_enabled=True,
+        ai_validation_enabled=True,
+    ))
+    d = await qm.handle_signal(_signal(), "W")
+    assert d.kind == DecisionKind.BYPASSED
+    assert "disabled" in d.reason
+    assert kalshi.orders == []
+
+
+async def test_dip_stalking_disabled_rejects_above_ceiling(tmp_path):
+    # dip_stalking_enabled=False and ask > ceiling -> clean reject, no order.
+    kalshi = _FakeKalshi()
+    book_src = _BookSource([_BookFrame(_Book(0.43, 0.44), 1000)])
+    qm, cfg_store, _state = _make_qm(
+        tmp_path, kalshi=kalshi, book_source=book_src, now_ms_fn=lambda: 1000,
+    )
+    cfg_store.upsert(WalletQuartermasterConfig(
+        wallet_id="W", enabled=True, dip_stalking_enabled=False,
+        max_slippage_cents=0, max_contracts_per_signal=5,
+    ))
+    # reference 30 -> ceiling 30; ask 44 > 30 and dip-stalking off -> reject.
+    d = await qm.handle_signal(_signal(reference_price_cents=30), "W")
+    assert d.kind == DecisionKind.PREFLIGHT_REJECTED
+    assert "dip-stalking off" in d.reason
+    assert kalshi.orders == []
+
+
+async def test_ai_validation_disabled_skips_ai(tmp_path):
+    from btc_edge.quartermaster.models import AIValidationResult
+
+    ai = _CountingAI(AIValidationResult(valid=False, confidence=0.0, reason="veto", source="deepseek"))
+    kalshi = _FakeKalshi()
+    book_src = _BookSource([_BookFrame(_Book(0.43, 0.44), 1000)])
+    qm, cfg_store, _state = _make_qm(
+        tmp_path, kalshi=kalshi, book_source=book_src, ai=ai, now_ms_fn=lambda: 1000,
+    )
+    cfg_store.upsert(WalletQuartermasterConfig(
+        wallet_id="W", enabled=True, ai_validation_enabled=False,
+        max_slippage_cents=0, max_contracts_per_signal=5,
+    ))
+    d = await qm.handle_signal(_signal(reference_price_cents=50), "W")
+    assert d.kind == DecisionKind.FILLED       # AI gate skipped entirely
+    assert ai.calls == 0
+    assert kalshi.orders
+
+
+async def test_cross_lane_position_check_suppresses_duplicate(tmp_path):
+    # A whale/shark/kraken lane already holds 5 contracts -> the Quartermaster
+    # must NOT stack a second entry (BYPASSED, no order).
+    kalshi = _FakeKalshi()
+    book_src = _BookSource([_BookFrame(_Book(0.43, 0.44), 1000)])
+
+    async def position_check(ticker: str, side: str) -> int:
+        return 5
+
+    qm, cfg_store, _state = _make_qm(
+        tmp_path, kalshi=kalshi, book_source=book_src, now_ms_fn=lambda: 1000,
+        position_check=position_check,
+    )
+    cfg_store.upsert(WalletQuartermasterConfig(
+        wallet_id="W", enabled=True, max_slippage_cents=0, max_contracts_per_signal=5,
+    ))
+    d = await qm.handle_signal(_signal(reference_price_cents=50), "W")
+    assert d.kind == DecisionKind.BYPASSED
+    assert "already holding" in d.reason
+    assert kalshi.orders == []
+
+
+async def test_cross_lane_position_check_clear_allows_entry(tmp_path):
+    # No existing position -> the entry proceeds normally.
+    kalshi = _FakeKalshi()
+    book_src = _BookSource([_BookFrame(_Book(0.43, 0.44), 1000)])
+
+    async def position_check(ticker: str, side: str) -> int:
+        return 0
+
+    qm, cfg_store, _state = _make_qm(
+        tmp_path, kalshi=kalshi, book_source=book_src, now_ms_fn=lambda: 1000,
+        position_check=position_check,
+    )
+    cfg_store.upsert(WalletQuartermasterConfig(
+        wallet_id="W", enabled=True, max_slippage_cents=0, max_contracts_per_signal=5,
+    ))
+    d = await qm.handle_signal(_signal(reference_price_cents=50), "W")
+    assert d.kind == DecisionKind.FILLED
+    assert kalshi.orders
+
+
+async def test_ai_timeout_fail_open(tmp_path):
+    # A hung AI validator -> supervisor wait_for times out -> fail-open (entry).
+    ai = _HangingAI()
+    kalshi = _FakeKalshi()
+    book_src = _BookSource([_BookFrame(_Book(0.43, 0.44), 1000)])
+    qm, cfg_store, _state = _make_qm(
+        tmp_path, kalshi=kalshi, book_source=book_src, ai=ai, now_ms_fn=lambda: 1000,
+    )
+    cfg_store.upsert(WalletQuartermasterConfig(
+        wallet_id="W", enabled=True, ai_validation_enabled=True, ai_fail_open=True,
+        ai_timeout_ms=50, max_slippage_cents=0, max_contracts_per_signal=5,
+    ))
+    d = await qm.handle_signal(_signal(reference_price_cents=50), "W")
+    assert d.kind == DecisionKind.FILLED
+    assert kalshi.orders
+
+
+async def test_ai_timeout_fail_closed(tmp_path):
+    # A hung AI validator -> timeout -> fail-closed (veto, no order).
+    ai = _HangingAI()
+    kalshi = _FakeKalshi()
+    book_src = _BookSource([_BookFrame(_Book(0.43, 0.44), 1000)])
+    qm, cfg_store, _state = _make_qm(
+        tmp_path, kalshi=kalshi, book_source=book_src, ai=ai, now_ms_fn=lambda: 1000,
+    )
+    cfg_store.upsert(WalletQuartermasterConfig(
+        wallet_id="W", enabled=True, ai_validation_enabled=True, ai_fail_open=False,
+        ai_timeout_ms=50, max_slippage_cents=0, max_contracts_per_signal=5,
+    ))
+    d = await qm.handle_signal(_signal(reference_price_cents=50), "W")
+    assert d.kind == DecisionKind.AI_VETOED
+    assert kalshi.orders == []
 
 
 

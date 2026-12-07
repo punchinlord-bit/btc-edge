@@ -549,7 +549,7 @@ class ShipmateWalletExecutor:
                     pass
 
         outcome = {
-            "status": "filled" if filled > 0 else "acknowledged",
+            "status": "filled" if filled > 0 else "unfilled",
             "account": SHIPMATE_ACCOUNT_KEY,
             "order_id": order_id,
             "filled_contracts": filled,

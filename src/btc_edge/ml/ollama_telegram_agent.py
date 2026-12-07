@@ -1148,6 +1148,13 @@ class AutonomousDeskAgent:
         chat = msg.get("chat") or {}
         return frm.get("id"), frm.get("username"), chat.get("id")
 
+    def _msg_chat_type(self, msg: Any) -> str:
+        """The chat type (``private``/``group``/``supergroup``/``channel``)."""
+        if not isinstance(msg, dict):
+            return "private"
+        chat = msg.get("chat") or {}
+        return str(chat.get("type") or "private").strip().lower()
+
     def _identity(self, msg: Any) -> _rbac.Identity:
         """Unverified role classification for a raw message."""
         uid, username, chat_id = self._msg_parts(msg)
@@ -2546,7 +2553,8 @@ class AutonomousDeskAgent:
             return False
         try:
             return await console.handle_message(
-                uid, username, chat_id, text, identity=identity
+                uid, username, chat_id, text, identity=identity,
+                chat_type=self._msg_chat_type(msg),
             )
         except Exception as exc:  # noqa: BLE001 - never break the poll loop
             logger.warning("personal console dispatch failed: %s", exc)

@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import sqlite3
 import threading
 import time
@@ -149,7 +150,7 @@ ACCOUNT_DEFAULTS: dict[str, dict[str, Any]] = {
         "shark_hourly_scale_pct": DEFAULT_SHARK_HOURLY_SCALE_PCT,
     },
     PARTNER_ACCOUNT_KEY: {
-        "bot_enabled": 1,
+        "bot_enabled": 0,
         "locked_reserve_pct": 0.40,
         "standard_alloc_pct": 0.50,
         "experimental_alloc_pct": 0.25,
@@ -251,6 +252,33 @@ MIN_BASE_UNIT_PCT = 0.01
 # equity" and never "more than the account actually holds".
 MAX_BASE_UNIT_PCT = 1.00
 
+# --- high-water-mark (HWM) confirmation gate ---------------------------------
+# A single transient balance spike (e.g. a degraded /portfolio/balance read) must
+# NEVER pin the all-time peak — the peak drives the locked-reserve floor, so a
+# spiked peak over-locks the wallet and shrinks every wager. ``record_high_water``
+# therefore requires ``HWM_CONFIRM_READS`` consecutive reads above the stored peak,
+# each separated by at least ``HWM_CONFIRM_MIN_INTERVAL_SEC``, before persisting,
+# and it persists the LOWEST of the confirmed reads (never the spike). Both are
+# overridable via env with safe defaults.
+def _hwm_confirm_reads() -> int:
+    raw = os.getenv("HWM_CONFIRM_READS", "3").strip()
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return 3
+
+
+def _hwm_confirm_interval_sec() -> float:
+    raw = os.getenv("HWM_CONFIRM_MIN_INTERVAL_SEC", "5.0").strip()
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return 5.0
+
+
+HWM_CONFIRM_READS = _hwm_confirm_reads()
+HWM_CONFIRM_MIN_INTERVAL_SEC = _hwm_confirm_interval_sec()
+
 _SCHEMA = (
     """
     CREATE TABLE IF NOT EXISTS wallet_configs (
@@ -278,6 +306,11 @@ _SCHEMA = (
         maker_only_mode INTEGER NOT NULL DEFAULT 0,
         strict_price_band INTEGER NOT NULL DEFAULT 0,
         late_window_guard INTEGER NOT NULL DEFAULT 0,
+        kraken_enabled INTEGER NOT NULL DEFAULT 0,
+        kraken_wager_floor_usd REAL NOT NULL DEFAULT 150.0,
+        kraken_wager_ceiling_usd REAL NOT NULL DEFAULT 500.0,
+        kraken_alloc_pct REAL NOT NULL DEFAULT 0.10,
+        kraken_hourly_outside_wallet INTEGER NOT NULL DEFAULT 0,
         high_water_bankroll_cents INTEGER NOT NULL DEFAULT 0,
         updated_at TEXT NOT NULL
     )
@@ -446,6 +479,19 @@ class WalletConfig:
     maker_only_mode: bool = False
     strict_price_band: bool = False
     late_window_guard: bool = False
+    # 🐙 KRAKEN (rebranded Squid) — per-account control plane. OFF by default so an
+    # upgraded production DB never begins broadcasting the manual-trade mirror until
+    # the operator arms it from Telegram. ``kraken_alloc_pct`` is the Kraken slice
+    # of the tradable pool used by the cross-bot shared-wallet budget math; the
+    # wager floor/ceiling are the hard $150-$500 bounds (skip below, clamp above).
+    kraken_enabled: bool = False
+    kraken_wager_floor_usd: float = 150.0
+    kraken_wager_ceiling_usd: float = 500.0
+    kraken_alloc_pct: float = 0.10
+    # 🐙 KRAKEN hourly "run outside the wallet" — when ON, a Kraken 1H copy is
+    # sized OUTSIDE the locked-reserve budget (separate allocation), mirroring the
+    # Whale 1H outside-wallet switch. Defaults OFF.
+    kraken_hourly_outside_wallet: bool = False
     high_water_bankroll_cents: int = 0
     updated_at: str = ""
 
@@ -572,12 +618,19 @@ class Scorecard:
 class WalletConfigStore:
     """SQLite WAL store for per-account personalization + locked bankroll math."""
 
-    def __init__(self, path: str | Path = DEFAULT_WALLET_DB_PATH) -> None:
+    def __init__(self, path: str | Path = DEFAULT_WALLET_DB_PATH, now_fn: Any = None) -> None:
         self._path = Path(path)
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(self._path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        # HWM confirmation-gate state (in-memory, per wallet). ``now_fn`` is
+        # injectable for deterministic tests; production uses a monotonic clock.
+        self._now_fn = now_fn if now_fn is not None else time.monotonic
+        self.hwm_confirm_reads = HWM_CONFIRM_READS
+        self.hwm_confirm_interval = HWM_CONFIRM_MIN_INTERVAL_SEC
+        #: account_key -> list of (monotonic_ts, balance_cents) pending reads.
+        self._pending_hwm: dict[str, list[tuple[float, int]]] = {}
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA busy_timeout=30000")
@@ -629,6 +682,16 @@ class WalletConfigStore:
             ("maker_only_mode", "INTEGER NOT NULL DEFAULT 0"),
             ("strict_price_band", "INTEGER NOT NULL DEFAULT 0"),
             ("late_window_guard", "INTEGER NOT NULL DEFAULT 0"),
+            # 🐙 KRAKEN control plane columns. Default OFF + $150/$500 bounds + 10%
+            # slice, so an upgraded production DB is safe until armed from Telegram.
+            ("kraken_enabled", "INTEGER NOT NULL DEFAULT 0"),
+            ("kraken_wager_floor_usd", "REAL NOT NULL DEFAULT 150.0"),
+            ("kraken_wager_ceiling_usd", "REAL NOT NULL DEFAULT 500.0"),
+            ("kraken_alloc_pct", "REAL NOT NULL DEFAULT 0.10"),
+            # 🐙 KRAKEN hourly "run outside the wallet" — when ON, a Kraken 1H copy
+            # is sized OUTSIDE the locked-reserve budget (a separate allocation),
+            # mirroring the Whale 1H outside-wallet switch. Defaults OFF.
+            ("kraken_hourly_outside_wallet", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if name in existing:
                 continue
@@ -856,6 +919,69 @@ class WalletConfigStore:
         current = self.get_shark_personality(account_key)
         return self.set_shark_personality(account_key, next_personality(current))
 
+    # -- 🐙 KRAKEN control plane ----------------------------------------------
+    def set_kraken_enabled(self, account_key: str, enabled: bool) -> WalletConfig:
+        """Arm/disarm the 🐙 Kraken manual-trade mirror for ``account_key``."""
+        return self.update(account_key, kraken_enabled=bool(enabled))
+
+    def toggle_kraken_enabled(self, account_key: str) -> WalletConfig:
+        """Flip the 🐙 Kraken ON/OFF toggle for ``account_key``."""
+        cfg = self.get_or_create(account_key)
+        return self.update(account_key, kraken_enabled=not cfg.kraken_enabled)
+
+    def set_kraken_hourly_outside_wallet(self, account_key: str, enabled: bool) -> WalletConfig:
+        """Arm/disarm the 🐙 Kraken 1H "run outside the wallet" switch."""
+        return self.update(account_key, kraken_hourly_outside_wallet=bool(enabled))
+
+    def toggle_kraken_hourly_outside_wallet(self, account_key: str) -> WalletConfig:
+        """Flip the 🐙 Kraken 1H "run outside the wallet" switch and return the row."""
+        cfg = self.get_or_create(account_key)
+        return self.update(
+            account_key, kraken_hourly_outside_wallet=not cfg.kraken_hourly_outside_wallet
+        )
+
+    def set_kraken_wager_floor_usd(self, account_key: str, usd: Any) -> WalletConfig:
+        """Persist the 🐙 Kraken wager FLOOR (dollars, clamped 1-5000)."""
+        return self.update(account_key, kraken_wager_floor_usd=usd)
+
+    def set_kraken_wager_ceiling_usd(self, account_key: str, usd: Any) -> WalletConfig:
+        """Persist the 🐙 Kraken wager CEILING (dollars, clamped 1-5000)."""
+        return self.update(account_key, kraken_wager_ceiling_usd=usd)
+
+    def set_kraken_wager_bounds(
+        self, account_key: str, floor_usd: Any, ceiling_usd: Any
+    ) -> WalletConfig:
+        """Set BOTH 🐙 Kraken wager bounds in one atomic update.
+
+        Rejects an inverted band (``floor > ceiling``) with ``ValueError`` so a
+        bad preset can never be persisted — the caller surfaces the rejection
+        instead of silently storing a nonsensical range.
+        """
+        try:
+            floor = float(floor_usd)
+            ceiling = float(ceiling_usd)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"invalid kraken wager bounds: floor={floor_usd!r} ceiling={ceiling_usd!r}"
+            ) from exc
+        if floor > ceiling:
+            raise ValueError(
+                f"kraken wager floor ${floor:.0f} exceeds ceiling ${ceiling:.0f}"
+            )
+        return self.update(
+            account_key,
+            kraken_wager_floor_usd=floor,
+            kraken_wager_ceiling_usd=ceiling,
+        )
+
+    def set_kraken_alloc_pct(self, account_key: str, pct: Any) -> WalletConfig:
+        """Persist the 🐙 Kraken tradable-pool slice (fraction, 0-1)."""
+        return self.update(account_key, kraken_alloc_pct=pct)
+
+    def get_kraken_alloc_pct(self, account_key: str) -> float:
+        """Current 🐙 Kraken tradable-pool slice fraction for ``account_key``."""
+        return float(self.get_or_create(account_key).kraken_alloc_pct)
+
     # -- per-account asset toggles + risk guardrails ------------------------
     def set_trade_asset(self, account_key: str, asset: Any, enabled: bool) -> WalletConfig:
         """Toggle one asset (BTC/ETH/SOL/XRP/GOLD) for ``account_key``."""
@@ -902,23 +1028,84 @@ class WalletConfigStore:
         return self.update(account_key, locked_reserve_pct=nxt)
 
     def record_high_water(self, account_key: str, bankroll_cents: Any) -> int:
-        """Raise the stored peak balance; never lower it. Returns the peak."""
+        """Confirmation-gated peak raise; never lowers it. Returns the stored peak.
+
+        A single transient balance spike must NOT pin the all-time peak (the peak
+        drives the locked-reserve floor, so a spiked peak over-locks the wallet and
+        shrinks every wager). A new peak is only persisted after ``hwm_confirm_reads``
+        CONSECUTIVE reads — each separated by at least ``hwm_confirm_interval``
+        seconds — all exceed the current stored HWM, and the persisted value is the
+        LOWEST of those confirmed reads (so a spike inside the window still can't
+        inflate the peak). Invalid reads (``None`` / ``<= 0``) are ignored; any read
+        at or below the stored HWM resets the pending streak.
+        """
         key = str(account_key).strip().upper()
         current = self.get_or_create(key)
         try:
-            peak = max(0, int(round(float(bankroll_cents))))
+            value = int(round(float(bankroll_cents)))
         except (TypeError, ValueError):
-            return current.high_water_bankroll_cents
-        if peak <= current.high_water_bankroll_cents:
-            return current.high_water_bankroll_cents
+            return int(current.high_water_bankroll_cents)
+        if value <= 0:
+            # Degraded/zero read: ignore, never count and never reset the streak.
+            return int(current.high_water_bankroll_cents)
+
+        stored = int(current.high_water_bankroll_cents)
+        if value <= stored:
+            # A read at/below the stored peak resets the confirmation streak.
+            self._pending_hwm.pop(key, None)
+            return stored
+
+        now = self._now_fn()
+        pending = self._pending_hwm.setdefault(key, [])
+        if not pending or (now - pending[-1][0]) >= self.hwm_confirm_interval:
+            pending.append((now, value))
+
+        if len(pending) >= self.hwm_confirm_reads:
+            confirmed = pending[-self.hwm_confirm_reads:]
+            new_peak = min(v for _, v in confirmed)
+            self._pending_hwm.pop(key, None)
+            if new_peak > stored:
+                with self._lock:
+                    self._conn.execute(
+                        "UPDATE wallet_configs SET high_water_bankroll_cents=?, updated_at=? "
+                        "WHERE account_key=?",
+                        (new_peak, _utcnow_iso(), key),
+                    )
+                    self._conn.commit()
+                logger.info(
+                    "wallet store: HWM %s promoted %d -> %d (confirmed %d reads)",
+                    key, stored, new_peak, len(confirmed),
+                )
+                return new_peak
+        return stored
+
+    def admin_reset_high_water(self, wallet_id: Any, new_peak_cents: Any, reason: str = "") -> int:
+        """Manually SET the stored peak (e.g. a legitimate withdrawal). Logs at WARNING.
+
+        This is the ONLY path that lowers the peak — it never happens automatically.
+        Returns the newly persisted peak (unchanged on an invalid value).
+        """
+        key = str(wallet_id).strip().upper()
+        current = self.get_or_create(key)
+        try:
+            value = max(0, int(round(float(new_peak_cents))))
+        except (TypeError, ValueError):
+            return int(current.high_water_bankroll_cents)
+        old = int(current.high_water_bankroll_cents)
         with self._lock:
             self._conn.execute(
                 "UPDATE wallet_configs SET high_water_bankroll_cents=?, updated_at=? "
                 "WHERE account_key=?",
-                (peak, _utcnow_iso(), key),
+                (value, _utcnow_iso(), key),
             )
             self._conn.commit()
-        return peak
+        self._pending_hwm.pop(key, None)
+        logger.warning(
+            "wallet store: ADMIN HWM reset %s %d -> %d (reason: %s)",
+            key, old, value, str(reason or "").strip() or "manual reset",
+        )
+        return value
+
 
     # -- locked bankroll math ----------------------------------------------
     def compute_sizing(
@@ -962,8 +1149,15 @@ class WalletConfigStore:
         """
         cfg = self.get_or_create(account_key)
         total = max(0, int(round(float(total_bankroll_cents or 0))))
-        high_water = max(cfg.high_water_bankroll_cents, total)
-        if high_water > cfg.high_water_bankroll_cents:
+        # The stored peak is the CONFIRMED all-time high. A transient spike in the
+        # current balance only raises it via ``record_high_water``'s multi-read gate,
+        # never here — ``compute_sizing`` is a pure read/calc and never LOWERS the
+        # peak (that is exclusively ``admin_reset_high_water``). ``high_water`` is
+        # the max of the confirmed peak and the current balance, so a genuine new
+        # high still sizes the reserve on the current balance while a drawdown keeps
+        # the confirmed peak as an un-spendable floor.
+        high_water = max(int(cfg.high_water_bankroll_cents), total)
+        if high_water > int(cfg.high_water_bankroll_cents):
             self.record_high_water(cfg.account_key, high_water)
 
         pct = _clamp(cfg.locked_reserve_pct, MIN_LOCKED_RESERVE_PCT, MAX_LOCKED_RESERVE_PCT)
@@ -1526,6 +1720,13 @@ def _row_to_config(row: sqlite3.Row) -> WalletConfig:
         maker_only_mode=bool(int(_row_value(row, "maker_only_mode", 0))),
         strict_price_band=bool(int(_row_value(row, "strict_price_band", 0))),
         late_window_guard=bool(int(_row_value(row, "late_window_guard", 0))),
+        kraken_enabled=bool(int(_row_value(row, "kraken_enabled", 0) or 0)),
+        kraken_wager_floor_usd=float(_row_value(row, "kraken_wager_floor_usd", 150.0)),
+        kraken_wager_ceiling_usd=float(_row_value(row, "kraken_wager_ceiling_usd", 500.0)),
+        kraken_alloc_pct=float(_row_value(row, "kraken_alloc_pct", 0.10)),
+        kraken_hourly_outside_wallet=bool(
+            int(_row_value(row, "kraken_hourly_outside_wallet", 0) or 0)
+        ),
         high_water_bankroll_cents=int(row["high_water_bankroll_cents"]),
         updated_at=str(row["updated_at"]),
     )
@@ -1566,6 +1767,8 @@ def _validated_patch(fields: dict[str, Any]) -> dict[str, Any]:
         "maker_only_mode",
         "strict_price_band",
         "late_window_guard",
+        "kraken_enabled",
+        "kraken_hourly_outside_wallet",
     ):
         if name in fields and fields[name] is not None:
             patch[name] = 1 if bool(fields[name]) else 0
@@ -1584,6 +1787,10 @@ def _validated_patch(fields: dict[str, Any]) -> dict[str, Any]:
         # 🕒 1H WHALE LANE SCALING accepts 0 (0.05 floor does NOT apply) so the
         # operator can explicitly disable the override and fall back to the 15m band.
         ("whale_1h_alloc_pct", 0.0, MAX_ALLOC_PCT),
+        # 🐙 KRAKEN — wager bounds (dollars) and the tradable-pool slice fraction.
+        ("kraken_wager_floor_usd", 1.0, 5000.0),
+        ("kraken_wager_ceiling_usd", 1.0, 5000.0),
+        ("kraken_alloc_pct", 0.0, MAX_ALLOC_PCT),
     ):
         if name in fields and fields[name] is not None:
             patch[name] = _clamp(float(fields[name]), low, high)
@@ -2152,3 +2359,76 @@ def call_scale(signal: Any, price: Any = None) -> float:
         source_samples=getattr(signal, "source_samples", 0),
         signal_age_sec=signal_age_sec(getattr(signal, "timestamp", None)),
     )
+
+
+# --------------------------------------------------------------------------- #
+# 🐙 Kraken (rebranded Squid) module-level helpers
+# --------------------------------------------------------------------------- #
+
+# 🐙 KRAKEN wager-bounds presets: label-key -> (floor_usd, ceiling_usd).
+# ``standard`` is the default (matches the $150-$500 WalletConfig defaults).
+KRAKEN_BOUNDS_PRESETS: dict[str, tuple[float, float]] = {
+    "conservative": (150.0, 300.0),
+    "standard": (150.0, 500.0),
+    "aggressive": (300.0, 500.0),
+}
+
+
+def kraken_bounds_key(floor_usd: Any, ceiling_usd: Any) -> str:
+    """Resolve a stored ``(floor, ceiling)`` pair back to its preset key.
+
+    Returns ``"custom"`` when the stored bounds don't match any preset (e.g. a
+    hand-set value), and ``"standard"`` on unparseable input.
+    """
+    try:
+        f = float(floor_usd)
+        c = float(ceiling_usd)
+    except (TypeError, ValueError):
+        return "standard"
+    for key, (pf, pc) in KRAKEN_BOUNDS_PRESETS.items():
+        if f == pf and c == pc:
+            return key
+    return "custom"
+
+
+def kraken_enabled(
+    account_key: str = ADMIN_ACCOUNT_KEY,
+    path: str | Path = DEFAULT_WALLET_DB_PATH,
+) -> bool:
+    """True only when the operator has ARMED the 🐙 Kraken manual-trade mirror.
+
+    Fails CLOSED (OFF) on any read failure — a DB blip must never silently arm the
+    broadcast mirror.
+    """
+    try:
+        cfg = get_wallet_config_store(path).get_or_create(account_key)
+        return bool(cfg.kraken_enabled)
+    except Exception as exc:  # noqa: BLE001 - fail closed
+        logger.warning("kraken_enabled(%s) failed: %s", account_key, exc)
+        return False
+
+
+def kraken_wager_bounds(
+    account_key: str = ADMIN_ACCOUNT_KEY,
+    path: str | Path = DEFAULT_WALLET_DB_PATH,
+) -> tuple[float, float]:
+    """Current 🐙 Kraken wager ``(floor, ceiling)`` in USD, default ``($150, $500)``."""
+    try:
+        cfg = get_wallet_config_store(path).get_or_create(account_key)
+        return float(cfg.kraken_wager_floor_usd), float(cfg.kraken_wager_ceiling_usd)
+    except Exception as exc:  # noqa: BLE001 - fail soft to defaults
+        logger.warning("kraken_wager_bounds(%s) failed: %s", account_key, exc)
+        return 150.0, 500.0
+
+
+def kraken_alloc_pct(
+    account_key: str = ADMIN_ACCOUNT_KEY,
+    path: str | Path = DEFAULT_WALLET_DB_PATH,
+) -> float:
+    """Current 🐙 Kraken tradable-pool slice fraction (default 0.10)."""
+    try:
+        cfg = get_wallet_config_store(path).get_or_create(account_key)
+        return float(cfg.kraken_alloc_pct)
+    except Exception as exc:  # noqa: BLE001 - fail soft to 0.10
+        logger.warning("kraken_alloc_pct(%s) failed: %s", account_key, exc)
+        return 0.10

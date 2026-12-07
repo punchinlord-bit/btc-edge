@@ -56,6 +56,7 @@ $ErrorActionPreference = 'Stop'
 
 $Repo   = Split-Path -Parent $PSScriptRoot
 $Python = Join-Path $Repo '.venv\Scripts\python.exe'
+$Pythonw = Join-Path $Repo '.venv\Scripts\pythonw.exe'
 
 $EngineTask   = 'BtcEdge-Engine'
 $WatchdogTask = 'BtcEdge-Watchdog'
@@ -97,19 +98,13 @@ $LogonType = if ($Interactive) { 'Interactive' } else { 'S4U' }
 $Principal = New-ScheduledTaskPrincipal -UserId $Identity -LogonType $LogonType -RunLevel Limited
 
 # -- actions ------------------------------------------------------------------
-if ($NoRedirectLogs) {
-    $EngineAction   = New-ScheduledTaskAction -Execute $Python -Argument 'scripts\run_engine.py'   -WorkingDirectory $Repo
-    $WatchdogAction = New-ScheduledTaskAction -Execute $Python -Argument 'scripts\health_checker.py' -WorkingDirectory $Repo
-} else {
-    # cmd.exe exists only to carry the ``>>`` redirection; ``-WorkingDirectory``
-    # makes the relative paths resolve inside the repo.  Paths are deliberately
-    # relative and unquoted: the repo root may contain spaces but the segments
-    # below never do, so no nested quoting (which cmd mis-parses) is needed.
-    $EngineArg   = '/c "set PYTHONUNBUFFERED=1 && .venv\Scripts\python.exe scripts\run_engine.py >> server_out.txt 2>&1"'
-    $WatchdogArg = '/c "set PYTHONUNBUFFERED=1 && .venv\Scripts\python.exe scripts\health_checker.py >> hc_out.txt 2>&1"'
-    $EngineAction   = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument $EngineArg   -WorkingDirectory $Repo
-    $WatchdogAction = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument $WatchdogArg -WorkingDirectory $Repo
-}
+# Headless: the watchdog runs under pythonw.exe (it rebinds stdout to hc_out.txt
+# when sys.stdout is None); the engine runs via launch_engine.py, which spawns
+# run_engine.py with CREATE_NO_WINDOW + file redirection to server_out.txt. No
+# cmd.exe -> no console flash.
+$EngineLauncher = Join-Path $Repo 'scripts\launch_engine.py'
+$EngineAction   = New-ScheduledTaskAction -Execute $Pythonw -Argument ('"' + $EngineLauncher + '"') -WorkingDirectory $Repo
+$WatchdogAction = New-ScheduledTaskAction -Execute $Pythonw -Argument 'scripts\health_checker.py' -WorkingDirectory $Repo
 
 # -- register -----------------------------------------------------------------
 foreach ($spec in @(

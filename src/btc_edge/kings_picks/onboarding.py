@@ -151,6 +151,18 @@ def register_new_member(
     }
 
 
+def room_invite_link() -> str:
+    """The private members-room Telegram invite link (``ROOM_INVITE_LINK``).
+
+    When a new member is invited/onboarded they must be handed the ROOM invite so
+    they actually enter the private channel — never just dumped on the bot. Blank
+    when the operator has not configured it yet.
+    """
+    import os
+
+    return os.getenv("ROOM_INVITE_LINK", "").strip()
+
+
 def format_welcome_message(result: dict[str, Any]) -> str:
     """The pirate-ship welcome/setup card sent to a newly-registered member."""
     handle = str(result.get("username") or "").lstrip("@")
@@ -169,22 +181,30 @@ def format_welcome_message(result: dict[str, Any]) -> str:
         if armed
         else "📡 <b>Auto-wager:</b> OFF — signals only. Upgrade to the Full tier to arm it."
     )
-    return "\n".join(
-        [
-            "🏴‍☠️ <b>THE BLACK PEARL — WELCOME ABOARD</b> 🏴‍☠️",
-            "━━━━━━━━━━━━━━━━━━━━━━",
-            f"⚓ Ahoy {handle}! You've been added to the fleet.",
+    lines = [
+        "🏴‍☠️ <b>THE BLACK PEARL — WELCOME ABOARD</b> 🏴‍☠️",
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        f"⚓ Ahoy {handle}! You've been added to the fleet.",
+        "",
+        f"📋 <b>Plan:</b> {plan_label}",
+        f"🆔 <b>Wallet:</b> {account_key}",
+        live_line,
+        wager_line,
+    ]
+    room = room_invite_link()
+    if room:
+        lines += [
             "",
-            f"📋 <b>Plan:</b> {plan_label}",
-            f"🆔 <b>Wallet:</b> {account_key}",
-            live_line,
-            wager_line,
-            "",
-            "You can flip your bot OFF anytime with /bot off.",
-            "━━━━━━━━━━━━━━━━━━━━━━",
-            "🛡️ Your coin is guarded. Not investment advice.",
+            "🚪 <b>Enter the members' room now:</b>",
+            f"<a href=\"{room}\">Join the private channel</a>",
         ]
-    )
+    lines += [
+        "",
+        "You can flip your bot OFF anytime with /bot off.",
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        "🛡️ Your coin is guarded. Not investment advice.",
+    ]
+    return "\n".join(lines)
 
 
 def format_plans_card() -> str:

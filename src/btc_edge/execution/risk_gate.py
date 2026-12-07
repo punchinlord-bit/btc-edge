@@ -287,6 +287,22 @@ class RiskController:
             raw_kelly = max(0.0, net_edge / (1.0 - effective_cost))
             scaled_kelly_pct = min(raw_kelly * kelly, max_bankroll)
             dollar_allocation = round(effective_bankroll * scaled_kelly_pct, 2)
+            # 🐙 Regime down-scale (HIGH_CHOP_WHIPSAW / ELEVATED_VOL), applied AFTER
+            # base Kelly sizing and BEFORE the 1-contract floor. Fails safe to 1.0
+            # when the regime is missing/stale. A scaled wager below one contract
+            # skips the submission cleanly instead of forcing a dust order.
+            from btc_edge.squid.regime import regime_multiplier_for
+
+            mult = regime_multiplier_for(personality)
+            if mult < 1.0:
+                dollar_allocation = round(dollar_allocation * mult, 2)
+                if dollar_allocation < entry_price:
+                    return RiskDecision(
+                        False, "SHADOW_FILTERED",
+                        f"REGIME_SCALED_BELOW_MIN_CONTRACT "
+                        f"(${dollar_allocation:.2f} < 1 ct @ {entry_price:.2f})",
+                        side, entry_price, win_prob, friction, net_edge,
+                    )
         # Sizing is AUTHORITATIVE in the router (which clamps to $0.50-$1.15 and lifts
         # to the 1-contract / 5-share minimum). Here we only need a non-zero count so a
         # genuine-edge entry is never blocked by this redundant, over-conservative

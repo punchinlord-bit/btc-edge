@@ -480,7 +480,7 @@ def _shipmate_base_plan(result: dict[str, Any]) -> dict[str, Any] | None:
         plan = result.get(lane)
         if not isinstance(plan, dict):
             continue
-        if plan.get("status") not in {"filled", "acknowledged", "planned"}:
+        if plan.get("status") not in {"filled", "acknowledged", "unfilled", "planned"}:
             continue
         ticker = str(plan.get("ticker") or "").strip()
         try:
@@ -1421,7 +1421,16 @@ class DualKalshiExecutor:
                 filled = 0
         plan["order_id"] = order_id
         plan["filled"] = filled
-        plan["status"] = "executed" if filled else "placed"
+        if filled:
+            plan["status"] = "executed"
+        elif resting:
+            # A genuine resting maker order (submitted, still live on the book).
+            plan["status"] = "resting"
+        else:
+            # Nothing filled and nothing resting: an explicit unfilled — never a
+            # misleading "placed" that reads as "acknowledged but no wager entered".
+            status = str(order.get("status") or "").lower() if isinstance(resp, dict) else ""
+            plan["status"] = status or "unfilled"
         # Realized slippage audit (fill_price - reference_price) for the primary
         # wallet so post-fix fills can be measured against the reference ask.
         if filled > 0 and isinstance(resp, dict):

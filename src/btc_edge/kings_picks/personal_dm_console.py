@@ -65,6 +65,9 @@ TELEGRAM_API = "https://api.telegram.org/bot{token}/{method}"
 # The wallet panel already owns this callback namespace, so console buttons and
 # ``/wallet`` buttons share one tested handler.
 CONSOLE_CALLBACK_PREFIX = "w_cfg:"
+# 🐙 KRAKEN buttons ride their OWN namespace so a Kraken tap can never collide
+# with a Whale-Watch or Shark tap (see wallet_panel.KRAKEN_CALLBACK_PREFIX).
+KRAKEN_CALLBACK_PREFIX = "kraken:"
 
 # 🦈 SHARK BOT buttons ride their own namespace (``s_cfg:``) so the poller can
 # route a Shark tap without ever confusing it with a Whale-Watch tap. The shape
@@ -98,6 +101,9 @@ BOT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("whale_shark", "🦈 Whale Shark experimental lane status (ADMIN only)"),
     ("brain", "🧠 Daily brain update — Whale Shark vs Shark Bot (ADMIN only)"),
     ("plans", "💳 Paybot plans — picks / full / lifetime tiers (ADMIN only)"),
+    ("invite", "🚪 Generate a fresh members'-room invite link (ADMIN only)"),
+    ("stats", "📊 Live W/L record & tracked P&L"),
+    ("support", "💬 Talk to admin / support"),
     ("trial", "🧪 Grant a free trial to a member (ADMIN only)"),
     ("grant", "🎛️ Grant a membership to a member (ADMIN only)"),
     ("pinpearl", "📌 Pin the Black Pearl Mini App launcher in both topics (ADMIN only)"),
@@ -115,6 +121,7 @@ BOT_COMMANDS: tuple[tuple[str, str], ...] = (
         "Set 🦈 Shark 1H TRIAL scaling % (/shark_1h_scale 5|10|25|50|100)",
     ),
     ("showcase", "View the 3-Family Whale Grader Win/Loss leaderboard"),
+    ("live", "🔴 Launch the Live Trading Floor (Kraken Mini App)"),
     ("help", "Show this console + instruction guide again"),
 )
 
@@ -130,6 +137,28 @@ def _token(token: str | None = None) -> str:
 def admin_chat_id() -> str:
     """The Admin's personal DM id (``TELEGRAM_ADMIN_ID`` or the pinned default)."""
     return str(os.getenv("TELEGRAM_ADMIN_ID", "") or "").strip() or "8462870321"
+
+
+KRAKEN_MINI_APP_DEFAULT = "https://blackpearl-live.duckdns.org/kraken/"
+
+
+def kraken_live_button(chat_type: str = "private") -> dict[str, Any]:
+    """Build the Kraken launch inline button, chat-type aware.
+
+    Telegram's Bot API REJECTS a ``web_app`` button in group/supergroup/channel
+    chats with ``400 Bad Request: BUTTON_TYPE_INVALID``. So:
+    * private DM      -> ``web_app`` button (launches the Mini App in place);
+    * group/channel   -> plain ``url`` button (``KRAKEN_DIRECT_LINK_URL`` when set,
+      else falls back to ``KRAKEN_MINI_APP_URL``).
+    """
+    mini_app_url = os.getenv("KRAKEN_MINI_APP_URL", KRAKEN_MINI_APP_DEFAULT).strip()
+    direct_link = os.getenv("KRAKEN_DIRECT_LINK_URL", "").strip()
+    text = "🔴 Join Live Trading Floor"
+    ctype = str(chat_type or "private").strip().lower()
+    if ctype in ("group", "supergroup", "channel"):
+        url = direct_link or mini_app_url
+        return {"inline_keyboard": [[{"text": text, "url": url}]]}
+    return {"inline_keyboard": [[{"text": text, "web_app": {"url": mini_app_url}}]]}
 
 
 def _known_partner_ids() -> list[str]:
@@ -390,6 +419,14 @@ def render_dashboard(
             f"{'hourly KXBTCD calls live-fire' if cfg.whale_hourly_enabled else '15-minute KXBTC15M only'}"
             ")</i>"
         ),
+        # 🕒 1H WHALE LANE SCALING — the HOURLY Whale Call dial, placed directly
+        # under its own 1H arm toggle so the operator sees the two together.
+        (
+            "🕒 <b>WHALE 1H SCALE:</b> "
+            f"<b>{_fmt_pct(_whale_1h_alloc(cfg.account_key))}</b> "
+            "<i>(hourly calls only — SEPARATE from the 15m "
+            f"{_fmt_pct(cfg.standard_alloc_pct)} Std band)</i>"
+        ),
         HRULE,
         # 🦈 SHARK BOT — our OWN algo engine, shown alongside 🐋 Whale Watch so the
         # operator always sees BOTH. The Shark 1H switch is INDEPENDENT of the
@@ -417,15 +454,6 @@ def render_dashboard(
             f"<b>{_coerce_shark_hourly_scale(cfg.shark_hourly_scale_pct)}%</b> "
             "<i>(of the 1H base stake — its own dial so the new hourly lane "
             "scales up gradually)</i>"
-        ),
-        # 🕒 1H WHALE LANE SCALING — the HOURLY Whale Call dial. Shown next to the
-        # 15m Std band so the operator can see the two are independent: the whale
-        # posts 2-3 hourly calls back to back, so this normally runs BELOW Std.
-        (
-            "🕒 <b>WHALE 1H SCALE:</b> "
-            f"<b>{_fmt_pct(_whale_1h_alloc(cfg.account_key))}</b> "
-            "<i>(hourly calls only — SEPARATE from the 15m "
-            f"{_fmt_pct(cfg.standard_alloc_pct)} Std band)</i>"
         ),
         # ⚓ QUARTERMASTER — the execution guard. Defaults OFF per wallet so the
         # baseline flow is untouched until the operator flips the master on and
@@ -543,6 +571,37 @@ def _shark_state(account_key: str, lane: str) -> bool:
         return bool(cfg.shark_hourly_enabled if lane == "hourly" else cfg.shark_bot_enabled)
     except Exception as exc:  # noqa: BLE001 - a menu must always render
         logger.debug("personal_dm_console: shark %s state read failed: %s", lane, exc)
+        return False
+
+
+def _kraken_state(account_key: str) -> bool:
+    """Current 🐙 KRAKEN COPY BOT state for ``account_key`` (fails closed to OFF)."""
+    try:
+        return bool(get_wallet_config_store().get_or_create(account_key).kraken_enabled)
+    except Exception as exc:  # noqa: BLE001 - a menu must always render
+        logger.debug("personal_dm_console: kraken state read failed: %s", exc)
+        return False
+
+
+def _kraken_alloc(account_key: str) -> float:
+    """Current 🐙 KRAKEN copy wager % (fails soft to 0.10)."""
+    try:
+        cfg = get_wallet_config_store().get(account_key)
+        if cfg is None:
+            return 0.10
+        return float(cfg.kraken_alloc_pct)
+    except Exception as exc:  # noqa: BLE001 - the console must always render
+        logger.debug("personal_dm_console: kraken alloc read failed: %s", exc)
+        return 0.10
+
+
+def _kraken_hourly_outside_state(account_key: str) -> bool:
+    """Current 🐙 KRAKEN 1H "run outside the wallet" state (fails closed OFF)."""
+    try:
+        cfg = get_wallet_config_store().get_or_create(account_key)
+        return bool(cfg.kraken_hourly_outside_wallet)
+    except Exception as exc:  # noqa: BLE001 - the console must always render
+        logger.debug("personal_dm_console: kraken hourly outside read failed: %s", exc)
         return False
 
 
@@ -733,6 +792,45 @@ def console_keyboard(
             _btn("🔄 Sync Live Kalshi Balance", f"{prefix}sync:{key}"),
             _btn("🏆 View 3-Family Whale Grader", f"{prefix}grader:{key}"),
         ],
+        # 🐙 KRAKEN COPY controls — auto-copy the admin's manual Kraken picks. These
+        # are CUSTOMER/PARTNER participation controls ONLY: the ADMIN account is the
+        # SOURCE being copied, so it never renders a copy toggle / alloc / 1H
+        # outside-wallet row (nothing to copy from itself). The admin instead drives
+        # the GLOBAL Kraken reporting kill-switch from the web Admin panel. OFF by
+        # default. Payload: ``w_cfg:kraken:PARTNER:on``.
+        *(
+            [
+                [
+                    _btn(
+                        "🐙 Kraken Copy Bot: 🟢 ON"
+                        if _kraken_state(key)
+                        else "🐙 Kraken Copy Bot: 🔴 OFF",
+                        f"{prefix}kraken:{key}:" + ("off" if _kraken_state(key) else "on"),
+                    )
+                ],
+                # 🐙 KRAKEN COPY % — the % of this wallet's bankroll to wager per Kraken play.
+                [
+                    _btn(
+                        f"{'• ' if round(_kraken_alloc(key) * 100) == pct else ''}🐙 {pct}%",
+                        f"{prefix}kraken_alloc:{key}:{pct}",
+                    )
+                    for pct in (5, 10, 25, 50)
+                ],
+                # 🐙 KRAKEN 1H "run outside the wallet" — a Kraken-namespaced toggle so it
+                # never collides with the Whale 1H switch. When ON, a Kraken hourly copy is
+                # sized OUTSIDE the locked-reserve budget. Renders exactly once.
+                [
+                    _btn(
+                        "🐙 Kraken 1H Outside Wallet: 🟢 ON"
+                        if _kraken_hourly_outside_state(key)
+                        else "🐙 Kraken 1H Outside Wallet: 🔴 OFF",
+                        f"{KRAKEN_CALLBACK_PREFIX}toggle_hourly_outside_wallet:{key}",
+                    )
+                ],
+            ]
+            if key != ADMIN_ACCOUNT_KEY
+            else []
+        ),
         # ⚙️ SHARK CONTROLS — per-account asset/risk submenu (``shark_ctrl:``).
         # The account rides the payload so the operator can drive ANY account's
         # Shark controls from the switch views (ADMIN / PARTNER / SHIPMATE /
@@ -871,6 +969,31 @@ async def set_my_commands(token: str | None = None) -> bool:
 #: unreachable (Forbidden / BadRequest) — the user must /start to open the DM.
 BOT_USERNAME_DEFAULT = "cleansebtcbot"
 ACTIVATION_LINK = f"https://t.me/{BOT_USERNAME_DEFAULT}?start={DEEP_LINK_PAYLOAD}"
+
+
+async def generate_room_invite(token: str | None = None) -> str | None:
+    """Generate a FRESH invite link to the private members' room.
+
+    Uses ``ROOM_CHAT_ID`` (the private channel/group numeric id) + the bot's
+    ``createChatInviteLink`` so the operator always has a working link to hand a
+    member — bypassing the one-time-link "already used" trap when an invite
+    glitches. Returns the ``https://t.me/+<hash>`` URL, or ``None`` when the room
+    id is unconfigured or the bot lacks invite permission.
+    """
+    import os
+
+    room_chat_id = os.getenv("ROOM_CHAT_ID", "").strip()
+    if not room_chat_id:
+        return None
+    body = await _api(
+        "createChatInviteLink",
+        {"chat_id": room_chat_id, "member_limit": 0},
+        token=token,
+    )
+    if not body or not body.get("ok"):
+        return None
+    result = body.get("result") or {}
+    return str(result.get("invite_link") or "") or None
 
 #: Telegram error descriptions that mean the DM is unreachable.
 _DM_UNREACHABLE_MARKERS = (
@@ -1671,8 +1794,18 @@ SCORECARD_COMMANDS: frozenset[str] = frozenset({"scorecard", "scores", "duncalls
 #: ``CONSOLE_COMMANDS`` router) but still registered in ``setMyCommands`` — so a
 #: registered command is always one this module actually owns.
 DIRECT_HANDLED_COMMANDS: frozenset[str] = frozenset(
-    {"register", "join", "whale_shark", "brain", "plans", "trial", "grant", "pinpearl"}
+    {"register", "join", "whale_shark", "brain", "plans", "trial", "grant", "pinpearl", "invite", "live"}
 )
+
+#: Public-facing acquisition commands (no whale RBAC gate — anyone may view the
+#: live record / pricing / support). Rendered by :mod:`public_funnel`.
+PUBLIC_COMMANDS: frozenset[str] = frozenset({"stats", "support"})
+
+#: Discord account-linking command (no whale RBAC gate — anyone may bind their
+#: Discord account). ``/link <code>`` verifies a 6-digit code issued by the
+#: Discord bot's ``/link-telegram`` and binds this Telegram user to that Discord
+#: account via :mod:`btc_edge.discord_links`.
+LINK_COMMANDS: frozenset[str] = frozenset({"link"})
 
 #: Every command this module owns (so the poller can claim or ignore an update).
 CONSOLE_COMMANDS: frozenset[str] = frozenset(
@@ -1681,6 +1814,8 @@ CONSOLE_COMMANDS: frozenset[str] = frozenset(
     | set(SHOWCASE_COMMANDS)
     | set(SCORECARD_COMMANDS)
     | set(DIRECT_HANDLED_COMMANDS)
+    | set(PUBLIC_COMMANDS)
+    | set(LINK_COMMANDS)
 )
 
 # Plain-English "Lock 40% of my bankroll, set standard to 50%, experimental to
@@ -1907,6 +2042,41 @@ async def handle_command(
     cmd, args = _parse_command(text)
     if not cmd or cmd not in CONSOLE_COMMANDS:
         return False
+    # --- PUBLIC ACQUISITION COMMANDS (no whale RBAC gate) --------------------
+    if cmd in PUBLIC_COMMANDS:
+        from btc_edge.kings_picks import public_funnel
+
+        target = str(chat_id) if chat_id else None
+        if not target:
+            return True
+        if cmd == "stats":
+            await public_funnel.handle_stats_command(target, send=send_message)
+        elif cmd == "support":
+            await public_funnel.handle_support_command(target, send=send_message)
+        return True
+    # --- DISCORD ACCOUNT LINK (no whale RBAC gate) ----------------------------
+    if cmd in LINK_COMMANDS:
+        from btc_edge.discord_links import get_link_store
+
+        target = str(chat_id) if chat_id else str(user_id)
+        code = str(args[0]).strip() if args else ""
+        if not code:
+            await send_message(target, "Usage: <code>/link 123456</code>", parse_mode="HTML")
+            return True
+        discord_id = get_link_store().verify(code, user_id)
+        if discord_id:
+            await send_message(
+                target,
+                "✅ Discord account linked. Your Discord wallet controls are now live.",
+                parse_mode=None,
+            )
+        else:
+            await send_message(
+                target,
+                "❌ Invalid or expired code. Run <b>/link-telegram</b> in Discord for a fresh code.",
+                parse_mode="HTML",
+            )
+        return True
     identity = identity or resolve_identity(user_id, username, chat_id)
     if not rbac.can_use_whale(identity):
         return False
@@ -2059,8 +2229,13 @@ async def handle_callback(
     is_shark = payload.startswith(SHARK_CALLBACK_PREFIX)
     is_shark_ctrl = payload.startswith(SHARK_CTRL_PREFIX)
     is_qm = payload.startswith(quartermaster_ui.QM_CALLBACK_PREFIX)
+    is_kraken = payload.startswith(KRAKEN_CALLBACK_PREFIX)
     if not (
-        is_shark or is_shark_ctrl or is_qm or payload.startswith(CONSOLE_CALLBACK_PREFIX)
+        is_shark
+        or is_shark_ctrl
+        or is_qm
+        or is_kraken
+        or payload.startswith(CONSOLE_CALLBACK_PREFIX)
     ):
         return False
     # Authenticate BEFORE acknowledging: a stranger's tap must never be told
@@ -2182,6 +2357,36 @@ async def handle_callback(
         )
         return True
 
+    # 🐙 KRAKEN callbacks (``kraken:``) — the 1H "run outside the wallet" switch.
+    # Rides its OWN namespace so it can never collide with a Whale or Shark tap.
+    # The account rides the payload's LAST segment (``kraken:action:ACCOUNT``) and
+    # is validated against the tapper's RBAC identity.
+    if is_kraken:
+        raw = payload[len(KRAKEN_CALLBACK_PREFIX):]
+        parts = raw.split(":")
+        account_hint = parts[1].strip().upper() if len(parts) > 1 else ""
+        account = _target_account(identity, account_hint or None)
+        if not account:
+            return False
+        receipt = await wallet_ui.handle_kraken_callback(
+            payload, identity.user_id, identity.username, identity.chat_id
+        )
+        dm = target or chat_id_for(account)
+        if dm:
+            await _refresh_console(
+                account,
+                chat_id=dm,
+                username=identity.username,
+                edit=True,
+                message_id=message_id,
+            )
+        logger.info(
+            "personal_dm_console: kraken callback -> %s by user=%r",
+            receipt.splitlines()[0] if receipt else "",
+            user_id,
+        )
+        return True
+
     action = payload[len(CONSOLE_CALLBACK_PREFIX) :].split(":", 1)[0].strip().lower()
 
     if action == "grader":
@@ -2271,6 +2476,7 @@ async def handle_message(
     text: Any = None,
     *,
     identity: rbac.Identity | None = None,
+    chat_type: str = "private",
 ) -> bool:
     """Handle a DM/group message. Returns ``True`` when the console consumed it."""
     raw = str(text or "").strip()
@@ -2457,6 +2663,33 @@ async def handle_message(
         )
         return True
 
+    # 1.11b) 🚪 Fresh members'-room invite (ADMIN only) — generates a NEW invite
+    #        link so the operator can always hand someone a working link when an
+    #        invite glitches into "already used".
+    if cmd == "invite":
+        from btc_edge.kings_picks import rbac as _rbac
+
+        if not _rbac.is_admin_user(user_id):
+            await send_message(
+                chat_id or str(user_id), "⛔ Invite links are ADMIN-only.", parse_mode=None
+            )
+            return True
+        link = await generate_room_invite()
+        if not link:
+            await send_message(
+                chat_id or str(user_id),
+                "⚠️ Couldn't generate a room invite — set ROOM_CHAT_ID "
+                "(and make the bot an admin of that room).",
+                parse_mode=None,
+            )
+            return True
+        await send_message(
+            chat_id or str(user_id),
+            f"🚪 Fresh members'-room invite (reusable):\n{link}",
+            parse_mode=None,
+        )
+        return True
+
     # 1.12) 📌 Pin the Black Pearl Mini App launcher in both main server topics
     #       (ADMIN only) — sends a clean launch message with an inline url button
     #       and pins it at the top of both topics.
@@ -2484,6 +2717,20 @@ async def handle_message(
             chat_id or str(user_id),
             "📌 Black Pearl launcher:\n" + "\n".join(lines),
             parse_mode=None,
+        )
+        return True
+
+    # 1.13) 🔴 Kraken Live Trading Floor — chat-type aware (web_app in DM, plain
+    #       url button in group/supergroup/channel where Telegram rejects web_app).
+    if cmd == "live":
+        await send_message(
+            chat_id or str(user_id),
+            "🦑 <b>KRAKEN — LIVE TRADING FLOOR</b>\n\n"
+            "Sub-second WebRTC live screen share + real-time chat + 1-click "
+            "prediction voting.\n\n"
+            "Tap below to launch the Mini App:",
+            reply_markup=kraken_live_button(chat_type),
+            parse_mode="HTML",
         )
         return True
 

@@ -169,9 +169,27 @@ def test_spot_is_winning():
 
 
 def test_normalize_wallet_aliases():
-    assert normalize_wallet("@l1lmanss") == "1L1MAN"
-    assert normalize_wallet("1l1man") == "1L1MAN"
+    # The @l1lmanss handle (letter-l, digit-1, letter-l) and every transposition
+    # normalize to the wallet_store canonical "SHIPMATE" so the Quartermaster
+    # config (keyed "SHIPMATE") is found and the Tier-3 lane actually fires.
+    assert normalize_wallet("@l1lmanss") == "SHIPMATE"
+    assert normalize_wallet("1l1man") == "SHIPMATE"
+    assert normalize_wallet("l1lmanss") == "SHIPMATE"
+    assert normalize_wallet("1L1MAN") == "SHIPMATE"
+    assert normalize_wallet("SHIPMATE") == "SHIPMATE"
     assert normalize_wallet("ADMIN") == "ADMIN"
+
+
+def test_wallet_allowed_l1lmanss():
+    from btc_edge.quartermaster.sentinel import wallet_allowed
+
+    # Every @l1lmanss spelling is an allowed wallet (the Tier-3 lane must fire).
+    assert wallet_allowed("l1lmanss") is True
+    assert wallet_allowed("@l1lmanss") is True
+    assert wallet_allowed("1L1MAN") is True
+    assert wallet_allowed("SHIPMATE") is True
+    assert wallet_allowed("ADMIN") is True
+    assert wallet_allowed("stranger") is False
 
 
 def test_normalize_position_entry_cents():
@@ -179,3 +197,34 @@ def test_normalize_position_entry_cents():
                               "yes_total_cost_dollars": "5.0"})
     assert pos is not None
     assert pos.side == "yes" and pos.count == 10 and pos.entry_cents == 50
+
+
+def test_no_position_uses_no_bid_not_yes_bid():
+    from btc_edge.quartermaster.sentinel import _bid_cents, _ask_cents, sell_price_capped
+
+    # YES bid 0.20 / YES ask 0.22. A NO contract's own bid is the NO bid =
+    # 100 - YES ask = 78c, NOT the YES bid (20c). The old code read the YES bid
+    # for every side, so NO exits were mispriced by ~58c.
+    book = _Book(0.20, 0.22)
+    assert _bid_cents(book, "yes") == 20
+    assert _bid_cents(book, "no") == 78
+    assert _ask_cents(book, "yes") == 22
+    assert _ask_cents(book, "no") == 80  # NO ask = 100 - YES bid
+    # sell price = contract bid - vacuum cap (4c), floored at 1.
+    assert sell_price_capped(book, "yes") == 16
+    assert sell_price_capped(book, "no") == 74
+
+
+def test_no_position_sell_price_flows_into_decision():
+    from btc_edge.quartermaster.sentinel import evaluate_exit
+
+    state = PositionState(hwm_bid_cents=80)
+    # A NO position that fades: YES bid rises (0.78) -> NO bid falls to 22c.
+    d = evaluate_exit(
+        side="no", count=10, entry_cents=50, book=_Book(0.78, 0.80),
+        ttc_sec=100.0, spot_winning=False, state=state,
+    )
+    assert d.action == "hold"
+    # HWM tracks the NO side, not the YES bid (78c is a big drop from 80c NO HWM,
+    # but one tick doesn't trigger the 3-tick bailout yet).
+    assert state.hwm_bid_cents == 80

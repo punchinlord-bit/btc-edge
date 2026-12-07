@@ -1,0 +1,19 @@
+# Kraken systemd unit (reference). DO NOT enable/start automatically.
+# Copy to /etc/systemd/system/kraken.service, then:
+#   sudo systemctl daemon-reload
+#   sudo systemctl start kraken
+
+[Unit]
+Description=Kraken Live Trading Room (FastAPI + WebSocket Mini App)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/kraken_room
+EnvironmentFile=/opt/kraken_room/.env
+ExecStart=/opt/kraken_room/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8895
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

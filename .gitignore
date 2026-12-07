@@ -45,6 +45,7 @@ Thumbs.db
 # Runtime logs (server output, never committed)
 *.log
 server_*.txt
+piratebtcbot_*.txt
 
 # Secrets (never commit — VPS/relay credentials)
 *.env.remote

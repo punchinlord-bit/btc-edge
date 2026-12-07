@@ -20,10 +20,19 @@ from typing import Any, Awaitable, Callable, Optional
 logger = logging.getLogger(__name__)
 
 # --- allowlist + wallet identity ----------------------------------------------
-ALLOWED_WALLETS: tuple[str, ...] = ("ADMIN", "1L1MAN")
+#: Canonical wallet keys. The Tier-3 wallet is ``SHIPMATE`` (matching
+#: ``wallet_store.SHIPMATE_ACCOUNT_KEY``), so the Quartermaster config — which the
+#: wallet panel persists under ``"SHIPMATE"`` — is found and the lane fires.
+ALLOWED_WALLETS: tuple[str, ...] = ("ADMIN", "SHIPMATE")
+#: Every @l1lmanss spelling. The handle is commonly transposed (letter-``l`` vs
+#: digit-``1``) and variously cased/suffixed; all of them — plus the legacy
+#: ``1L1MAN`` sentinel key — normalize to the wallet_store canonical ``SHIPMATE``.
 _WALLET_ALIASES = {
-    "@L1LMANSS": "1L1MAN", "1L1MANSS": "1L1MAN", "1L1MANS": "1L1MAN",
-    "L1LMAN": "1L1MAN", "@L1LMAN": "1L1MAN",
+    "1L1MAN": "SHIPMATE",
+    "1L1MANSS": "SHIPMATE", "1L1MANS": "SHIPMATE",
+    "L1LMAN": "SHIPMATE", "L1LMANS": "SHIPMATE", "L1LMANSS": "SHIPMATE",
+    "@1L1MAN": "SHIPMATE", "@1L1MANSS": "SHIPMATE", "@1L1MANS": "SHIPMATE",
+    "@L1LMAN": "SHIPMATE", "@L1LMANSS": "SHIPMATE", "@L1LMANS": "SHIPMATE",
 }
 
 # --- thresholds (contract prices are integer CENTS throughout) ----------------
@@ -57,6 +66,68 @@ def dry_run_enabled() -> bool:
     return os.getenv("SENTINEL_DRY_RUN", "true").strip().lower() in (
         "1", "true", "yes", "on",
     )
+
+
+def autonomous_live_enabled() -> bool:
+    """True when the Sentinel may execute exits autonomously (no human click).
+
+    Only takes effect when ``ALLOW_LIVE_TRADING == "TRUE"`` (the global live gate
+    still wins). Defaults to ``true`` so the operator opts IN to autonomy once the
+    global gate is live; set ``SENTINEL_AUTONOMOUS_LIVE=false`` to force dry-run.
+    """
+    return os.getenv("SENTINEL_AUTONOMOUS_LIVE", "true").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def alert_cooldown_sec() -> float:
+    """Cooldown (seconds) between dry-run ``[WOULD SELL]`` LOG lines per ticker."""
+    raw = os.getenv("SENTINEL_ALERT_COOLDOWN_SEC", "300").strip()
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return 300.0
+
+
+def exec_cooldown_sec() -> float:
+    """Cooldown (seconds) between LIVE exit retries for the same ticker."""
+    raw = os.getenv("SENTINEL_EXEC_COOLDOWN_SEC", "45").strip()
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return 45.0
+
+
+def ignore_manual_enabled() -> bool:
+    """Skip positions the bots did not open (manual phone/web plays)."""
+    return os.getenv("SENTINEL_IGNORE_MANUAL", "true").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def live_gate_open() -> bool:
+    """The global live-trading gate (ALLOW_LIVE_TRADING == 'TRUE')."""
+    return os.getenv("ALLOW_LIVE_TRADING", "") == "TRUE"
+
+
+class CooldownTracker:
+    """Per-key monotonic cooldown (pure, injectable clock)."""
+
+    def __init__(self, cooldown_sec: float, now_fn: Callable[[], float] | None = None) -> None:
+        self.cooldown_sec = max(0.0, float(cooldown_sec))
+        self._now = now_fn or time.time
+        self._last: dict[str, float] = {}
+
+    def ready(self, key: str) -> bool:
+        now = self._now()
+        last = self._last.get(key)
+        if last is None or now - last >= self.cooldown_sec:
+            self._last[key] = now
+            return True
+        return False
+
+    def reset(self, key: str) -> None:
+        self._last.pop(key, None)
 
 
 def normalize_wallet(wallet_id: Any) -> str:
@@ -184,22 +255,41 @@ def spot_is_danger(spot: Optional[float], strike: Optional[float]) -> Optional[b
     return abs(spot - strike) / strike < DANGER_BUFFER
 
 # --- pure decision logic ------------------------------------------------------
-def _bid_cents(book: Any) -> int:
+def _contract_bid_cents(book: Any, side: str) -> int:
+    """The CONTRACT's own bid in cents for the position's ``side``.
+
+    ``book.best_bid`` / ``book.best_ask`` are always the YES side. For a ``no``
+    position the contract's bid is the NO bid = 100 - YES ask (and its ask is
+    100 - YES bid). Failing to flip the side made every ``no`` exit read the
+    wrong price (the YES bid), derailing HWM/drawdown/sell-price math.
+    """
     try:
+        if str(side or "yes").strip().lower() == "no":
+            return max(0, 100 - int(round(float(book.best_ask) * 100)))
         return int(round(float(book.best_bid) * 100))
     except (TypeError, ValueError, AttributeError):
         return 0
 
 
-def _ask_cents(book: Any) -> int:
+def _contract_ask_cents(book: Any, side: str) -> int:
     try:
+        if str(side or "yes").strip().lower() == "no":
+            return max(0, 100 - int(round(float(book.best_bid) * 100)))
         return int(round(float(book.best_ask) * 100))
     except (TypeError, ValueError, AttributeError):
         return 0
 
 
-def _spread_cents(book: Any) -> int:
-    return max(0, _ask_cents(book) - _bid_cents(book))
+def _bid_cents(book: Any, side: str = "yes") -> int:
+    return _contract_bid_cents(book, side)
+
+
+def _ask_cents(book: Any, side: str = "yes") -> int:
+    return _contract_ask_cents(book, side)
+
+
+def _spread_cents(book: Any, side: str = "yes") -> int:
+    return max(0, _ask_cents(book, side) - _bid_cents(book, side))
 
 
 def _top_bid_depth(book: Any, levels: int = 3) -> float:
@@ -209,10 +299,10 @@ def _top_bid_depth(book: Any, levels: int = 3) -> float:
         return 0.0
 
 
-def _liquidity_sane(book: Any, ttc_sec: float) -> bool:
+def _liquidity_sane(book: Any, ttc_sec: float, side: str = "yes") -> bool:
     if ttc_sec <= BYPASS_LIQUIDITY_TTC_SEC:
         return True
-    return _spread_cents(book) <= MAX_SPREAD_CENTS and _top_bid_depth(book) >= MIN_BID_DEPTH
+    return _spread_cents(book, side) <= MAX_SPREAD_CENTS and _top_bid_depth(book) >= MIN_BID_DEPTH
 
 
 def _drawdown_triggered(bid: int, hwm_bid_cents: int, entry_cents: int) -> bool:
@@ -223,8 +313,8 @@ def _drawdown_triggered(bid: int, hwm_bid_cents: int, entry_cents: int) -> bool:
     return False
 
 
-def sell_price_capped(book: Any) -> int:
-    return max(FLOOR_CENTS, _bid_cents(book) - VACUUM_CAP_CENTS)
+def sell_price_capped(book: Any, side: str = "yes") -> int:
+    return max(FLOOR_CENTS, _bid_cents(book, side) - VACUUM_CAP_CENTS)
 
 
 def _hold(state: PositionState, code: str, reason: str = "") -> SentinelDecision:
@@ -235,14 +325,14 @@ def _sell(state: PositionState, code: str, side: str, count: int, book: Any,
           reason: str = "") -> SentinelDecision:
     return SentinelDecision(
         "sell", code, reason=reason, side=side, sell_count=count,
-        sell_price_cents=sell_price_capped(book), state=state,
+        sell_price_cents=sell_price_capped(book, side), state=state,
     )
 
 
 def _endgame_decision(side: str, count: int, book: Any, ttc_sec: float,
                       spot_winning: Optional[bool], spot_danger: Optional[bool],
                       spot_adverse: bool, state: PositionState) -> SentinelDecision:
-    bid = _bid_cents(book)
+    bid = _bid_cents(book, side)
     if bid >= WIN_HOLD_BID_CENTS and spot_winning is True and spot_danger is False:
         return _hold(state, "ENDGAME_HOLD_WIN", "winner safely past strike")
     if spot_danger is True and bid >= WIN_SWEEP_BID_CENTS:
@@ -272,7 +362,7 @@ def evaluate_exit(
 ) -> SentinelDecision:
     """Decide hold-vs-sell for one held position against the live book (pure)."""
     state = state or PositionState()
-    bid = _bid_cents(book)
+    bid = _bid_cents(book, side)
     if bid <= 0:
         return _hold(state, "NO_BID", "no bid")
     if bid > state.hwm_bid_cents:
@@ -305,7 +395,7 @@ def evaluate_exit(
     suppressed = (spot_winning is True) and not spot_adverse
     if (
         state.below_ticks >= CONFIRM_TICKS
-        and _liquidity_sane(book, ttc_sec)
+        and _liquidity_sane(book, ttc_sec, side)
         and not suppressed
     ):
         return _sell(state, "BAILOUT_DRAWDOWN", side, count, book,
@@ -393,6 +483,12 @@ class QuartermasterSentinel:
         endgame_poll_interval: float = 1.0,
         now_fn: Callable[[], float] | None = None,
         lock: PendingExitLock | None = None,
+        autonomous_live: bool | None = None,
+        alert_cooldown: float | None = None,
+        exec_cooldown: float | None = None,
+        ignore_manual: bool | None = None,
+        state_store: Any = None,
+        manual_owned_fn: Callable[[NormalizedPosition], bool] | None = None,
     ) -> None:
         self.config_store = config_store
         self.clients = clients
@@ -402,10 +498,24 @@ class QuartermasterSentinel:
         self.spot_history_fn = spot_history_fn
         self.shark_owned_fn = shark_owned_fn or _default_shark_owned
         self.dry_run = dry_run if dry_run is not None else dry_run_enabled()
+        self.autonomous_live = autonomous_live if autonomous_live is not None else autonomous_live_enabled()
+        self.ignore_manual = ignore_manual if ignore_manual is not None else ignore_manual_enabled()
+        self.state_store = state_store
+        self.manual_owned_fn = manual_owned_fn
         self.poll_interval = poll_interval
         self.endgame_poll_interval = endgame_poll_interval
         self.now_fn = now_fn or time.time
         self.lock = lock or PendingExitLock()
+        # Anti-spam cooldowns: dry-run logs are gated per (wallet, ticker), live
+        # exit retries per (wallet, ticker) with their own shorter cooldown.
+        self._alert_cooldown = CooldownTracker(
+            alert_cooldown if alert_cooldown is not None else alert_cooldown_sec(),
+            now_fn=self.now_fn,
+        )
+        self._exec_cooldown = CooldownTracker(
+            exec_cooldown if exec_cooldown is not None else exec_cooldown_sec(),
+            now_fn=self.now_fn,
+        )
         self._states: dict[tuple[str, str], PositionState] = {}
         self._last_in_endgame = False
 
@@ -500,6 +610,8 @@ class QuartermasterSentinel:
                 pos = normalize_position(row)
                 if pos is None or self.shark_owned_fn(pos):
                     continue
+                if self.ignore_manual and self.manual_owned_fn is not None and self.manual_owned_fn(pos):
+                    continue
                 if self.lock.is_locked(wallet, pos.ticker, now):
                     continue
                 book = await self._book(client, pos.ticker, books)
@@ -547,9 +659,23 @@ class QuartermasterSentinel:
             return
         price = d.sell_price_cents / 100.0
         cid = f"qm-sentinel:{wallet}:{pos.ticker}:exit"
+        key = f"{wallet}:{pos.ticker}"
 
-        if self.dry_run:
-            await self._alert(wallet, pos, d, sell_count, spot, strike, would=True)
+        # Autonomous live requires BOTH the global ALLOW_LIVE_TRADING gate AND
+        # SENTINEL_AUTONOMOUS_LIVE. This REPLACES/OVERRIDES SENTINEL_DRY_RUN — when
+        # both are true the Sentinel executes exits; otherwise it is a log-only
+        # would-sell (never a Telegram message).
+        can_live = self.autonomous_live and live_gate_open()
+
+        if not can_live:
+            # DRY-RUN: cooldown-gated FILE log only — NEVER a Telegram message.
+            if self._alert_cooldown.ready(key):
+                self._log_would_sell(wallet, pos, d, sell_count, spot, strike)
+            return
+
+        # LIVE: cooldown-gated to prevent retry spam on a partially-filled exit.
+        if not self._exec_cooldown.ready(key):
+            logger.info("sentinel: exec cooldown active for %s", key)
             return
         try:
             await client.create_order(
@@ -561,9 +687,92 @@ class QuartermasterSentinel:
                 "sentinel: SOLD %s %s %s x%d @ %.2f (%s)",
                 wallet, pos.ticker, pos.side, sell_count, price, d.reason_code,
             )
+            self._persist_exit(wallet, pos, d, sell_count, price)
+            # ONE clean alert — only because an exit order was actually placed.
             await self._alert(wallet, pos, d, sell_count, spot, strike, would=False)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("sentinel: sell failed for %s %s: %s", wallet, pos.ticker, exc)
+            # Surface the EXACT Kalshi rejection reason (e.g. the 400 body), not
+            # just "Client error '400 Bad Request'", so a mispriced/oversized exit
+            # is diagnosable instead of silently failing forever.
+            detail = ""
+            resp = getattr(exc, "response", None)
+            if resp is not None:
+                try:
+                    detail = f" | body={resp.text[:400]}"
+                except Exception:  # noqa: BLE001
+                    detail = ""
+            logger.warning(
+                "sentinel: sell failed for %s %s: %s%s",
+                wallet, pos.ticker, exc, detail,
+            )
+
+    def _log_would_sell(
+        self, wallet: str, pos: NormalizedPosition, d: SentinelDecision,
+        sell_count: int, spot: Optional[float], strike: Optional[float],
+    ) -> None:
+        """Write a ``[WOULD SELL]`` line to ``logs/sentinel.log`` (INFO level, no Telegram)."""
+        try:
+            from pathlib import Path
+
+            Path("logs").mkdir(parents=True, exist_ok=True)
+            spot_dist = "n/a"
+            if spot is not None and strike is not None:
+                spot_dist = f"{spot - strike:+.1f}"
+            line = (
+                f"{time.strftime('%Y-%m-%d %H:%M:%S')} [WOULD SELL] {d.reason_code} "
+                f"{pos.ticker} | {wallet} | {pos.side} | qty {sell_count} @ "
+                f"{d.sell_price_cents}c | HWM {d.state.hwm_bid_cents}c | "
+                f"spot-delta {spot_dist} | {d.reason}\n"
+            )
+            with Path("logs/sentinel.log").open("a", encoding="utf-8") as fh:
+                fh.write(line)
+        except Exception as exc:  # noqa: BLE001 - logging must never raise
+            logger.warning("sentinel: would-sell log write failed: %s", exc)
+        logger.info(
+            "sentinel: [WOULD SELL] %s %s %s x%d (%s)", wallet, pos.ticker, pos.side,
+            sell_count, d.reason_code,
+        )
+
+    def _persist_exit(
+        self, wallet: str, pos: NormalizedPosition, d: SentinelDecision,
+        sell_count: int, price: float,
+    ) -> None:
+        """Persist the executed exit into ``quartermaster.db`` (real pulse numbers)."""
+        if self.state_store is None:
+            return
+        try:
+            from btc_edge.quartermaster.models import OrderRecord, PositionRecord, QuartermasterState
+
+            now_ms = int(self.now_fn() * 1000)
+            cid = f"qm-sentinel:{wallet}:{pos.ticker}:exit"
+            self.state_store.record_order(OrderRecord(
+                client_order_id=cid,
+                signal_id=f"sentinel:{pos.ticker}:{pos.side}",
+                wallet_id=wallet,
+                ticker=pos.ticker,
+                side=pos.side,
+                action="sell",
+                requested_qty=sell_count,
+                filled_qty=sell_count,
+                price_cents=d.sell_price_cents,
+                status="executed",
+                reason_code=d.reason_code,
+                entry_price_cents=pos.entry_cents,
+                created_at_ms=now_ms,
+            ))
+            self.state_store.upsert_position(PositionRecord(
+                signal_id=f"sentinel:{pos.ticker}:{pos.side}",
+                wallet_id=wallet,
+                ticker=pos.ticker,
+                side=pos.side,
+                state=QuartermasterState.SETTLED,
+                requested_qty=sell_count,
+                filled_qty=0,
+                avg_entry_cents=pos.entry_cents,
+                filled_at_ms=now_ms,
+            ))
+        except Exception as exc:  # noqa: BLE001 - persistence must never block an exit
+            logger.warning("sentinel: exit persistence failed: %s", exc)
 
     async def _alert(
         self, wallet: str, pos: NormalizedPosition, d: SentinelDecision, sell_count: int,
@@ -602,13 +811,19 @@ class QuartermasterSentinel:
 
 __all__ = [
     "ALLOWED_WALLETS",
+    "CooldownTracker",
     "NormalizedPosition",
     "PendingExitLock",
     "PositionState",
     "QuartermasterSentinel",
     "SentinelDecision",
+    "alert_cooldown_sec",
+    "autonomous_live_enabled",
     "dry_run_enabled",
     "evaluate_exit",
+    "exec_cooldown_sec",
+    "ignore_manual_enabled",
+    "live_gate_open",
     "normalize_position",
     "normalize_wallet",
     "sell_price_capped",

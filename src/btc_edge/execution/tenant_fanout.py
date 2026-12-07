@@ -143,6 +143,8 @@ _TENANT_FANOUT_SCHEMA = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_tenant_fanout_tenant "
     "ON tenant_fanout_orders(tenant_id, created_at)",
+    "CREATE TABLE IF NOT EXISTS tenant_fanout_flip_claims ("
+    "claim_key TEXT PRIMARY KEY, claimed_at REAL NOT NULL)",
 )
 
 
@@ -202,6 +204,37 @@ class TenantFanoutStore:
                     int(filled_count or 0),
                     time.time(),
                 ),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def claim(self, key: str) -> bool:
+        """Atomic idempotency claim for an arbitrary string key.
+
+        ``INSERT OR IGNORE`` on a primary-keyed table makes the claim atomic, so
+        concurrent flip fanouts / retries can never double-execute. Returns
+        ``True`` on first claim, ``False`` when the key is already claimed.
+        """
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO tenant_fanout_flip_claims (claim_key, claimed_at) "
+                "VALUES (?,?)",
+                (str(key), time.time()),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def release(self, key: str) -> bool:
+        """Drop an idempotency claim so a FAILED/unconfirmed attempt can retry.
+
+        The claim must stay sticky for a *completed* flip leg / accepted order, but
+        a failed or unconfirmed order submission (network error, ``filled == 0``,
+        rejected) must NOT permanently consume the key — otherwise a re-delivered
+        signal can never be retried. Returns ``True`` if a claim was removed.
+        """
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM tenant_fanout_flip_claims WHERE claim_key=?", (str(key),)
             )
             self._conn.commit()
             return cur.rowcount > 0
@@ -318,6 +351,109 @@ async def tenant_submit(
     }
 
 
+async def tenant_exit(
+    account_key: Any,
+    ticker: str,
+    side: str,
+    count: int,
+    price: float,
+    *,
+    client_order_id: str | None = None,
+    signal_id: str = "",
+) -> dict[str, Any]:
+    """Route ONE reduce-only SELL (exit) to a tenant's OWN client.
+
+    Flattens the tenant's held contracts on ``ticker``/``side`` with
+    ``reduce_only=True`` + ``order_type="ioc"`` (``immediate_or_cancel``) so a thin
+    book can never leave the tenant stuck holding a partial/opposite position and
+    can never accidentally open a fresh long. Fault-isolated: never raises.
+    """
+    account = str(account_key or "").strip().upper()
+    user_id = tenant_user_id(account)
+    if user_id is None:
+        return {"status": "skipped", "reason": "not_tenant", "account": account}
+
+    client, reason = tenant_client(user_id)
+    if client is None:
+        return {"status": "skipped", "reason": reason, "account": account, "tenant_id": user_id}
+
+    try:
+        resp = await client.create_order(
+            ticker=str(ticker),
+            side="yes" if str(side).lower() in ("up", "yes") else "no",
+            action="sell",
+            count=int(count),
+            price=float(price),
+            order_type="ioc",
+            reduce_only=True,
+            client_order_id=client_order_id,
+        )
+    except Exception as exc:  # noqa: BLE001 - fault isolation per tenant
+        return {"status": "error", "reason": str(exc)[:160], "account": account, "tenant_id": user_id}
+
+    order = (resp.get("order") or resp) if isinstance(resp, dict) else {}
+    order_id = order.get("order_id")
+    status = str(order.get("status") or "").lower()
+    filled = 0
+    for key in ("filled_count", "filled_contracts", "yes_fill_count", "no_fill_count"):
+        try:
+            filled = int(order.get(key) or 0)
+        except (TypeError, ValueError):
+            continue
+        if filled:
+            break
+    return {
+        "status": status or "placed",
+        "account": account,
+        "tenant_id": user_id,
+        "order_id": order_id,
+        "filled_count": filled,
+        "resp": resp if isinstance(resp, dict) else {},
+    }
+
+
+async def tenant_position(account_key: Any, ticker: str, side: str) -> int:
+    """Fault-isolated held-contract reader for a tenant's closing side.
+
+    Queries the tenant's OWN client ``get_positions()`` and sums the currently
+    held contract count for ``ticker``/``side`` (Kalshi V2 reports a signed
+    fixed-point ``position_fp`` string: positive = YES, negative = NO; legacy
+    ``yes``/``no`` integer fields are also honoured). Returns ``int >= 0``.
+
+    Raises on failure (missing tenant / keys / network / malformed payload) so the
+    caller can ABORT the flip for that tenant only — never block the rest.
+    """
+    user_id = tenant_user_id(account_key)
+    if user_id is None:
+        raise ValueError("not_tenant")
+    client, reason = tenant_client(user_id)
+    if client is None:
+        raise RuntimeError(reason or "no_client")
+
+    data = await client.get_positions(limit=200)
+    positions = (data or {}).get("market_positions") or (data or {}).get("positions") or []
+    want_yes = str(side or "yes").strip().lower() in ("yes", "up")
+    target = str(ticker or "").strip().upper()
+    total = 0
+    for p in positions:
+        if str(p.get("ticker") or "").strip().upper() != target:
+            continue
+        fp = p.get("position_fp")
+        if fp is not None:
+            try:
+                pos = float(str(fp))
+            except (TypeError, ValueError):
+                pos = 0.0
+            qty = int(max(0.0, pos)) if want_yes else int(max(0.0, -pos))
+        else:
+            try:
+                qty = int(float(p.get("yes") or 0)) if want_yes else int(float(p.get("no") or 0))
+            except (TypeError, ValueError):
+                qty = 0
+        total += max(0, qty)
+    return total
+
+
 def build_tenant_submit(
     *,
     signal_id: str = "",
@@ -363,6 +499,8 @@ __all__ = [
     "get_tenant_fanout_store",
     "invalidate_tenant_client",
     "tenant_client",
+    "tenant_exit",
+    "tenant_position",
     "tenant_submit",
     "tenant_user_id",
 ]

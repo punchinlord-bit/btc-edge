@@ -59,11 +59,27 @@ _SCHEMA = (
         filled_qty INTEGER NOT NULL DEFAULT 0,
         price_cents INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL DEFAULT '',
+        reason_code TEXT NOT NULL DEFAULT '',
+        entry_price_cents INTEGER NOT NULL DEFAULT 0,
         created_at_ms INTEGER NOT NULL DEFAULT 0
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_qm_positions_wallet ON qm_positions(wallet_id, state)",
 )
+
+#: Columns added after the initial release; each is added idempotently to any
+#: pre-existing ``quartermaster.db`` so the Executive Pulse can classify exits.
+_MIGRATIONS = (
+    "ALTER TABLE qm_orders ADD COLUMN reason_code TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE qm_orders ADD COLUMN entry_price_cents INTEGER NOT NULL DEFAULT 0",
+)
+
+
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+    """Add ``column`` to ``table`` if it does not already exist (idempotent)."""
+    cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in cols:
+        conn.execute(ddl)
 
 
 def _connect(path: str | Path) -> sqlite3.Connection:
@@ -73,6 +89,10 @@ def _connect(path: str | Path) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout=30000")
     for stmt in _SCHEMA:
         conn.execute(stmt)
+    # Idempotent additive migrations for DBs created before the exit-classification
+    # columns existed (a fresh CREATE already includes them, so this is a no-op).
+    _ensure_column(conn, "qm_orders", "reason_code", _MIGRATIONS[0])
+    _ensure_column(conn, "qm_orders", "entry_price_cents", _MIGRATIONS[1])
     conn.commit()
     return conn
 
@@ -109,6 +129,21 @@ class QuartermasterConfigStore:
             )
             self._conn.commit()
         return config
+
+    def list_all(self) -> list[WalletQuartermasterConfig]:
+        """Every persisted per-wallet config (for enumerating armed wallets)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT config_json FROM qm_config"
+            ).fetchall()
+        out: list[WalletQuartermasterConfig] = []
+        for row in rows:
+            try:
+                data = json.loads(row["config_json"])
+            except (TypeError, ValueError):
+                continue
+            out.append(WalletQuartermasterConfig.from_dict(data))
+        return out
 
     def set_enabled(self, wallet_id: str, enabled: bool) -> WalletQuartermasterConfig:
         cfg = self.get(wallet_id)
@@ -191,15 +226,18 @@ class QuartermasterStateStore:
             self._conn.execute(
                 "INSERT INTO qm_orders "
                 "(client_order_id, order_id, signal_id, wallet_id, ticker, side, action, "
-                " requested_qty, filled_qty, price_cents, status, created_at_ms) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+                " requested_qty, filled_qty, price_cents, status, reason_code, "
+                " entry_price_cents, created_at_ms) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(client_order_id) DO UPDATE SET "
                 "order_id=excluded.order_id, filled_qty=excluded.filled_qty, "
-                "status=excluded.status",
+                "status=excluded.status, reason_code=excluded.reason_code, "
+                "entry_price_cents=excluded.entry_price_cents",
                 (
                     order.client_order_id, order.order_id, order.signal_id, order.wallet_id,
                     order.ticker, order.side, order.action, order.requested_qty,
-                    order.filled_qty, order.price_cents, order.status, order.created_at_ms,
+                    order.filled_qty, order.price_cents, order.status, order.reason_code,
+                    order.entry_price_cents, order.created_at_ms,
                 ),
             )
             self._conn.commit()
@@ -226,6 +264,8 @@ class QuartermasterStateStore:
             price_cents=row["price_cents"],
             status=row["status"],
             created_at_ms=row["created_at_ms"],
+            reason_code=row["reason_code"],
+            entry_price_cents=row["entry_price_cents"],
         )
 
     @staticmethod
