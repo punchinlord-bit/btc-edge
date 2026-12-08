@@ -120,9 +120,13 @@ def normal_entry(r: dict[str, Any]) -> tuple[str, dict[str, Any] | None, str, fl
 
 
 def kraken_entry(t: dict[str, Any]) -> tuple[str, dict[str, Any] | None, str, float]:
-    """Kraken Ledger entry -> (webhook_key, embed|None, dedup_suffix)."""
+    """Kraken Ledger entry -> (webhook_key, embed|None, dedup_suffix).
+
+    Kraken settlements go to their OWN ``kraken_live`` channel so the PnL
+    scorecards stay pure normal-desk wins/losses.
+    """
     return (
-        "pnl_scorecards",
+        "kraken_live",
         kraken_ledger_embed(t),
         ledger_dedup_key(LEDGER_KRAKEN, t.get("id")),
         _to_epoch(t.get("closed_at")),
@@ -191,7 +195,7 @@ async def deliver(
 def readiness_summary(resolver: WebhookResolver) -> None:
     """Print masked webhook readiness for the ledger targets."""
     print("=== webhook readiness ===")
-    for key in ("daily_ledger", "pnl_scorecards"):
+    for key in ("daily_ledger", "pnl_scorecards", "kraken_live"):
         url = resolver.url_for(key)
         status = "READY" if url else "MISSING"
         print(f"  {key:16s} -> {status}  {mask_url(url)}")

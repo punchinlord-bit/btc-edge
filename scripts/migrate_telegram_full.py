@@ -595,8 +595,28 @@ async def transfer(dest_chat_id: int, source_chat_id: int,
 # --------------------------------------------------------------------------- #
 #: kind -> webhook key used when a topic has no explicit Discord channel mapping.
 KIND_ROUTE = {"pick": "live_calls", "wager": "pnl_scorecards", "admin": "announcements",
-              "other": "news", "service": "daily_ledger"}
+              "other": "news", "service": ""}
+#: pirate-themed embed titles/colors per kind (never the raw "SERVICE · migrated" spam).
+KIND_TITLE = {
+    "pick": "\u2694\ufe0f Black Pearl Call",
+    "wager": "\U0001f3c6 Graded Wager",
+    "admin": "\U0001f4e2 Captain's Dispatch",
+    "other": "\U0001f4e1 Fleet Wire",
+}
+KIND_COLOR = {"pick": 0x29D1B1, "wager": 0xE3B95F, "admin": 0xC8A568}
+COLOR_OTHER = 0x8B93A0
+COLOR_KRAKEN = 0x9B59B6
+DISCORD_FOOTER = "\U0001f3f4\u200d\u2620\ufe0f The Black Pearl \u00b7 15M BTC Desk"
+#: Telegram service events (joined/boosted/created topic/date banners) are pure noise.
+SKIP_SERVICE = os.getenv("MIGRATE_SKIP_SERVICE", "1").strip() != "0"
 DISCORD_SPLIT_MAX = 1900
+
+
+def _is_kraken(body: str) -> bool:
+    """Route Kraken chatter to its own live channel."""
+    low = (body or "").lower()
+    return "kraken" in low or "\U0001f419" in (body or "")
+
 
 
 def _split_chunks(text: str, size: int = DISCORD_SPLIT_MAX) -> list[str]:
@@ -783,6 +803,29 @@ def _load_channel_map() -> dict[str, str]:
     return {}
 
 
+WEBHOOK_DB_PATH = REPO / "data" / "discord_webhooks.db"
+
+
+def _load_webhook_urls() -> dict[str, str]:
+    """key -> webhook URL, from SQLite (repaired by discord_repair_webhooks) with a .env fallback."""
+    urls: dict[str, str] = {}
+    try:
+        if WEBHOOK_DB_PATH.exists():
+            con = sqlite3.connect(str(WEBHOOK_DB_PATH))
+            for key, url in con.execute("SELECT key, url FROM discord_webhooks"):
+                urls[str(key)] = str(url)
+            con.close()
+    except Exception as exc:  # noqa: BLE001
+        log(f"webhook db read failed: {exc}")
+    for key in set(KIND_ROUTE.values()) | {"live_calls", "kraken_live", "pnl_scorecards",
+                                           "daily_ledger", "announcements", "alerts", "news"}:
+        if key and key not in urls:
+            env = os.getenv(f"DISCORD_WEBHOOK_{key.upper()}", "").strip()
+            if env:
+                urls[key] = env
+    return urls
+
+
 def replay_discord(store: MigrationStore, source_chat_id: int, *, dry: bool = False,
                    limit: int = 0) -> dict[str, Any]:
     """Replay the ledger into Discord by KIND — idempotent, 429-safe.
@@ -794,18 +837,25 @@ def replay_discord(store: MigrationStore, source_chat_id: int, *, dry: bool = Fa
     """
     dmap = load_discord_map()
     channel_map = _load_channel_map()
+    urls = _load_webhook_urls()
     pin_counts: dict[str, int] = {}
     rows = store.message_rows(source_chat_id)
     if limit:
         rows = rows[:limit]
     stats: dict[str, Any] = {
-        "posted": 0, "skipped": 0, "pins_ok": 0, "pins_fallback": 0,
+        "posted": 0, "skipped": 0, "pins_ok": 0, "pins_fallback": 0, "service_skipped": 0,
         "media_ok": 0, "media_skipped_size": 0, "media_skipped_missing": 0, "per_channel": {},
     }
     for r in rows:
         kind = r["kind"] or "other"
-        key = dmap.get(str(r["source_thread_id"])) or KIND_ROUTE.get(kind) or "live_calls"
-        url = os.getenv(f"DISCORD_WEBHOOK_{key.upper()}", "").strip()
+        if kind == "service":
+            stats["service_skipped"] += 1
+            continue  # service noise is never mirrored to Discord
+        body = r["body"] or ""
+        key = dmap.get(str(r["source_thread_id"]))
+        if not key:
+            key = "kraken_live" if _is_kraken(body) else (KIND_ROUTE.get(kind) or "live_calls")
+        url = urls.get(key, "")
         if not url:
             continue
         ch_id = channel_map.get(key, "")
@@ -839,9 +889,10 @@ def replay_discord(store: MigrationStore, source_chat_id: int, *, dry: bool = Fa
                             # The original post has no stored id -> deliver the media as an
                             # ADDENDUM message (new content, not a duplicate of the 2,062).
                             res = _post_webhook(url, {"embeds": [{
-                                "title": f"\U0001f5bc\ufe0f media \u00b7 msg {r['source_msg_id']}",
-                                "color": 0x8B93A0,
+                                "title": f"{KIND_TITLE.get(kind, chr(0x1F4E1) + ' Fleet Wire')} \u00b7 chart",
+                                "color": KIND_COLOR.get(kind, COLOR_OTHER),
                                 "image": {"url": "attachment://" + media[1]},
+                                "footer": {"text": DISCORD_FOOTER},
                             }], "attachments": [{"id": 0, "filename": media[1]}]}, media)
                     if res is not None:
                         stats["media_ok"] += 1
@@ -861,8 +912,8 @@ def replay_discord(store: MigrationStore, source_chat_id: int, *, dry: bool = Fa
             continue
 
         # ---------- POST PASS: brand-new message ----------
-        color = {"pick": 0x29D1B1, "wager": 0xE3B95F, "admin": 0xC8A568}.get(kind, 0x8B93A0)
-        chunks = _split_chunks(r["body"] or "")
+        color = KIND_COLOR.get(kind, COLOR_KRAKEN if key == "kraken_live" else COLOR_OTHER)
+        chunks = _split_chunks(body)
         if dry:
             stats["posted"] += 1
             stats["per_channel"][key] = stats["per_channel"].get(key, 0) + 1
@@ -874,12 +925,14 @@ def replay_discord(store: MigrationStore, source_chat_id: int, *, dry: bool = Fa
         for ci, chunk in enumerate(chunks):
             pin_mark = "\U0001f4cc " if (first and r["pinned"]) else ""
             part = f" ({ci + 1}/{len(chunks)})" if len(chunks) > 1 else ""
-            title = f"{pin_mark}{kind.upper()} \u00b7 migrated{part}"
+            label = "\U0001f419 Kraken Live Call" if key == "kraken_live" \
+                else KIND_TITLE.get(kind, "\U0001f4e1 Fleet Wire")
+            title = f"{pin_mark}{label}{part}"
             payload = {"embeds": [{
                 "title": title if first else "\u2026",
                 "description": chunk,
                 "color": color,
-                "footer": {"text": "The Black Pearl \u00b7 Telegram backfill"},
+                "footer": {"text": DISCORD_FOOTER},
             }]}
             files = None
             if first:
@@ -928,8 +981,12 @@ def backfill_html(export_dir: Path, store: MigrationStore, source_chat_id: int, 
     topics, msgs = read_export_html(export_dir)
     for t in topics:
         store.upsert_topic(int(t["thread_id"]), name=t["name"], icon_emoji=t.get("icon_emoji") or "")
-    stored = skipped = 0
+    stored = skipped = service_skipped = 0
     for m in msgs:
+        if m.service and SKIP_SERVICE:
+            # Telegram "joined/boosted/created topic/date" banners are pure noise.
+            service_skipped += 1
+            continue
         if store.seen(source_chat_id, m.id):
             skipped += 1
             continue
@@ -946,9 +1003,10 @@ def backfill_html(export_dir: Path, store: MigrationStore, source_chat_id: int, 
     kinds: dict[str, int] = {}
     for m in msgs:
         kinds[m.kind] = kinds.get(m.kind, 0) + 1
-    log(f"backfill-html: stored={stored} skipped(already)={skipped} total={len(msgs)} kinds={kinds}")
-    return {"stored": stored, "skipped": skipped, "total": len(msgs),
-            "topics": len(topics), "kinds": kinds}
+    log(f"backfill-html: stored={stored} skipped(already)={skipped} "
+        f"service_skipped={service_skipped} total={len(msgs)} kinds={kinds}")
+    return {"stored": stored, "skipped": skipped, "service_skipped": service_skipped,
+            "total": len(msgs), "topics": len(topics), "kinds": kinds}
 
 
 
@@ -986,7 +1044,8 @@ def main(argv: list[str] | None = None) -> int:
     global _MEDIA_DIR
     ap = argparse.ArgumentParser(description="Idempotent Telegram forum migration + Discord backfill")
     ap.add_argument("--mode", required=True,
-                    choices=["export-html", "mtproto", "export", "discord", "count", "dry-run", "topics"])
+                    choices=["export-html", "mtproto", "export", "discord", "discord-reset",
+                             "count", "dry-run", "topics"])
     ap.add_argument("--source", type=int, default=_default_source(), help="source chat id (ledger key)")
     ap.add_argument("--dest", type=int, default=int(os.getenv("TELEGRAM_CHAT_ID_NEW", "0") or 0),
                     help="destination Telegram forum id (only for a Telegram->Telegram transfer)")
@@ -1004,6 +1063,16 @@ def main(argv: list[str] | None = None) -> int:
         done = sum(1 for r in rows if r["dest_discord_msg_id"])
         print(json.dumps({"total": len(rows), "discord_posted": done,
                           "remaining": len(rows) - done}, indent=2))
+        store.close()
+        return 0
+
+    if args.mode == "discord-reset":
+        # Wipe the Discord delivery state so a purged server can be re-posted cleanly.
+        n = store.conn.execute(
+            "UPDATE messages SET dest_discord_msg_id=NULL, media_applied=0, pinned_applied=0"
+        ).rowcount
+        store.conn.commit()
+        log(f"discord-reset: cleared Discord state on {n} ledger row(s)")
         store.close()
         return 0
 

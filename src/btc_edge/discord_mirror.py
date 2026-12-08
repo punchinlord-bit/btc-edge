@@ -45,16 +45,36 @@ MAX_IMAGE_BYTES = 8 * 1024 * 1024
 UPLOAD_MEDIA = os.getenv("MIGRATE_UPLOAD_MEDIA", "0").strip() == "1"
 MEDIA_MAX_BYTES = int(os.getenv("MIGRATE_MEDIA_MAX_BYTES", str(10 * 1024 * 1024)))
 
-WEBHOOK_KEYS = ("live_calls", "pnl_scorecards", "daily_ledger", "announcements", "alerts")
+WEBHOOK_KEYS = ("live_calls", "kraken_live", "pnl_scorecards", "daily_ledger", "announcements", "alerts")
 
 # webhook key -> (human label, default color)
 KEY_META: dict[str, tuple[str, int]] = {
-    "live_calls": ("15M BTC Live Call", COLOR_LIVE_CALL),
-    "pnl_scorecards": ("PnL Scorecard", COLOR_WIN),
-    "daily_ledger": ("Daily Ledger", COLOR_DAILY),
-    "announcements": ("Captain's Dispatch", COLOR_DAILY),
-    "alerts": ("System / Risk Alert", COLOR_ALERT),
+    "live_calls": ("\u2694\ufe0f Black Pearl Call", COLOR_LIVE_CALL),
+    "kraken_live": ("\U0001f419 Kraken Live Call", COLOR_KRAKEN),
+    "pnl_scorecards": ("\U0001f3c6 PnL Scorecard", COLOR_WIN),
+    "daily_ledger": ("\U0001f4d2 Daily Ledger", COLOR_DAILY),
+    "announcements": ("\U0001f4e2 Captain's Dispatch", COLOR_DAILY),
+    "alerts": ("\u26a0\ufe0f Storm Warning", COLOR_ALERT),
 }
+
+#: Direct-channel (bot) fallback so a dead/missing webhook can never drop a call.
+BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN", "").strip()
+CHANNEL_MAP_PATH = os.getenv("DISCORD_CHANNEL_MAP", "data/discord_channel_map.json")
+
+
+def load_channel_map(path: str = CHANNEL_MAP_PATH) -> dict[str, str]:
+    """Read ``key -> channel_id`` so the bot can post directly when a webhook is dead."""
+    try:
+        import json
+
+        p = Path(path)
+        if p.exists():
+            data = json.loads(p.read_text(encoding="utf-8-sig"))
+            return {str(k): str(v) for k, v in data.items()}
+    except Exception as exc:  # noqa: BLE001 - a missing map must not crash startup
+        logger.debug("discord_mirror: channel map read failed: %s", exc)
+    return {}
+
 
 MIRROR_DB_PATH = "data/discord_mirror.db"
 WEBHOOK_DB_PATH = "data/discord_webhooks.db"
@@ -272,6 +292,7 @@ class WebhookResolver:
 #: env var name -> webhook key (Telegram chat id routing).
 _ROUTING_ENV: dict[str, str] = {
     "TG_MIRROR_LIVE_CALLS_CHAT_ID": "live_calls",
+    "TG_MIRROR_KRAKEN_CHAT_ID": "kraken_live",
     "TG_MIRROR_PNL_SCORECARDS_CHAT_ID": "pnl_scorecards",
     "TG_MIRROR_DAILY_LEDGER_CHAT_ID": "daily_ledger",
     "TG_MIRROR_ANNOUNCEMENTS_CHAT_ID": "announcements",
@@ -303,6 +324,22 @@ async def _post_webhook(
         return resp.status_code, dict(resp.headers), resp.text
 
 
+async def _post_bot(
+    channel_id: str, data: dict[str, Any], files: dict[str, Any] | None = None
+) -> tuple[int, dict[str, str], str]:
+    """Post straight to a channel with the bot token (webhook-independent fallback)."""
+    import httpx
+
+    url = f"https://discord.com/api/v10/channels/{channel_id}/messages"
+    headers = {"Authorization": f"Bot {BOT_TOKEN}"}
+    async with httpx.AsyncClient(timeout=TIMEOUT_SEC) as cli:
+        if files:
+            resp = await cli.post(url, data=data, files=files, headers=headers)
+        else:
+            resp = await cli.post(url, json=data, headers=headers)
+        return resp.status_code, dict(resp.headers), resp.text
+
+
 class DiscordMirror:
     """Non-blocking Telegram->Discord mirror worker (dedup + rate-limit aware)."""
 
@@ -315,11 +352,15 @@ class DiscordMirror:
         queue_size: int = QUEUE_MAXSIZE,
         send: Any = None,
         dlq: DeadLetterStore | None = None,
+        bot_send: Any = None,
+        channels: dict[str, str] | None = None,
     ) -> None:
         self._webhooks = webhooks or WebhookResolver()
         self._store = store or MirroredMessageStore()
         self._routing = routing if routing is not None else load_routing()
         self._send = send or _post_webhook
+        self._bot_send = bot_send or _post_bot
+        self._channels = channels if channels is not None else load_channel_map()
         self._dlq = dlq or DeadLetterStore()
         self._queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=queue_size)
         self._worker_task: asyncio.Task | None = None
@@ -390,15 +431,17 @@ class DiscordMirror:
         if not key:
             return False
         url = self._webhooks.url_for(key)
-        if not url:
+        ch_id = self._channels.get(key, "")
+        # A dead/missing webhook must never drop a live call: fall back to the bot sender.
+        if not url and not (ch_id and BOT_TOKEN):
             return False
         if self._store.already_mirrored(tg_chat_id, tg_message_id):
             return False
         data, files = self.build_payload(text, key=key, image_bytes=image_bytes)
         try:
             self._queue.put_nowait(
-                {"key": key, "url": url, "data": data, "files": files, "text": text,
-                 "tg_chat_id": str(tg_chat_id), "tg_message_id": int(tg_message_id)}
+                {"key": key, "url": url, "channel_id": ch_id, "data": data, "files": files,
+                 "text": text, "tg_chat_id": str(tg_chat_id), "tg_message_id": int(tg_message_id)}
             )
         except asyncio.QueueFull:
             # Never drop: persist to the durable dead-letter queue for later retry.
@@ -443,11 +486,16 @@ class DiscordMirror:
                 self._queue.task_done()
 
     async def _deliver(self, item: dict[str, Any]) -> None:
-        url = item["url"]
-        await self._wait_if_limited(url)
+        url = str(item.get("url") or "")
+        orig_url = url
+        ch_id = str(item.get("channel_id") or "")
+        await self._wait_if_limited(url or ch_id)
         for _attempt in range(2):
-            status, headers, body = await self._send(url, item["data"], item["files"])
-            self._update_bucket(url, headers)
+            if url:
+                status, headers, body = await self._send(url, item["data"], item["files"])
+            else:
+                status, headers, body = await self._bot_send(ch_id, item["data"], item["files"])
+            self._update_bucket(url or ch_id, headers)
             if status in (200, 204):
                 self._store.record(
                     item["tg_chat_id"], item["tg_message_id"],
@@ -459,9 +507,15 @@ class DiscordMirror:
                 logger.warning("discord_mirror 429 on %s, sleep %.2fs", item["key"], retry_after)
                 await asyncio.sleep(retry_after)
                 continue
+            if status in (403, 404) and url and ch_id and BOT_TOKEN:
+                # Dead/unauthorised webhook -> retry once straight through the bot.
+                logger.warning("discord_mirror: webhook HTTP %s on %s -> bot fallback to %s",
+                               status, item.get("key"), ch_id)
+                url = ""
+                continue
             logger.warning("discord_mirror rejected HTTP %s: %s", status, str(body)[:160])
             self._dlq.add(tg_chat_id=item.get("tg_chat_id"), tg_message_id=item.get("tg_message_id"),
-                          key=item.get("key", ""), url=url, text=item.get("text", ""),
+                          key=item.get("key", ""), url=orig_url, text=item.get("text", ""),
                           reason=f"http_{status}")
             return
 
@@ -543,6 +597,7 @@ __all__ = [
     "footer_text",
     "ledger_dedup_key",
     "ledger_prefix",
+    "load_channel_map",
     "load_routing",
     "mask_url",
 ]

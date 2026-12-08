@@ -88,5 +88,28 @@ data/calibration_history/
 data/tuning_snapshots/
 data/fee_schedule.*
 
+# Discord cleanup-pass runtime artefacts (logs/exports produced by the organize + repair scripts)
+data/*.out
+data/*.err
+data/whrepair*.txt
+data/webhook_health.txt
+data/discord_channels_*.txt
+data/purge*.out
+data/gap.*
+data/backfill.*
+
+# Ad-hoc root audit scripts (never part of the package)
+/_cap*.py
+/_ch*.py
+/_db.py
+/_dry.py
+/_fb.py
+/_m.py
+/_mr.py
+/_p.py
+/_perm.py
+/_survey.py
+/_wh*.py
+
 
 

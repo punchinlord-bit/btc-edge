@@ -1068,3 +1068,70 @@ new group's chat/topic ids after Phase 2. Dead-letter is currently log-only.
 - **Safety:** no tokens/webhook URLs hardcoded (all `.env`); no mass-DM/spam; no `whale_shark` algorithmic logic touched (only outbound `SquidListener` mirrors + wallet-config read/write hooks).
 ---
 
+## Discord integration repair & pirate re-skin (2026-12-08)
+
+Follow-up to the Telegram backfill: the raw replay was *structurally* complete but visually and
+operationally wrong (junk service cards, detached `media · msg XXXX` embeds, an unorganized
+server, dead webhooks). This pass fixes the whole Discord integration end-to-end.
+
+### 1. Bot permissions + channel structure
+
+- **Permissions were the blocker and now work.** Verified live: `GET /guilds/{id}/channels` → 200,
+  `POST /channels/{id}/messages/bulk-delete` → 204 (Manage Messages), `PATCH /channels/{id}` → 200
+  (Manage Channels), `POST /channels/{id}/webhooks` → 200 (Manage Webhooks).
+- Required OAuth2 integer = **125968** (`View Channels|Manage Channels|Manage Messages|Send
+  Messages|Embed Links|Attach Files|Read Message History`):
+  `https://discord.com/oauth2/authorize?client_id=1579253792442945658&scope=bot%20applications.commands&permissions=125968&guild_id=1579198784179536097`
+- **Note:** the apparent “mojibake” in category names was a PowerShell console artifact — the API
+  returns correct `🏴‍☠️`. Names were still normalized for consistency.
+- **`scripts/discord_organize.py`** (new, idempotent): renames every category/channel to a clean
+  `emoji・kebab-name` (no leading-`-` slugs), re-parents the two **orphaned** channels
+  (`chart-terminal-feed`, `🎯-15m-btc-live-calls` had `parent_id=null`), and creates missing
+  channels. Layout: `⚔️・primary-calls`, `📈・15m-btc-calls`, `📊・charts-radar`,
+  `📡・fleet-wire`, `🐙・kraken-live-calls` (new `1579834875865858188`), `🏆・pnl-scorecards`,
+  `📒・daily-ledger`, `📢・captains-dispatches`, plus the GANGPLANK / QUARTERS / ENGINE ROOM sets.
+
+### 2. Junk cleanup + pirate formatting
+
+- `scripts/discord_organize.py --purge` **removed 2,921 raw-backfill messages** (service noise,
+  detached media cards, raw `SERVICE · migrated` / `OTHER · migrated` posts); the ledger's Discord
+  state was then reset with the new `--mode discord-reset`.
+- **`scripts/migrate_telegram_full.py`:**
+  - `MIGRATE_SKIP_SERVICE` (default **ON**) — Telegram `joined/boosted/created-topic/date-banner`
+    service events are no longer ingested **or** mirrored.
+  - Pirate styling: `KIND_TITLE` (`⚔️ Black Pearl Call`, `🏆 Graded Wager`, `📢 Captain's Dispatch`,
+    `📡 Fleet Wire`), per-kind `KIND_COLOR`, Kraken purple, footer
+    `🏴‍☠️ The Black Pearl · 15M BTC Desk` — the literal `· migrated` wording is gone.
+  - Media attaches to the **same embed** via `attachment://`; the standalone `media · msg XXXX`
+    card survives only for legacy rows with no stored message id.
+  - Webhook URLs resolve from `data/discord_webhooks.db` (repaired) with a `.env` fallback.
+  - New `--mode discord-reset` clears `dest_discord_msg_id` / `media_applied` / `pinned_applied`.
+
+### 3. Live routing repaired
+
+- **10 of 19 webhooks were dead (404)**, including `DISCORD_WEBHOOK_VIP_KRAKEN` — the reason Kraken
+  calls were silently dropped. **`scripts/discord_repair_webhooks.py`** (new) validates every route
+  and **mints a fresh webhook via the bot** when dead/stale, upserting into
+  `data/discord_webhooks.db` → **11/11 routes live**.
+- **`src/btc_edge/discord_mirror.py`:** added the `kraken_live` route + `TG_MIRROR_KRAKEN_CHAT_ID`
+  and a **bot-token sender fallback** (`_post_bot`, `load_channel_map`) so a dead/missing webhook
+  (or a `403/404`) retries once through the bot rather than dropping the call. The SQLite
+  `DeadLetterStore` still captures anything that cannot be delivered.
+- **`scripts/backfill_pnl_to_discord.py`:** Kraken settlements now route to `kraken_live` (their own
+  channel) instead of being mixed into `pnl_scorecards`.
+
+### 4. Clean backfill + live verification
+
+- Clean re-post (media + real pins): dry-run preview **2017 posted / 45 service skipped** —
+  `live_calls 913`, `pnl_scorecards 631`, `kraken_live 426`, `news 44`, `announcements 3`.
+  All 352 media markers resolve, so media attaches inline.
+- **Live Primary + Kraken test calls verified in their channels** (`scripts/live_mirror_probe.py`):
+  `⚔️ Black Pearl Call` → `⚔️・primary-calls`, `🐙 Kraken Live Call` → `🐙・kraken-live-calls`,
+  `dlq_pending=0`.
+- **Dead-webhook fallback verified** (`scripts/live_fallback_probe.py`): bogus webhook →
+  `webhook HTTP 404 on live_calls -> bot fallback` → delivered (`Black Pearl Quartermaster`),
+  `dlq_pending=0`.
+- `ruff check` on every touched file → **All checks passed**; scoped `pytest` → **passed**.
+
+---
+
