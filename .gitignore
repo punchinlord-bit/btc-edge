@@ -98,18 +98,8 @@ data/purge*.out
 data/gap.*
 data/backfill.*
 
-# Ad-hoc root audit scripts (never part of the package)
-/_cap*.py
-/_ch*.py
-/_db.py
-/_dry.py
-/_fb.py
-/_m.py
-/_mr.py
-/_p.py
-/_perm.py
-/_survey.py
-/_wh*.py
+# Ad-hoc root audit scripts (throwaway probes; never part of the package)
+/_*.py
 
 
 

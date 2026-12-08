@@ -1124,9 +1124,13 @@ server, dead webhooks). This pass fixes the whole Discord integration end-to-end
 
 ### 4. Clean backfill + live verification
 
-- Clean re-post (media + real pins): dry-run preview **2017 posted / 45 service skipped** —
-  `live_calls 913`, `pnl_scorecards 631`, `kraken_live 426`, `news 44`, `announcements 3`.
-  All 352 media markers resolve, so media attaches inline.
+- Clean re-post **COMPLETED**: `posted=2017 / 2062` (`service_skipped=45` — no service noise),
+  `media_applied=352/352` (inlined into the same embed), `pins_ok=5 / pins_fallback=0`
+  (**real pinning now works** — the previous pass was 0/5 because the old posts had no message
+  ids; re-posting with `?wait=true` supplied real snowflakes, and the bot now has Manage Messages).
+  Per-channel: `live_calls 913`, `pnl_scorecards 631`, `kraken_live 426`, `news 44`,
+  `announcements 3`. Discord confirms **5 pins** on the server (primary-calls 2, pnl-scorecards 1,
+  kraken-live-calls 1, captains-dispatches 1) and the **DLQ is empty (0 rows)**.
 - **Live Primary + Kraken test calls verified in their channels** (`scripts/live_mirror_probe.py`):
   `⚔️ Black Pearl Call` → `⚔️・primary-calls`, `🐙 Kraken Live Call` → `🐙・kraken-live-calls`,
   `dlq_pending=0`.
