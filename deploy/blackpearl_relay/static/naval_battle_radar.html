@@ -33,12 +33,13 @@
   --mono: ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,"Liberation Mono",monospace;
 }
 *{box-sizing:border-box}
-html,body{margin:0;height:100%;background:var(--sky2);color:var(--ink);font-family:var(--mono);overflow:hidden}
-#stage{position:fixed;inset:0}
-canvas#radar{position:absolute;inset:0;width:100%;height:100%;display:block}
-#top{position:absolute;top:0;left:0;right:0;padding:8px 10px;display:grid;
+html,body{margin:0;height:100%;background:var(--sky2);color:var(--ink);font-family:var(--mono);
+  overflow:hidden;overscroll-behavior:none;touch-action:manipulation;-webkit-text-size-adjust:100%}
+#stage{position:fixed;top:0;right:0;bottom:0;left:0;inset:0}
+canvas#radar{position:absolute;top:0;left:0;width:100%;height:100%;display:block;touch-action:none}
+#top{position:absolute;top:0;left:0;right:0;padding:8px 10px;display:grid;max-width:100%;
   grid-template-columns:repeat(5,minmax(0,1fr)) minmax(230px,1.7fr);gap:6px;pointer-events:none}
-.cell{background:var(--parch);border:1px solid var(--brass);border-radius:6px;padding:6px 10px;
+.cell{background:var(--parch);border:1px solid var(--brass);border-radius:6px;padding:6px 10px;overflow:hidden;
   box-shadow:0 2px 0 rgba(124,86,15,.35),inset 0 0 0 1px rgba(255,255,255,.55);min-width:0}
 .k{font-size:10px;letter-spacing:.14em;color:var(--ink2);text-transform:uppercase;white-space:nowrap}
 .v{font-size:20px;font-weight:800;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums;color:var(--ink)}
@@ -53,10 +54,10 @@ canvas#radar{position:absolute;inset:0;width:100%;height:100%;display:block}
 @keyframes blink{50%{opacity:.55}}
 #clock.low{color:var(--amber)} #clock.crit{color:var(--crimson);animation:blink .6s steps(2,end) infinite}
 #bottom{position:absolute;left:0;right:0;bottom:0;padding:8px 10px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;
-  background:linear-gradient(0deg,rgba(247,238,214,.96),rgba(247,238,214,0))}
+  max-width:100%;background:linear-gradient(0deg,rgba(247,238,214,.96),rgba(247,238,214,0))}
 #bottom label{font-size:10px;letter-spacing:.14em;color:var(--ink2);text-transform:uppercase}
 #strikeIn{background:#fffdf4;color:var(--ink);border:1px solid var(--brass);border-radius:6px;padding:8px 10px;
-  font:700 14px var(--mono);width:170px;outline:none}
+  font:700 14px var(--mono);width:170px;max-width:40vw;outline:none}
 #strikeIn:focus{border-color:var(--ice);box-shadow:0 0 0 2px rgba(15,111,147,.2)}
 #strikeIn.bad{border-color:var(--crimson);animation:blink .25s steps(2,end) 3}
 button{background:linear-gradient(180deg,#fbf3dd,#e7d6a8);color:var(--ink);border:1px solid var(--brass);border-radius:6px;padding:8px 12px;
@@ -67,13 +68,28 @@ button:hover{border-color:var(--brass2);filter:brightness(1.03)} button:active{t
 .chip.ok{color:var(--emerald);border-color:rgba(12,143,91,.55)}
 .chip.bad{color:var(--crimson);border-color:rgba(183,50,39,.6)}
 .chip.mid{color:var(--amber);border-color:rgba(168,100,10,.6)}
-/* FULLSIZE: real Fullscreen API + CSS full-container fallback (embedded iframes) */
-body.fs-fallback #stage{position:fixed;inset:0;z-index:2147483000;background:var(--sky2)}
+/* FULLSIZE: real Fullscreen API + CSS full-container fallback (embedded/sandboxed/mobile) */
+body.fs-fallback #stage{position:fixed;top:0;right:0;bottom:0;left:0;inset:0;z-index:2147483000;background:var(--sky2)}
 body.fs-fallback #top,body.fs-fallback #bottom{z-index:2147483001}
+/* Responsive: tablet, phone, tiny, and short-landscape (mobile keyboard / orientation) */
 @media (max-width:900px){
   #top{grid-template-columns:repeat(2,minmax(0,1fr))}
   #cellEdge{grid-column:1 / -1;padding:10px}
   .v{font-size:16px}
+}
+@media (max-width:560px){
+  #top{padding:6px;gap:4px} #bottom{padding:6px;gap:6px}
+  .cell{padding:5px 8px} .v{font-size:15px} .k,.s{font-size:9px}
+  #strikeIn{width:120px} #clock{font-size:18px}
+}
+@media (max-width:380px){
+  .v{font-size:13px} .k,.s{font-size:8.5px} #bottom label{display:none} #strikeIn{width:96px}
+}
+@media (max-height:560px){
+  #top{padding:5px 8px} #bottom{padding:5px 8px} .v{font-size:14px} .k,.s{font-size:9px}
+}
+@media (prefers-reduced-motion: reduce){
+  #clock.crit,#cellEdge.stale,#strikeIn.bad{animation:none}
 }
 </style>
 </head>
@@ -192,7 +208,8 @@ function setClass(node, cls) { if (node._c !== cls) { node._c = cls; node.classN
 // where the iframe lacks allow="fullscreen". Either way we re-size the canvas and
 // refresh devicePixelRatio immediately.
 var fsFallback = false;
-function isFull() { return document.fullscreenElement || document.webkitFullscreenElement || fsFallback; }
+function fullscreenElement() { return document.fullscreenElement || document.webkitFullscreenElement || document.msFullscreenElement || null; }
+function isFull() { return fullscreenElement() || fsFallback; }
 function refreshCanvas() {
   if (window.requestAnimationFrame) requestAnimationFrame(function () { resize(); });
   else resize();
@@ -214,24 +231,31 @@ function exitCssFallback() {
 function leaveFull() {
   if (document.exitFullscreen) { document.exitFullscreen().catch(function () { exitCssFallback(); }); }
   else if (document.webkitExitFullscreen) { document.webkitExitFullscreen(); }
+  else if (document.msExitFullscreen) { document.msExitFullscreen(); }
   else { exitCssFallback(); }
 }
 function toggleFull() {
   if (fsFallback) { exitCssFallback(); return; }
-  if (document.fullscreenElement || document.webkitFullscreenElement) { leaveFull(); return; }
+  if (fullscreenElement()) { leaveFull(); return; }
   var node = document.documentElement;
-  var req = node.requestFullscreen || node.webkitRequestFullscreen;
+  var req = node.requestFullscreen || node.webkitRequestFullscreen || node.msRequestFullscreen;
   if (req) {
     try {
       var pr = req.call(node, { navigationUI: 'hide' });
       if (pr && pr.catch) pr.catch(function () { enterCssFallback(); });
     } catch (e) { enterCssFallback(); }
     setTimeout(refreshCanvas, 60);
-  } else { enterCssFallback(); }
+  } else { enterCssFallback(); }   // iOS Safari / sandboxed iframe: full-container CSS fallback
 }
 function onFsChange() { lastTs = 0; refreshCanvas(); setFullButton(); }
+function onFsError() { if (!fullscreenElement()) enterCssFallback(); }
+function onFsKeydown(e) { if (e.key === 'Escape' && fsFallback) exitCssFallback(); }
 document.addEventListener('fullscreenchange', onFsChange);
 document.addEventListener('webkitfullscreenchange', onFsChange);
+document.addEventListener('msfullscreenchange', onFsChange);
+document.addEventListener('fullscreenerror', onFsError);
+document.addEventListener('webkitfullscreenerror', onFsError);
+document.addEventListener('keydown', onFsKeydown);
 if (el.fullBtn) el.fullBtn.addEventListener('click', toggleFull);
 
 var nf2 = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -241,6 +265,11 @@ var nf1 = new Intl.NumberFormat('en-US', { minimumFractionDigits: 1, maximumFrac
 /* CANVAS SIZING + CACHED BACKGROUND                                   */
 /* ================================================================== */
 var W = 0, H = 0, dpr = 1;
+// Performance guard: on low-end devices / sustained low FPS we cap DPR at 2 and
+// drop the heaviest weather layers, so a multi-hour run stays smooth. Reduced-motion
+// also disables the screen shake (accessibility + weak GPUs).
+var lowFx = false, REDUCED_MOTION = false, fpsEma = 60, fpsLowAt = 0, fpsHighAt = 0;
+try { REDUCED_MOTION = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches); } catch (e) { /* ignore */ }
 var bg = document.createElement('canvas'), bgx = bg.getContext('2d');
 var vig = document.createElement('canvas'), vigx = vig.getContext('2d');
 var horizonY = 150, waterY = 400, SC = 1, SCbase = 1;
@@ -257,7 +286,7 @@ function mulberry32(a) {
 }
 
 function resize() {
-  dpr = Math.min(window.devicePixelRatio || 1, 3);
+  dpr = Math.min(window.devicePixelRatio || 1, lowFx ? 2 : 3);
   W = Math.max(320, canvas.clientWidth || window.innerWidth);
   H = Math.max(320, canvas.clientHeight || window.innerHeight);
   canvas.width = Math.round(W * dpr);
@@ -780,7 +809,8 @@ function update(dt, t) {
 
   shake *= Math.exp(-dt * 9);
   lightning *= Math.exp(-dt * 7);
-  if (S.decay > 0.45 && Math.random() < S.decay * 0.25 * dt * 3) lightning = 1;
+  if (REDUCED_MOTION) { shake = 0; lightning = 0; }
+  else if (S.decay > 0.45 && Math.random() < S.decay * 0.25 * dt * 3) lightning = 1;
 
   if (S.stale) return;                                   // freeze firing + all projectiles/particles while the feed is dead
 
@@ -1128,15 +1158,17 @@ function drawStorm(t) {
   ctx.save(); ctx.translate(W, 0); ctx.scale(-1, 1);
   ctx.drawImage(wallSprite, 0, 0, 256, 256, 0, 0, wallL, H);
   ctx.restore();
-  // rain streaks in the wall
-  ctx.strokeStyle = '#dff0ff'; ctx.lineWidth = 1; ctx.globalAlpha = a * 0.30;
-  ctx.beginPath();
-  for (k = 0; k < RAIN_N; k++) {
-    var ry = (RAIN_Y[k] * H + t * RAIN_V[k]) % H, rx = RAIN_X[k] * wallL;
-    ctx.moveTo(rx, ry); ctx.lineTo(rx - 5, ry + 14);
-    ctx.moveTo(W - rx, ry); ctx.lineTo(W - rx - 5, ry + 14);
+  // rain streaks in the wall (skipped on the low-FX path)
+  if (!lowFx) {
+    ctx.strokeStyle = '#dff0ff'; ctx.lineWidth = 1; ctx.globalAlpha = a * 0.30;
+    ctx.beginPath();
+    for (k = 0; k < RAIN_N; k++) {
+      var ry = (RAIN_Y[k] * H + t * RAIN_V[k]) % H, rx = RAIN_X[k] * wallL;
+      ctx.moveTo(rx, ry); ctx.lineTo(rx - 5, ry + 14);
+      ctx.moveTo(W - rx, ry); ctx.lineTo(W - rx - 5, ry + 14);
+    }
+    ctx.stroke();
   }
-  ctx.stroke();
   // crackling leading edge
   ctx.globalCompositeOperation = 'lighter';
   ctx.strokeStyle = hot ? '#ff5a6e' : '#e7bd70'; ctx.lineWidth = 2; ctx.globalAlpha = a * (0.35 + 0.25 * Math.sin(t * 9));
@@ -1152,7 +1184,7 @@ function drawStorm(t) {
     if (y === 0) ctx.moveTo(jx2, y); else ctx.lineTo(jx2, y);
   }
   ctx.stroke();
-  if (lightning > 0.03) {
+  if (!lowFx && lightning > 0.03) {
     ctx.globalAlpha = lightning * 0.28; ctx.fillStyle = '#cfd8ff';
     ctx.fillRect(0, 0, wallL, H); ctx.fillRect(W - wallL, 0, wallL, H);
   }
@@ -1344,20 +1376,44 @@ function frame(ts) {
   update(dt, t);
   render(t);
   S.frames++;
+  perfGuard(dt);
+}
+
+// Framerate governor: hysteresis on a small EMA so a transient spike never flips
+// quality, but a genuinely slow device (phone, weak GPU, a throttled 24/7 tab)
+// drops to the cheaper path (DPR<=2 + no rain/lightning) and recovers when it can.
+function perfGuard(dt) {
+  if (dt <= 0) return;
+  fpsEma += (1 / dt - fpsEma) * 0.06;
+  var now = performance.now();
+  if (!lowFx && fpsEma < 30) {
+    if (!fpsLowAt) fpsLowAt = now;
+    else if (now - fpsLowAt > 4000) { lowFx = true; fpsLowAt = 0; resize(); }
+  } else fpsLowAt = 0;
+  if (lowFx && fpsEma > 48) {
+    if (!fpsHighAt) fpsHighAt = now;
+    else if (now - fpsHighAt > 8000) { lowFx = false; fpsHighAt = 0; resize(); }
+  } else fpsHighAt = 0;
 }
 
 /* ================================================================== */
 /* BOOT                                                                */
 /* ================================================================== */
-var rafId = 0, ivSim = 0, ivWatch = 0, ivHud = 0, ro = null, cleaned = false;
+var rafId = 0, ivSim = 0, ivWatch = 0, ivHud = 0, ro = null, cleaned = false, dprMql = null, dprMqlFn = null;
 
 function onResize() { lastTs = 0; resize(); }
 window.addEventListener('resize', onResize);
+window.addEventListener('orientationchange', onResize);
+// devicePixelRatio changes when a window moves between displays or a phone rotates;
+// re-arm a one-shot matcher each time (tracked so cleanup() can detach it).
 (function watchDpr() {
   try {
     var mq = window.matchMedia('(resolution: ' + (window.devicePixelRatio || 1) + 'dppx)');
+    dprMql = mq;
     var fn = function () { resize(); watchDpr(); };
+    dprMqlFn = fn;
     if (mq.addEventListener) mq.addEventListener('change', fn, { once: true });
+    else if (mq.addListener) mq.addListener(fn);
   } catch (e) { /* ignore */ }
 })();
 function onVis() { lastTs = 0; if (!document.hidden && !cleaned && rafId === 0) rafId = requestAnimationFrame(frame); }
@@ -1393,15 +1449,28 @@ function cleanup() {
   try { tl.destroy(); } catch (e) { /* ignore */ }
   if (ro) { ro.disconnect(); ro = null; }
   window.removeEventListener('resize', onResize);
+  window.removeEventListener('orientationchange', onResize);
   document.removeEventListener('visibilitychange', onVis);
   document.removeEventListener('fullscreenchange', onFsChange);
   document.removeEventListener('webkitfullscreenchange', onFsChange);
+  document.removeEventListener('msfullscreenchange', onFsChange);
+  document.removeEventListener('fullscreenerror', onFsError);
+  document.removeEventListener('webkitfullscreenerror', onFsError);
+  document.removeEventListener('keydown', onFsKeydown);
+  if (dprMql) {
+    try {
+      if (dprMqlFn && dprMql.removeEventListener) dprMql.removeEventListener('change', dprMqlFn);
+      else if (dprMqlFn && dprMql.removeListener) dprMql.removeListener(dprMqlFn);
+    } catch (e) { /* ignore */ }
+    dprMql = null; dprMqlFn = null;
+  }
   document.body.classList.remove('fs-fallback');
 }
 window.addEventListener('pagehide', cleanup);
 window.addEventListener('beforeunload', cleanup);
 
-window.__radar = { S: S, pearl: pearl, navy: navy, projs: projs, parts: parts, fireShot: fireShot, onTrade: onTrade, cleanup: cleanup, pools: { PROJ_N: PROJ_N, PART_N: PART_N } };
+window.__radar = { S: S, pearl: pearl, navy: navy, projs: projs, parts: parts, fireShot: fireShot, onTrade: onTrade, cleanup: cleanup, pools: { PROJ_N: PROJ_N, PART_N: PART_N },
+  diag: function () { return { fps: Math.round(fpsEma), dpr: dpr, lowFx: lowFx, reducedMotion: REDUCED_MOTION, W: W, H: H, full: !!isFull(), telemStale: S.telemStale }; } };
 })();
 </script>
 </body>

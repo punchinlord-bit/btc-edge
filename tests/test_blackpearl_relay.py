@@ -108,7 +108,7 @@ def test_naval_route_serves_radar(monkeypatch):
     assert "ROYAL NAVY" in r.text
     # The dashboard now embeds the naval radar (rocket section removed).
     home = client.get("/")
-    assert "naval_battle_radar.html" in home.text
+    assert "/naval?v=2" in home.text
     assert "/rocket" not in home.text
 
 
@@ -221,4 +221,40 @@ def test_ws_telemetry_streams_with_token(monkeypatch):
         frame = json.loads(ws.receive_text())
     assert frame.get("type") == "telemetry"
     assert "strike" in frame and "spot" in frame
+
+
+def test_universal_cache_and_sniff_headers(monkeypatch):
+    """Every HTTP response is nosniff; /api/* and the HTML entry points are no-store."""
+    from fastapi.testclient import TestClient
+
+    mod = _load_server(monkeypatch)
+    client = TestClient(mod.app)
+    api = client.get("/api/btc-15m/telemetry")
+    assert api.headers.get("x-content-type-options") == "nosniff"
+    assert "no-store" in api.headers.get("cache-control", "")
+    home = client.get("/naval")
+    assert home.headers.get("x-content-type-options") == "nosniff"
+    assert "no-store" in home.headers.get("cache-control", "")
+    assert home.headers.get("referrer-policy") == "no-referrer"
+
+
+def test_radar_asset_is_self_contained_and_compatible(monkeypatch):
+    """The radar must keep its compat guards, perf governor, and no foreign buttons."""
+    import re
+
+    html = (RELAY.parent / "static" / "naval_battle_radar.html").read_text(encoding="utf-8")
+    for needle in (
+        "msRequestFullscreen",          # cross-browser fullscreen
+        "fs-fallback",                  # CSS full-container fallback
+        "ResizeObserver",               # embedded/iframe resize
+        "prefers-reduced-motion",       # accessibility
+        "function perfGuard",           # 24/7 framerate governor
+        "?sim=1",
+    ):
+        assert needle in html, needle
+    # Fullscreen/inset must not rely on `inset` alone (old iOS Safari).
+    assert "top:0;right:0;bottom:0;left:0" in html
+    # No non-ASCII button labels remain (English-only controls).
+    buttons = re.findall(r"<button[^>]*>(.*?)</button>", html, re.S)
+    assert buttons and all(all(ord(c) < 128 for c in b) for b in buttons), buttons
 

@@ -47,6 +47,22 @@ app = FastAPI(title="Black Pearl Relay", docs_url=None, redoc_url=None)
 # Serve the full Black Pearl dashboard's static assets (css/js/boat/rocket).
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 
+
+@app.middleware("http")
+async def _harden_headers(request: Request, call_next):
+    """Universal cache / sniff / referrer hygiene on every HTTP response.
+
+    ``/api/*`` is always ``no-store`` so a member's browser, VPN, or webview can
+    never serve a stale snapshot; the HTML entry points set no-store themselves.
+    ``nosniff`` + ``no-referrer`` are cheap and safe across every browser.
+    """
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = NO_STORE
+    return response
+
 #: Telemetry older than this is flagged stale so a frozen strike can never be
 #: mistaken for a live one (the engine pushes every 1s; 6s == ~6 missed pushes).
 TELEM_STALE_MS = 6000
