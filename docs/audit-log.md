@@ -1288,4 +1288,100 @@ Post-reconcile `audit`/`verify` → **`tier_drift: 0`**, structure **29/29**, DL
 
 ---
 
+## Strike / start-price accuracy: exact, immutable, auditable anchor (2026-12-08)
+
+Root-cause pass on the reported `47592.13` graph anchor vs `47575.74` true window-open price
+(~16.39 pt discrepancy).
+
+### 1. Root cause (verified from code)
+
+There were **two independent anchors sharing the name "anchor"**, and the strike itself was
+derived from a boundary-straddling average:
+
+| # | Mechanism | Code | Effect |
+| --- | --- | --- | --- |
+| 1 | **Forecast origin mislabelled** | `state_publisher._forecast_fan()` emitted `"anchor_price": round(last, 2)` — the latest close at render time, **not** the strike | A chart reading `anchor_price` draws the *current* price; a ~16 pt drift is normal |
+| 2 | **Straddling 60s TWAP** | `trading_loop._sync_window`: `ref = time_weighted_average(price_history, 60, now)` where `now` is the **rollover-detection instant**, not `t0` | Blends `60-δ` s of the old window with `δ` s of the new one |
+| 3 | **Stale carryover on a gap** | `if ref is not None and venue == "kalshi": self.state.open_strike = ref` | A feed gap at `t0` skipped the assignment, leaving the **previous window's** anchor displayed |
+| 4 | **Restart drift** | `price_history` is in-memory | A mid-window restart recomputed the "open" from the restart instant |
+| 5 | **No immutability / provenance** | — | Nothing recorded which window an anchor belonged to, so a wrong value was undetectable |
+
+**Verified**: mechanisms 1–5 are all present in the code (read directly).
+**Not verified**: which one produced the specific `47592.13` — no persisted relay payload
+containing `anchor_price`/`47592.13` exists locally (`grep` over `data/`, `logs/`, `reports/`
+found nothing), so the exact incident artefact is unavailable. The reproduction below shows
+mechanism 2 produces that number **exactly**.
+
+### 2. Fix
+
+New `src/btc_edge/features/strike_anchor.py` — a pure, dependency-injected resolver:
+
+- **`price_at_t0(ticks, t0)`** — deterministic precedence: exact print (±`EXACT_EPS_SEC`=0.5s) →
+  last print at/just before `t0` (±`PRIOR_LOOKBACK_SEC`=5s) → first print just after `t0`
+  (±`NEAREST_TOL_SEC`=3s). **Never** averages across the boundary.
+- **`StrikeAnchorResolver`** — resolves once per `window_id` and **locks**; precedence:
+  existing lock (memory → durable) → venue `floor_strike` (`AUTHORITATIVE`) → the `t0` print
+  (`LOCKED`) → fresh spot **only within `STALE_AFTER_SEC`=30s of `t0`** → else
+  `PENDING`/`STALE` (explicitly **not usable**).
+- **`StrikeAnchorStore`** — SQLite with `INSERT OR IGNORE`, so a lock is immutable at the
+  storage layer and survives a restart.
+- Provenance payload: `window_id`, `anchor_price`, `anchor_ts`, `t0`, `source`,
+  `resolution_mode`, `resolved_at`, `tick_age_sec`, `sample_count`, `locked`, `usable`.
+
+Wiring:
+- `trading_loop._sync_window` → `_anchor_window_open(...)` for the BTC 15m window (settlement
+  reference `w["open_price"]` deliberately **unchanged** — separate concern, lower blast radius).
+  An unresolvable anchor now **clears** `open_strike` instead of leaving a stale value.
+- `EngineState.open_strike_anchor` carries the provenance.
+- `state_publisher.build_payload` → strike precedence `floor_strike` → locked anchor →
+  legacy `open_strike`; new `strike_source` value **`engine_anchor`**; new `strike_anchor`
+  provenance block. `_forecast_fan` now emits **`origin_price`/`origin_ts`** with
+  `anchor_kind="forecast_origin"` (old `anchor_price` kept as a documented alias).
+
+---
+
+### 3. Verification
+
+- **`pytest`**: `tests/test_strike_anchor.py` **28 tests** + `test_blackpearl_relay.py` +
+  `test_live_feed.py` → **72 passed, exit 0**. Covers exact `t0`, sub-epsilon jitter, prior/late
+  ticks, out-of-order ticks, junk prices, gap-at-`t0`, duplicate/replay, restart-mid-window,
+  no-cross-window carryover, lock immutability, spot-fallback bounds, payload integration and
+  the loop hook.
+- **`scripts/verify_strike_anchor.py`** (real captured data — `data/btc_15m_brain.db`
+  `window_outcomes` × `data/whale_shark_ledger.db` `whale_shark_ticks`):
+  - **[A] authoritative path: 2778/2778 exact + immutable → PASS**
+  - **[B] independent tick path: INCONCLUSIVE (advisory)** — only 10 windows have a captured
+    tick within the resolver's tolerance (1144 ticks over ~2.6M s); explicitly not gated.
+  - **[D] reported offset case: PASS** — legacy 60s TWAP at `t0+75s` = **47592.13** (exactly the
+    reported value), new anchor = **47575.74**.
+  - **OVERALL: PASS**
+- **`ruff`**: all new/touched-by-me files → **All checks passed**. Two files carry
+  **pre-existing** errors, each proven on pristine HEAD via `git stash`:
+  `trading_loop.py` **14**, `test_blackpearl_relay.py` **3** (total 17, none on my lines).
+
+### 4. Edge cases / failure modes explicitly handled
+
+| Mode | Behaviour |
+| --- | --- |
+| Feed gap at `t0` | Falls forward ≤3 s; otherwise `PENDING`/`STALE` → **no strike drawn** (never reuses the previous window) |
+| Clock skew / late tick | ≤5 s before → `prior_tick`; ≤3 s after → `nearest_tick`; both labelled |
+| Out-of-order ticks | Sorted before selection; result is order-independent |
+| Process restart mid-window | Durable `INSERT OR IGNORE` lock is reused; no recompute from the restart instant |
+| Duplicate / replay | Same `window_id` → same locked anchor; one row per window |
+| Mid-window spot | Rejected as an "open" (>30 s from `t0`) instead of fabricating one |
+| `floor_strike` present | Wins outright (`AUTHORITATIVE`) |
+
+### 5. Rollback / pivot
+
+- Additive and reversible: revert the `trading_loop._anchor_window_open` call sites to restore
+  the old TWAP path; `state_publisher` already falls back to `open_strike` when no anchor
+  exists, so a revert needs no data migration.
+- `data/strike_anchor.db` is created on first use and is safe to delete (anchors re-resolve
+  from `floor_strike`).
+- **Pivot condition**: if the venue stops publishing `floor_strike`, the tick path becomes
+  primary — monitor `strike_source`; a sustained `spot_fallback`/`pending` rate means the 1 s
+  feed is missing `t0` and the `EXACT_EPS_SEC`/`PRIOR_LOOKBACK_SEC` tolerances need review.
+
+---
+
 

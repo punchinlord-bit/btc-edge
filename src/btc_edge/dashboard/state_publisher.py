@@ -58,6 +58,12 @@ def _forecast_fan(candles, p_up, now, window_end):
     mid = last * (1.0 + drift)
     band = last * sigma_t
     return {
+        # NOTE: this is the *forecast origin* (the latest close at render time), NOT
+        # the window strike. It is deliberately named ``origin_price`` so it can
+        # never be mistaken for the strike anchor — that lives in ``strike_anchor``.
+        "anchor_kind": "forecast_origin",
+        "origin_ts": int(now), "origin_price": round(last, 2),
+        # Deprecated aliases retained for older clients; always == origin_*.
         "anchor_time": int(now), "anchor_price": round(last, 2),
         "horizon_seconds": int(horizon), "mid": round(mid, 2),
         "upper_1s": round(mid + band, 2), "lower_1s": round(mid - band, 2),
@@ -86,8 +92,18 @@ def build_payload(state: Any) -> dict[str, Any]:
     kalshi = getattr(state, "kalshi_market", None) or {}
 
     # Strike: prefer Kalshi's own window-open BRTI reference (``floor_strike``,
-    # how the series actually settles), else the engine's 60s-TWAP ``open_strike``.
-    strike = kalshi.get("floor_strike") or getattr(state, "open_strike", None)
+    # how the series actually settles), else the engine's LOCKED, t0-exact anchor
+    # (``open_strike_anchor``), else the legacy ``open_strike`` value. The anchor is
+    # locked per window, so this value can no longer drift on a late tick, a
+    # reconnect or a restart.
+    anchor_raw = getattr(state, "open_strike_anchor", None)
+    anchor = anchor_raw if isinstance(anchor_raw, dict) else None
+    floor = kalshi.get("floor_strike")
+    anchor_price = (anchor or {}).get("anchor_price")
+    anchor_usable = bool((anchor or {}).get("usable")) and anchor_price is not None
+    strike = floor or (anchor_price if anchor_usable else None)
+    if strike is None:
+        strike = getattr(state, "open_strike", None)
     if strike is None:
         strike = kalshi.get("strike")
 
@@ -114,7 +130,14 @@ def build_payload(state: Any) -> dict[str, Any]:
     strike_ok = strike is not None and float(strike) > 0
     window_status = "active" if (in_window and strike_ok) else "pending"
     market_ticker = kalshi.get("ticker")
-    strike_source = "kalshi_floor" if kalshi.get("floor_strike") else ("engine_twap" if strike_ok else "none")
+    if floor:
+        strike_source = "kalshi_floor"
+    elif anchor_usable:
+        strike_source = "engine_anchor"        # locked, t0-exact (new)
+    elif strike_ok:
+        strike_source = "engine_twap"          # legacy: no locked anchor available
+    else:
+        strike_source = "none"
 
     model_prob = getattr(state, "model_prob", None) or {}
     p_up = model_prob.get("kalshi") if isinstance(model_prob, dict) else None
@@ -135,6 +158,9 @@ def build_payload(state: Any) -> dict[str, Any]:
         "btc_price": btc_price,
         "strike": strike,
         "strike_source": strike_source,
+        # Full provenance (window_id / anchor_ts / source / resolution_mode / locked)
+        # so the chart can prove which window's open it is drawing.
+        "strike_anchor": anchor,
         "floor_strike": kalshi.get("floor_strike"),
         "market_ticker": market_ticker,
         "window_start": window_start,

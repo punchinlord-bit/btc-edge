@@ -68,6 +68,9 @@ class EngineState:
         self.window_countdowns: dict[str, float] = {}
         self.brti_60s: float | None = None
         self.open_strike: float | None = None
+        # Provenance for ``open_strike`` (window_id / anchor_ts / source /
+        # resolution_mode) so any chart can prove which window's open it renders.
+        self.open_strike_anchor: dict[str, Any] | None = None
         self.regime: str = "UNKNOWN"
         self.strategy_metrics: dict[str, dict[str, Any]] = {}
         self.equity_curve: list[tuple[float, float]] = []

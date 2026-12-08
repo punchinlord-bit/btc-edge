@@ -133,7 +133,7 @@ def test_telemetry_frame_has_freshness_and_window(monkeypatch):
     assert frame["type"] == "telemetry"
     assert frame["strike"] == 97000.0
     assert frame["p_up"] == 0.62
-    assert frame["strike_source"] in ("engine_twap", "kalshi_floor")
+    assert frame["strike_source"] in ("engine_twap", "engine_anchor", "kalshi_floor")
     assert frame["stale"] is False
     assert frame["age_ms"] >= 0
     assert frame["window_end"] == close_ts

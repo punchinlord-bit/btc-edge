@@ -859,10 +859,13 @@ class TradingLoop:
             spot, price_history = self._venue_spot(venue)
             ref = time_weighted_average(price_history, 60.0, now) or spot
             window_ts = compute_window_ts(now, tf)
+            is_btc_15m = venue == "kalshi" and int(tf) == 900
             if w["window_ts"] is None:
                 w["window_ts"] = window_ts
                 w["open_price"] = ref
-                if ref is not None and venue == "kalshi":
+                if is_btc_15m:
+                    self._anchor_window_open(window_ts, price_history, spot, now)
+                elif ref is not None and venue == "kalshi":
                     self.state.open_strike = ref
                 continue
             if window_ts != w["window_ts"]:
@@ -874,10 +877,62 @@ class TradingLoop:
                 self._shadow_logged.clear()
                 # Flag the rollover so tick() can cancel stale resting orders.
                 self._rollover_venues.add(venue)
-                # Expose the new BTC window-open reference (60s TWAP) to the dashboard/
-                # rocket widgets so their strike line matches the venue's window.
-                if ref is not None and venue == "kalshi":
+                # Expose the new BTC window-open reference to the dashboard / rocket
+                # widgets. It is resolved at the EXACT window open (t0) and LOCKED
+                # for the window, so a late tick, reconnect or restart can never
+                # drift the strike line. Provenance is published alongside it.
+                if is_btc_15m:
+                    self._anchor_window_open(window_ts, price_history, spot, now)
+                elif ref is not None and venue == "kalshi":
                     self.state.open_strike = ref
+
+    def _strike_resolver(self):
+        """Lazily build the durable, lock-once strike-anchor resolver."""
+        resolver = getattr(self, "_anchor_resolver", None)
+        if resolver is not None:
+            return resolver
+        from btc_edge.features.strike_anchor import StrikeAnchorResolver, StrikeAnchorStore
+
+        store = None
+        try:
+            store = StrikeAnchorStore()
+        except Exception as exc:  # noqa: BLE001 - memory-only is still correct
+            logger.warning("strike-anchor store unavailable (%s); memory-only", exc)
+        resolver = StrikeAnchorResolver(store=store)
+        self._anchor_resolver = resolver
+        return resolver
+
+    def _anchor_window_open(self, window_ts: Any, price_history: Any, spot: Any, now: float) -> None:
+        """Resolve + publish the BTC 15m strike anchor for ``window_ts``.
+
+        Prefers the venue's own ``floor_strike`` (the BRTI reference the series
+        settles against), else the tick printed exactly at ``t0``, and **locks**
+        the result for the window. When nothing trustworthy is available it
+        publishes ``open_strike = None`` with an explicit ``resolution_mode`` of
+        ``pending``/``stale`` rather than silently reusing a previous window's
+        value or a boundary-straddling 60s average.
+        """
+        try:
+            kalshi = getattr(self.state, "kalshi_market", None) or {}
+            anchor = self._strike_resolver().resolve(
+                series="KXBTC15M",
+                t0=float(window_ts),
+                ticks=price_history or (),
+                kalshi_floor=kalshi.get("floor_strike"),
+                spot=spot,
+                spot_ts=float(now),
+                now=float(now),
+            )
+            self.state.open_strike = anchor.anchor_price if anchor.usable else None
+            self.state.open_strike_anchor = anchor.as_payload()
+            if not anchor.usable:
+                logger.warning(
+                    "strike anchor unresolved for %s (mode=%s source=%s age=%s)",
+                    anchor.window_id, anchor.resolution_mode.value,
+                    anchor.source.value if anchor.source else None, anchor.tick_age_sec,
+                )
+        except Exception as exc:  # noqa: BLE001 - anchor resolution must never kill the loop
+            logger.warning("strike anchor resolution failed: %s", exc)
 
     def _settle_window(self, tf: int, venue: str) -> None:
         w = self._windows[(tf, venue)]
