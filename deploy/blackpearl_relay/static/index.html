@@ -13,29 +13,35 @@
   <script>
     (function () {
       var tg = window.Telegram && window.Telegram.WebApp;
-      var initData = (tg && tg.initData) || "";
-      var token = new URLSearchParams(location.search).get("token") || "";
+      // KIOSK/stream mode (?kiosk=1) is HARD-ANONYMOUS: never compute or forward
+      // token/initData, and propagate ?kiosk=1 into the embedded frames so they are
+      // anonymous too. Private balances can never reach a public Discord stream.
+      var KIOSK = new URLSearchParams(location.search).get("kiosk") === "1";
+      var initData = (!KIOSK && tg && tg.initData) || "";
+      var token = (!KIOSK && new URLSearchParams(location.search).get("token")) || "";
       var auth = initData ? "initData=" + encodeURIComponent(initData) : token ? "token=" + encodeURIComponent(token) : "";
+      if (KIOSK) document.documentElement.setAttribute("data-kiosk", "1");
       if (tg) {
         tg.ready(); tg.expand();
         try { tg.disableVerticalSwipes(); } catch (e) {}
         try { tg.setHeaderColor("#080d13"); tg.setBackgroundColor("#080d13"); } catch (e) {}
       }
-      // The boat + rocket live inside <iframe> documents that can't see the parent's
-      // Telegram initData or ?token=. Inject the auth into their src so their own
-      // /api fetches authenticate against the relay.
-      function withAuth(u) { return u + (u.indexOf("?") >= 0 ? "&" : "?") + auth; }
+      // The boat + radar live inside <iframe> documents that can't see the parent's
+      // Telegram initData or ?token=. Kiosk passes kiosk=1 (anonymous); otherwise we
+      // inject the auth so their own /api + /ws calls authenticate against the relay.
+      function suffix() { return KIOSK ? "kiosk=1" : auth; }
+      function withAuth(u) { var s = suffix(); return s ? u + (u.indexOf("?") >= 0 ? "&" : "?") + s : u; }
       function inject() {
         document.querySelectorAll("iframe.voyage").forEach(function (f) {
-          if (auth && f.src.indexOf("token=") < 0 && f.src.indexOf("initData=") < 0) {
+          if (suffix() && f.src.indexOf("kiosk=1") < 0 && f.src.indexOf("token=") < 0 && f.src.indexOf("initData=") < 0) {
             f.src = withAuth(f.src);
           }
         });
         // Full-screen links open in a NEW tab that can't see our initData — carry
-        // auth too, or their own /api + /ws calls would be rejected (401/4401).
+        // auth (or kiosk) too, or their own /api + /ws calls would be rejected.
         document.querySelectorAll('a[href*="boat.html"], a[href$="/naval"], a[href*="/naval?"]').forEach(function (a) {
           var h = a.getAttribute("href") || "";
-          if (auth && h.indexOf("token=") < 0 && h.indexOf("initData=") < 0) a.setAttribute("href", withAuth(h));
+          if (suffix() && h.indexOf("kiosk=1") < 0 && h.indexOf("token=") < 0 && h.indexOf("initData=") < 0) a.setAttribute("href", withAuth(h));
         });
       }
       if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", inject);
@@ -219,6 +225,7 @@
 
     <footer class="footer"><span>THE BLACK PEARL TRADING TERMINAL</span><span class="footer-motto">SAIL SMART <b>•</b> TRADE STRONG</span><span id="footerMode">CONNECTING</span></footer>
   </div>
+  <div class="kiosk-heartbeat" id="kioskHeartbeat" role="status" aria-live="off">LIVE &bull; --:--:-- &bull; age --</div>
   <script type="module" src="/static/js/app.js"></script>
 </body>
 </html>

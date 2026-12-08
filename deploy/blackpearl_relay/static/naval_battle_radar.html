@@ -130,6 +130,10 @@ body.fs-fallback #top,body.fs-fallback #bottom{z-index:2147483001}
 /* ================================================================== */
 var Q = new URLSearchParams(location.search);
 var SIM = Q.get('sim') === '1' || Q.get('sim') === 'true';
+// Discord Kiosk/stream mode: anonymous. The parent dashboard passes ?kiosk=1 into
+// this iframe, so we read the PUBLIC (relay-redacted) HTTP telemetry instead of the
+// authenticated WS — no balance/account data is ever fetched for a public stream.
+var KIOSK = Q.get('kiosk') === '1';
 var SIM_SPEED = Math.min(60, Math.max(1, parseFloat(Q.get('speed')) || 10));
 var SIM_DROPOUT = Q.get('dropout') !== '0';
 // Auth for the telemetry socket. On the VPS relay the parent dashboard injects
@@ -1352,7 +1356,11 @@ function hudTick() {
     if (cb.status === 'open' && !S.stale) { setText(el.chipCb, 'COINBASE LIVE'); setClass(el.chipCb, 'chip ok'); }
     else if (cb.status === 'open') { setText(el.chipCb, 'COINBASE SILENT'); setClass(el.chipCb, 'chip bad'); }
     else { setText(el.chipCb, 'COINBASE ' + (cb.status === 'connecting' ? 'CONNECTING' : 'RECONNECT #' + cb.attempt) + (cbErr ? ' (' + cbErr.slice(0, 24) + ')' : '')); setClass(el.chipCb, 'chip mid'); }
-    if (!TELEM_ON) { setText(el.chipTl, 'telemetry off'); setClass(el.chipTl, 'chip'); }
+    if (KIOSK) {
+      var kFresh = (performance.now() - kioskTelemAt) < TELEM_STALE_MS;
+      setText(el.chipTl, 'TELEMETRY ' + (kFresh ? 'LIVE (public)' : 'STALE')); setClass(el.chipTl, 'chip ' + (kFresh ? 'ok' : 'bad'));
+    }
+    else if (!TELEM_ON) { setText(el.chipTl, 'telemetry off'); setClass(el.chipTl, 'chip'); }
     else if (tl.status === 'open' && !S.telemStale) { setText(el.chipTl, 'TELEMETRY LIVE'); setClass(el.chipTl, 'chip ok'); }
     else if (tl.status === 'open') { setText(el.chipTl, 'TELEMETRY STALE ' + Math.max(0, Math.round(S.telemAgeMs / 1000)) + 's'); setClass(el.chipTl, 'chip bad'); }
     else { setText(el.chipTl, 'telemetry offline (optional)'); setClass(el.chipTl, 'chip'); }
@@ -1391,6 +1399,7 @@ var lastTs = 0, t0 = performance.now();
 function frame(ts) {
   if (cleaned) { rafId = 0; return; }
   rafId = requestAnimationFrame(frame);
+  lastRafAt = performance.now();      // tell the anti-throttle engine rAF is alive
   if (!lastTs) lastTs = ts;
   var dt = (ts - lastTs) / 1000; lastTs = ts;
   if (dt > 0.05) dt = 0.05; if (dt < 0) dt = 0;
@@ -1419,9 +1428,63 @@ function perfGuard(dt) {
 }
 
 /* ================================================================== */
+/* ANTI-THROTTLE (Worker tick) + KIOSK PUBLIC TELEMETRY                */
+/* ================================================================== */
+// A dedicated Worker owns its own event loop, so its ~300ms tick keeps firing while
+// the main thread is throttled or rAF is paused. When rAF has stalled (>600ms) or the
+// tab is hidden we drive a "safe frame" from the Worker tick and also run the socket
+// watchdog + HUD, so the feed never silently stalls in the background.
+var ANTI_WORKER_SRC = "var id=null;self.onmessage=function(e){var d=e.data||{};" +
+  "if(d.type==='start'){if(id)clearInterval(id);var ms=Math.max(250,Math.min(500,d.intervalMs||300));" +
+  "id=setInterval(function(){self.postMessage(1)},ms)}" +
+  "else if(d.type==='stop'){if(id){clearInterval(id);id=null}}};";
+
+function kioskPoll() {   // public, account-free telemetry (the relay redacts balances)
+  fetch('/api/btc-15m/telemetry', { cache: 'no-store' })
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (j) { if (j) { kioskTelemAt = performance.now(); onTelemMessage(JSON.stringify(j)); } })
+    .catch(function () { /* ignore */ });
+}
+function safeFrame() {   // one Worker-driven frame: dt clamped so a resume SNAPS
+  var now = performance.now();
+  if (!driveLastTs) driveLastTs = now;
+  var dt = (now - driveLastTs) / 1000; driveLastTs = now;
+  if (dt > 0.05) dt = 0.05; if (dt < 0) dt = 0;
+  var t = (now - t0) / 1000;
+  update(dt, t); render(t); S.frames++;
+}
+function antiTick() {
+  if (cleaned) return;
+  var now = performance.now();
+  var hidden = document.hidden === true;
+  var stalled = !hidden && (now - lastRafAt) > 600;
+  if (!(hidden || stalled)) return;           // rAF is healthy -> it owns the frame
+  safeFrame();
+  watchdog();
+  hudTick();
+  if (KIOSK && now - lastKioskPoll >= 1000) { lastKioskPoll = now; kioskPoll(); }
+}
+function startAntiThrottle() {
+  try {
+    var url = URL.createObjectURL(new Blob([ANTI_WORKER_SRC], { type: 'text/javascript' }));
+    antiWorker = new Worker(url);
+    antiWorker.onmessage = antiTick;
+    antiWorker.postMessage({ type: 'start', intervalMs: 300 });
+    URL.revokeObjectURL(url);
+  } catch (e) { antiFallback = setInterval(antiTick, 300); }
+}
+function stopAntiThrottle() {
+  if (antiWorker) { try { antiWorker.postMessage({ type: 'stop' }); antiWorker.terminate(); } catch (e) { /* ignore */ } antiWorker = null; }
+  if (antiFallback) { clearInterval(antiFallback); antiFallback = 0; }
+}
+
+/* ================================================================== */
 /* BOOT                                                                */
 /* ================================================================== */
 var rafId = 0, ivSim = 0, ivWatch = 0, ivHud = 0, ro = null, cleaned = false, dprMql = null, dprMqlFn = null;
+// Anti-throttle engine: a Worker tick (<1s) keeps the radar alive when the tab is
+// hidden, occluded, or captured by a Discord screen share (rAF/interval throttling).
+var lastRafAt = performance.now(), driveLastTs = 0, antiWorker = null, antiFallback = 0, lastKioskPoll = 0, kioskTelemAt = 0;
 
 function onResize() { lastTs = 0; resize(); }
 window.addEventListener('resize', onResize);
@@ -1438,7 +1501,7 @@ window.addEventListener('orientationchange', onResize);
     else if (mq.addListener) mq.addListener(fn);
   } catch (e) { /* ignore */ }
 })();
-function onVis() { lastTs = 0; if (!document.hidden && !cleaned && rafId === 0) rafId = requestAnimationFrame(frame); }
+function onVis() { lastTs = 0; driveLastTs = 0; if (!document.hidden && !cleaned && rafId === 0) rafId = requestAnimationFrame(frame); }
 document.addEventListener('visibilitychange', onVis);
 
 // Embedded-in-terminal safety: any container/iframe resize (fullsize, split view,
@@ -1451,12 +1514,17 @@ if (window.ResizeObserver) {
 resize();
 if (el.fullBtn) setFullButton();
 if (SIM) { sim.t0 = performance.now(); simStep(); ivSim = setInterval(simStep, 20); }
-else { cb.connect(); if (TELEM_ON) tl.connect(); }
+else {
+  cb.connect();
+  if (KIOSK) kioskPoll();                 // public redacted telemetry over HTTP (anon)
+  else if (TELEM_ON) tl.connect();        // authenticated WS
+}
 S.lastTick = performance.now();
 ivWatch = setInterval(watchdog, 250);
 ivHud = setInterval(hudTick, 100);
 hudTick();
 rafId = requestAnimationFrame(frame);
+startAntiThrottle();                      // drive frames when rAF stalls / tab hidden
 
 // Single teardown path: clears every interval/timeout, stops the frame loop,
 // closes both sockets and drops the ResizeObserver + listeners so nothing leaks
@@ -1467,6 +1535,7 @@ function cleanup() {
   if (ivSim) { clearInterval(ivSim); ivSim = 0; }
   if (ivWatch) { clearInterval(ivWatch); ivWatch = 0; }
   if (ivHud) { clearInterval(ivHud); ivHud = 0; }
+  stopAntiThrottle();
   try { cb.destroy(); } catch (e) { /* ignore */ }
   try { tl.destroy(); } catch (e) { /* ignore */ }
   if (ro) { ro.disconnect(); ro = null; }
@@ -1492,7 +1561,7 @@ window.addEventListener('pagehide', cleanup);
 window.addEventListener('beforeunload', cleanup);
 
 window.__radar = { S: S, pearl: pearl, navy: navy, projs: projs, parts: parts, fireShot: fireShot, onTrade: onTrade, cleanup: cleanup, pools: { PROJ_N: PROJ_N, PART_N: PART_N },
-  diag: function () { return { fps: Math.round(fpsEma), dpr: dpr, lowFx: lowFx, reducedMotion: REDUCED_MOTION, W: W, H: H, full: !!isFull(), telemStale: S.telemStale }; } };
+  diag: function () { return { fps: Math.round(fpsEma), dpr: dpr, lowFx: lowFx, reducedMotion: REDUCED_MOTION, W: W, H: H, full: !!isFull(), telemStale: S.telemStale, kiosk: KIOSK }; } };
 })();
 </script>
 </body>

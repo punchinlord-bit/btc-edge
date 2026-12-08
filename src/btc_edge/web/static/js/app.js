@@ -1,5 +1,6 @@
 import { DataAdapter } from "./dataAdapter.js";
 import { BlackPearlChart, EMAS, ema } from "./blackPearlChart.js";
+import { AntiThrottle, KIOSK, queryFlag } from "./antiThrottle.js";
 
 const $ = id => document.getElementById(id);
 const set = (id, v) => $(id).textContent = v;
@@ -8,9 +9,12 @@ const compact = v => Number.isFinite(v) ? Intl.NumberFormat("en-US", { notation:
 const pct = (v, d = 2) => Number.isFinite(v) ? `${v.toFixed(d)}%` : "N/A";
 const feed = (id, good, label) => { const el = $(id), i = document.createElement("i"); i.className = "feed-dot"; i.style.background = good ? "#37d6b1" : "#d6a957"; el.replaceChildren(i, label); };
 
-const adapter = new DataAdapter({ pollMs: 5000 });
-const chart = new BlackPearlChart($("priceChart"), { tooltip: $("chartTooltip") });
+const POLL_MS = 5000;
+const at = new AntiThrottle({ intervalMs: 300 });
+const adapter = new DataAdapter({ pollMs: POLL_MS });
+const chart = new BlackPearlChart($("priceChart"), { tooltip: $("chartTooltip"), antiThrottle: at });
 let state = null;
+let lastRefreshAt = 0;
 
 function render(s) {
   state = s;
@@ -97,6 +101,82 @@ setInterval(() => {
   set("feedAge", state?.updatedAt ? `${Math.round((Date.now() - state.updatedAt) / 1000)}s` : "N/A");
 }, 1000);
 document.body.classList.add("not-live");
+if (KIOSK) document.body.classList.add("kiosk");
+
+// ---------------------------------------------------------------------------
+// KIOSK / DISCORD-STREAM MODE  (?kiosk=1)
+// ---------------------------------------------------------------------------
+// Hard privacy guard: kiosk is ANONYMOUS. The head script refuses to compute auth
+// and the adapter refuses to send it, but belt-and-suspenders we also strip any
+// token/initData from this URL and remove any account/stats element so a private
+// balance can never appear on a public stream — even from an authenticated session.
+if (KIOSK) {
+  try {
+    const u = new URL(location.href);
+    if (u.searchParams.has("token") || u.searchParams.has("initData") || u.searchParams.has("init_data")) {
+      u.searchParams.delete("token"); u.searchParams.delete("initData"); u.searchParams.delete("init_data");
+      history.replaceState(null, "", u.toString());
+    }
+  } catch (e) { /* ignore */ }
+  const scrub = () => document.querySelectorAll(".account-block, [data-private], #vBal, #vNetPnl, .wl-box, .stats-block")
+    .forEach(node => { node.remove(); });
+  scrub();
+  try { new MutationObserver(scrub).observe(document.body, { childList: true, subtree: true }); } catch (e) { /* ignore */ }
+}
+
+// ---------------------------------------------------------------------------
+// ANTI-THROTTLE ENGINE (Web Worker @300ms) — keep the stream alive when the tab is
+// hidden, occluded, or captured by a Discord screen share.
+// ---------------------------------------------------------------------------
+const hb = $("kioskHeartbeat");
+let lastDraw = 0, lastHb = 0;
+function heartbeat(s) {
+  if (!hb || s.now - lastHb < 900) return;
+  lastHb = s.now;
+  const age = state && state.updatedAt ? ((Date.now() - state.updatedAt) / 1000).toFixed(1) + "s" : "\u2014";
+  hb.textContent = "LIVE \u2022 " + new Date().toISOString().slice(11, 19) + " \u2022 age " + age;
+  hb.classList.toggle("lag", !(state && state.mode === "live"));
+}
+function forceRedraw(now) {
+  if (now - lastDraw < 400) return;   // cap repaint cost on a 24/7 wall
+  lastDraw = now;
+  try { chart.draw(); } catch (e) { /* ignore */ }
+}
+at.subscribe(s => {
+  heartbeat(s);
+  if (s.resumed) {                    // rAF resumed: SNAP, never replay queued deltas
+    lastDraw = 0;
+    try { chart.draw(); } catch (e) { /* ignore */ }
+    adapter.refresh();
+    return;
+  }
+  if (!s.drive) return;
+  // Backgrounded/occluded: the throttled setInterval can't be trusted, so the
+  // Worker tick drives polling + repaint instead.
+  if (Date.now() - lastRefreshAt >= POLL_MS) { lastRefreshAt = Date.now(); adapter.refresh(); }
+  forceRedraw(s.now);
+});
+
+// rAF pulse: tells the Worker engine whether the main thread is actually painting.
+// rAF pauses when the tab is hidden, so the pulse self-suspends and the engine
+// switches to Worker-driven frames (it resumes automatically when visible).
+(function pulse() { at.markRaf(); requestAnimationFrame(pulse); })();
+adapter.addEventListener("update", () => { lastRefreshAt = Date.now(); });
+at.start();
+
+// ---------------------------------------------------------------------------
+// 24/7 MEMORY-LEAK GUARD — reload Chromium periodically to avoid slow Canvas/GPU
+// RAM creep, but ONLY at a safe moment (just after a 15m window rollover).
+// ---------------------------------------------------------------------------
+const reloadMin = KIOSK ? Number(queryFlag("reload_min", "360")) : 0;   // 0 disables
+const startedAt = Date.now();
+if (reloadMin > 0) {
+  at.subscribe(() => {
+    if (Date.now() - startedAt < reloadMin * 60000) return;
+    const secsLeft = 900 - (Date.now() / 1000) % 900;   // secs to the :00/:15/:30/:45 close
+    if (secsLeft >= 895 || secsLeft <= 2) window.location.reload();   // edge of a fresh window
+  });
+}
 
 // Shark/overall personality control now lives in its own dedicated view.
 adapter.start();

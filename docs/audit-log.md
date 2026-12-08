@@ -614,6 +614,59 @@ Fix status: tracked below per section.
   `.\scripts\naval_edge_audit.ps1 [-Windows N] [-Report] [-JsonOut path]`; loads
   `DEV_BYPASS_TOKEN` from the env or `.env`.
 
+# Discord Stream / Kiosk Mode (anti-throttle + privacy) — DONE
+
+Building on `f709626` (public market feeds + redacted telemetry). The relay auth split is
+unchanged: `/api/status` + `/api/shark/personalities` stay gated; candles / summary /
+telemetry stay public (telemetry redacts the account block for anon).
+
+### 1 — Anti-throttle Web Worker engine
+- **`static/js/antiThrottle.js` (NEW):** `AntiThrottle` builds a 300ms inline **Blob Web
+  Worker** (immune to main-thread throttling; 250–500ms stays under Chromium's 1s
+  intensive-throttling threshold). `markRaf()` + `STALL_MS=600` detect a stalled
+  `requestAnimationFrame`; `subscribe()` fans `{hidden,stalled,drive,resumed}` to hosts.
+  `stripAuth()` + `KIOSK` are exported for the privacy guard.
+- **`app.js`:** a rAF pulse feeds `markRaf()`; on a Worker tick while `drive` (hidden or
+  stalled) it drives `adapter.refresh()` + a throttled `chart.draw()`; on `resumed` it
+  **snaps** (redraw + refresh, never replays deltas). Zero duplicate loops: the Worker
+  early-returns whenever rAF is healthy.
+- **`blackPearlChart.js`:** repaints from the shared `AntiThrottle` tick when driven.
+- **`naval_battle_radar.html`:** inline Worker + `safeFrame()` (dt-clamped so a resume
+  snaps); the tick runs `watchdog()` (socket keep-alive/backoff) + `hudTick()` while
+  hidden/stalled. `onVis` resets `driveLastTs` so the first frame after resume snaps.
+
+### 2 — Kiosk mode (?kiosk=1) + stream privacy lock
+- **Hard privacy guard:** in kiosk the head script never computes `auth` and the adapter
+  refuses to attach `token`/`initData`, so the relay can only return the redacted
+  telemetry (**`anonStats={}`** — verified live). `app.js` also strips the creds from the
+  URL (`history.replaceState`) and removes any `.account-block` / `[data-private]` node
+  (belt-and-suspenders); the frames inherit `?kiosk=1`.
+- **Heartbeat:** `LIVE • HH:MM:SS • age X.Xs` bottom-right, driven by the Worker tick.
+- **Memory guard:** kiosk reloads on a 6h timer (`&reload_min=360`, `0` disables) only at a
+  safe 15m window rollover.
+- **Radar:** in kiosk it reads the PUBLIC HTTP `/api/btc-15m/telemetry` (redacted) instead
+  of the authenticated WS, so the strike/window stays live with no auth.
+
+### 3 — Anti-occlusion launchers
+- **`scripts/launch_discord_kiosk.ps1`** (Windows, auto-detects Edge/Chrome) and
+  **`scripts/launch_discord_kiosk.sh`** (Ubuntu/Chromium; active `DISPLAY` or headless
+  `Xvfb` fallback) both open `?kiosk=1` in `--app` with the exact flags:
+  `--disable-background-timer-throttling`, `--disable-backgrounding-occluded-windows`,
+  `--disable-renderer-backgrounding`, `--disable-features=CalculateNativeWinOcclusion`,
+  `--autoplay-policy=no-user-gesture-required`.
+
+### 4 — Verification
+- `pytest tests/test_blackpearl_relay.py tests/test_naval_edge_audit.py` → **43 passed**
+  (+3: kiosk hard-anonymous, anti-throttle engine present, launcher flags).
+- `node --check` on every ESM module (app / blackPearlChart / dataAdapter / antiThrottle)
+  and both inline scripts (index head, radar) → **exit 0**.
+- Live: `/` has `kiosk`+`kioskHeartbeat`+`data-kiosk`; `/static/js/antiThrottle.js`=200;
+  radar has `kioskPoll`+`startAntiThrottle`; anon `/api/btc-15m/telemetry` →
+  `anonStats={}`. Shared assets migrated to `src/btc_edge/web/static/` (byte-identical).
+
+---
+
+
 ### Task 5 — Verification, deploy, git
 - `pytest tests/test_blackpearl_relay.py tests/test_naval_edge_audit.py` → **all pass**
   (relay + audit); `node --check` on the relay JS; `ruff` + `py_compile` on the touched

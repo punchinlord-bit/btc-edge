@@ -1,6 +1,8 @@
 const ENDPOINTS = { candles: "/api/candles", summary: "/api/market-summary", telemetry: "/api/btc-15m/telemetry" };
 export const TF_SECONDS = { "15m": 900, "1h": 3600, "4h": 14400, "1d": 86400 };
 
+import { KIOSK } from "./antiThrottle.js";
+
 const pick = (...v) => v.find(x => x !== undefined && x !== null && x !== "") ?? null;
 const num = v => v === null || v === undefined || v === "" || typeof v === "boolean" ? null : Number.isFinite(Number(v)) ? Number(v) : null;
 const flag = v => v === true || v === 1 || v === "true" || v === "connected";
@@ -97,10 +99,16 @@ export class DataAdapter extends EventTarget {
   async getJson(url, params) {
     // Relay auth: attach Telegram initData (Mini App) or the dev bypass token as a
     // query param — the relay validates initData via HMAC, so no API key is used.
-    const initData = (window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.initData) || "";
-    const token = new URLSearchParams(location.search).get("token") || "";
-    if (initData) params.initData = initData;
-    if (token) params.token = token;
+    // KIOSK/stream mode is HARD-ANONYMOUS: never attach or forward either, so the
+    // relay can only return the redacted telemetry (anonStats={}) — no balance leak.
+    if (KIOSK) {
+      delete params.token; delete params.initData; delete params.init_data;
+    } else {
+      const initData = (window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.initData) || "";
+      const token = new URLSearchParams(location.search).get("token") || "";
+      if (initData) params.initData = initData;
+      if (token) params.token = token;
+    }
     const res = await fetch(`${url}?${new URLSearchParams(params)}`, { headers: { Accept: "application/json" }, cache: "no-store", signal: AbortSignal.timeout(8000) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.json();

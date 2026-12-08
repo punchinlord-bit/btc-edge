@@ -10,8 +10,12 @@ export function ema(closes, n) {
   return out;
 }
 export class BlackPearlChart {
-  constructor(canvas, { tooltip }) {
+  constructor(canvas, { tooltip, antiThrottle }) {
     Object.assign(this, { canvas, tooltip, ctx: canvas.getContext("2d"), data: [], t: {}, demo: false, count: 90, offset: 0, hover: null, drag: null, forecast: true, volume: true, cross: true });
+    // Anti-throttle: when the tab is hidden/occluded (e.g. captured by a Discord
+    // screen share) requestAnimationFrame can stop, so repaint from the Worker
+    // tick instead. The host passes the shared AntiThrottle instance.
+    if (antiThrottle) this.unsub = antiThrottle.subscribe(s => { if (s.drive) this.draw(); });
     new ResizeObserver(() => this.draw()).observe(canvas);
     canvas.tabIndex = 0;
     canvas.addEventListener("pointerdown", e => { canvas.setPointerCapture(e.pointerId); this.drag = { x: e.clientX, offset: this.offset }; this.point(e); });

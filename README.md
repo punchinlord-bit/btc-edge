@@ -60,6 +60,26 @@ Get-Content data\engine.lock.json
 > clear it (`Remove-Item Env:\PEARL_PUSH_SECRET`) or set the real value from `.env`
 > first. The publisher now logs `N consecutive pushes … failed` to make this loud.
 
+### Discord Stream / Kiosk Mode (`?kiosk=1`)
+
+Stream the live dashboard to Discord 24/7 without it freezing when the window is
+covered, unfocused, or screen-shared:
+
+- **`?kiosk=1`** — hard-anonymous: the dashboard never sends `token`/`initData`, so
+  the relay only returns the **redacted** telemetry (`anonStats={}`); any account /
+  balances UI is hidden + removed. A compact **`LIVE • HH:MM:SS • age X.Xs`**
+  heartbeat (driven by the Web Worker) shows the stream is alive.
+- **Anti-throttle engine** — a 300ms inline Blob **Web Worker** keeps polling,
+  keep-alives and canvas repaints running while `requestAnimationFrame` is
+  throttled/paused; on resume every animation **snaps** to the latest server time
+  (no queued-delta replay).
+- **Memory guard** — kiosk reloads Chromium on a 6h timer (`&reload_min=360`), but
+  only at a safe 15m window rollover (`&reload_min=0` disables).
+- **Launchers** (open `--app` with the anti-occlusion flags):
+  - Windows: `powershell -File scripts/launch_discord_kiosk.ps1` (auto-detects Edge/Chrome)
+  - Ubuntu: `bash scripts/launch_discord_kiosk.sh` (Chromium; uses an active `DISPLAY`
+    or auto-starts headless `Xvfb`)
+
 ## The two buttons (what each does)
 
 - **▶ RESUME** — clears the emergency halt and lets the bot trade again.

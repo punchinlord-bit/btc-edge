@@ -521,3 +521,65 @@ def test_dashboard_fullscreen_links_carry_auth(monkeypatch):
     assert 'a[href$="/naval"]' in html          # and the naval full-screen link
     assert "withAuth" in html
 
+
+# --------------------------------------------------------------------------- #
+# Discord Stream / Kiosk Mode
+# --------------------------------------------------------------------------- #
+_STATIC = RELAY.parent / "static"
+_ROOT = RELAY.parents[2]
+_KIOSK_FLAGS = (
+    "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+    "--disable-features=CalculateNativeWinOcclusion",
+    "--autoplay-policy=no-user-gesture-required",
+)
+
+
+def test_kiosk_dashboard_is_hard_anonymous():
+    """?kiosk=1 must never send auth and must hide/remove any account/stats block."""
+    index = (_STATIC / "index.html").read_text(encoding="utf-8")
+    app = (_STATIC / "js" / "app.js").read_text(encoding="utf-8")
+    adapter = (_STATIC / "js" / "dataAdapter.js").read_text(encoding="utf-8")
+    # kiosk flag parsed + early privacy class + heartbeat element present
+    assert 'get("kiosk")' in index and "data-kiosk" in index and "kioskHeartbeat" in index
+    # hard-anonymous: the adapter refuses to attach token/initData in kiosk
+    assert "KIOSK" in adapter and "delete params.token" in adapter and "delete params.initData" in adapter
+    # app.js strips auth from the URL + removes any balance element on stream
+    assert "history.replaceState" in app and ".account-block" in app and "data-private" in app
+    # the dashboard itself must never render a private balance
+    assert "balanceUsd" not in index and "balanceUsd" not in app
+
+
+def test_antithrottle_worker_engine_present():
+    """A Blob Worker tick + rAF-stall detection + snap-on-resume + reload guard."""
+    anti = (_STATIC / "js" / "antiThrottle.js").read_text(encoding="utf-8")
+    app = (_STATIC / "js" / "app.js").read_text(encoding="utf-8")
+    radar = (_STATIC / "naval_battle_radar.html").read_text(encoding="utf-8")
+    chart = (_STATIC / "js" / "blackPearlChart.js").read_text(encoding="utf-8")
+    # shared worker engine: blob worker, 250-500ms tick, hidden/stall logic
+    assert "new Worker" in anti and "createObjectURL" in anti and "Blob" in anti
+    assert "Math.max(250,Math.min(500" in anti and "STALL_MS = 600" in anti
+    assert "visibilitychange" in anti
+    # app.js wires it: subscribe, forced redraw, background polling, heartbeat, reload
+    assert "new AntiThrottle" in app and "LIVE" in app and "location.reload" in app
+    # chart repaints from the worker tick; radar drives safe frames + watchdog + kiosk poll
+    assert "antiThrottle.subscribe" in chart
+    assert "startAntiThrottle" in radar and "safeFrame" in radar and "kioskPoll" in radar
+    assert "lastRafAt" in radar
+
+
+def test_kiosk_launcher_scripts_have_required_flags():
+    """Both launchers use --app + the exact anti-throttle/anti-occlusion flags."""
+    ps1 = (_ROOT / "scripts" / "launch_discord_kiosk.ps1").read_text(encoding="utf-8")
+    sh = (_ROOT / "scripts" / "launch_discord_kiosk.sh").read_text(encoding="utf-8")
+    for flag in _KIOSK_FLAGS:
+        assert flag in ps1 and flag in sh, flag
+    for text in (ps1, sh):
+        assert "kiosk=1" in text and "--app=" in text
+    # Ubuntu script supports an active DISPLAY and a headless Xvfb fallback
+    assert "DISPLAY" in sh and "Xvfb" in sh
+    # Windows script auto-detects Edge or Chrome
+    assert "msedge.exe" in ps1 and "chrome.exe" in ps1
+
+
