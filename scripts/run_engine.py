@@ -49,7 +49,9 @@ for _stream in (sys.stdout, sys.stderr):
 from dotenv import load_dotenv
 
 # ruff: noqa: E402  (load_dotenv must run before the btc_edge imports below)
-load_dotenv()
+# override=True: .env is the source of truth, so a stale placeholder in the process
+# env (e.g. TELEGRAM_BOT_TOKEN=y) can never silently shadow the real value again.
+load_dotenv(override=True)
 
 from btc_edge.config import load_settings
 from btc_edge.connectors.news_scraper import NewsScraper

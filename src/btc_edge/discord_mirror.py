@@ -54,6 +54,7 @@ KEY_META: dict[str, tuple[str, int]] = {
 
 MIRROR_DB_PATH = "data/discord_mirror.db"
 WEBHOOK_DB_PATH = "data/discord_webhooks.db"
+DLQ_DB_PATH = "data/discord_deadletter.db"
 
 _WIN_WORDS = ("won", "win", "profit", "+$", "green", "✅", "🟢", "gain")
 _LOSS_WORDS = ("lost", "loss", "stop", "cut", "-$", "red", "❌", "🔴", "drawdown")
@@ -187,6 +188,56 @@ class MirroredMessageStore:
         self._conn.close()
 
 
+# --------------------------------------------------------------------------- #
+# Durable DEAD-LETTER store — a temporary Discord outage must never drop a call.
+# --------------------------------------------------------------------------- #
+class DeadLetterStore:
+    """SQLite dead-letter queue for mirror posts that could not be delivered."""
+
+    def __init__(self, path: str = DLQ_DB_PATH) -> None:
+        import sqlite3
+
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self._conn = sqlite3.connect(path, check_same_thread=False)
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS dead_letter ("
+            " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " ts REAL, tg_chat_id TEXT, tg_message_id INTEGER, key TEXT, url TEXT,"
+            " text TEXT, reason TEXT, attempts INTEGER DEFAULT 0)"
+        )
+        self._conn.commit()
+
+    def add(self, *, tg_chat_id: Any, tg_message_id: Any, key: str, url: str,
+            text: str, reason: str) -> None:
+        self._conn.execute(
+            "INSERT INTO dead_letter(ts,tg_chat_id,tg_message_id,key,url,text,reason,attempts)"
+            " VALUES (?,?,?,?,?,?,?,0)",
+            (time.time(), str(tg_chat_id), int(tg_message_id or 0), key, url, text, reason),
+        )
+        self._conn.commit()
+
+    def pending(self, limit: int = 50) -> list[tuple]:
+        return list(self._conn.execute(
+            "SELECT id, tg_chat_id, tg_message_id, key, url, text, attempts"
+            " FROM dead_letter ORDER BY ts LIMIT ?", (limit,)))
+
+    def mark_attempt(self, row_id: int, *, ok: bool) -> None:
+        if ok:
+            self._conn.execute("DELETE FROM dead_letter WHERE id=?", (row_id,))
+        else:
+            self._conn.execute("UPDATE dead_letter SET attempts=attempts+1 WHERE id=?", (row_id,))
+        self._conn.commit()
+
+    def count(self) -> int:
+        return int(self._conn.execute("SELECT COUNT(*) FROM dead_letter").fetchone()[0])
+
+    def close(self) -> None:
+        self._conn.close()
+
+
 class WebhookResolver:
     """Read webhook URLs from SQLite ``discord_webhooks`` (fallback to ``.env``)."""
 
@@ -259,13 +310,16 @@ class DiscordMirror:
         routing: dict[str, str] | None = None,
         queue_size: int = QUEUE_MAXSIZE,
         send: Any = None,
+        dlq: DeadLetterStore | None = None,
     ) -> None:
         self._webhooks = webhooks or WebhookResolver()
         self._store = store or MirroredMessageStore()
         self._routing = routing if routing is not None else load_routing()
         self._send = send or _post_webhook
+        self._dlq = dlq or DeadLetterStore()
         self._queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=queue_size)
         self._worker_task: asyncio.Task | None = None
+        self._sweep_task: asyncio.Task | None = None
         self._bucket: dict[str, dict[str, float]] = {}
 
     @property
@@ -316,24 +370,38 @@ class DiscordMirror:
         data, files = self.build_payload(text, key=key, image_bytes=image_bytes)
         try:
             self._queue.put_nowait(
-                {"key": key, "url": url, "data": data, "files": files,
+                {"key": key, "url": url, "data": data, "files": files, "text": text,
                  "tg_chat_id": str(tg_chat_id), "tg_message_id": int(tg_message_id)}
             )
         except asyncio.QueueFull:
-            logger.warning("discord_mirror: queue full, dropping %s/%s", tg_chat_id, tg_message_id)
+            # Never drop: persist to the durable dead-letter queue for later retry.
+            self._dlq.add(tg_chat_id=tg_chat_id, tg_message_id=tg_message_id, key=key,
+                          url=url, text=text, reason="queue_full")
+            logger.warning("discord_mirror: queue full -> dead-letter %s/%s", tg_chat_id, tg_message_id)
             return False
         return True
 
     async def start(self) -> None:
         if self._worker_task is None or self._worker_task.done():
             self._worker_task = asyncio.create_task(self._worker())
+        if self._sweep_task is None or self._sweep_task.done():
+            self._sweep_task = asyncio.create_task(self._sweep_loop())
+
+    async def _sweep_loop(self, interval: float = 60.0) -> None:
+        """Periodically drain the dead-letter queue so a short outage self-heals."""
+        while True:
+            await asyncio.sleep(interval)
+            with contextlib.suppress(Exception):
+                await self.retry_dead_letters()
 
     async def stop(self) -> None:
-        if self._worker_task is not None:
-            self._worker_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._worker_task
-            self._worker_task = None
+        for task in (self._worker_task, self._sweep_task):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+        self._worker_task = None
+        self._sweep_task = None
 
 
 
@@ -365,7 +433,34 @@ class DiscordMirror:
                 await asyncio.sleep(retry_after)
                 continue
             logger.warning("discord_mirror rejected HTTP %s: %s", status, str(body)[:160])
+            self._dlq.add(tg_chat_id=item.get("tg_chat_id"), tg_message_id=item.get("tg_message_id"),
+                          key=item.get("key", ""), url=url, text=item.get("text", ""),
+                          reason=f"http_{status}")
             return
+
+    async def retry_dead_letters(self, limit: int = 50) -> int:
+        """Re-enqueue pending dead-letter rows (call periodically, e.g. every 60s)."""
+        sent = 0
+        for row in self._dlq.pending(limit):
+            row_id, chat_id, msg_id, key, url, text, _attempts = row
+            data, files = self.build_payload(text, key=key)
+            try:
+                status, headers, body = await self._send(url, data, files)
+            except Exception:  # noqa: BLE001 - keep the row, retry next sweep
+                self._dlq.mark_attempt(row_id, ok=False)
+                continue
+            if status in (200, 204):
+                self._store.record(chat_id, msg_id, discord_message_id=self._discord_id(body))
+                self._dlq.mark_attempt(row_id, ok=True)
+                sent += 1
+            elif status == 429:
+                await asyncio.sleep(float(headers.get("retry-after") or 1.0) + 0.25)
+                self._dlq.mark_attempt(row_id, ok=False)
+            else:
+                self._dlq.mark_attempt(row_id, ok=False)
+        if sent:
+            logger.info("discord_mirror: drained %d dead-letter message(s)", sent)
+        return sent
 
     @staticmethod
     def _discord_id(body: str) -> str:
@@ -406,6 +501,7 @@ __all__ = [
     "COLOR_LIVE_CALL",
     "COLOR_LOSS",
     "COLOR_WIN",
+    "DeadLetterStore",
     "DiscordMirror",
     "FOOTER",
     "KEY_META",

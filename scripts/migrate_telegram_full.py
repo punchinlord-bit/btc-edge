@@ -46,7 +46,7 @@ from typing import Any
 try:  # .env is optional; MTProto creds may live in the real environment instead
     from dotenv import load_dotenv
 
-    load_dotenv()
+    load_dotenv(override=True)
 except Exception:  # pragma: no cover - dotenv is a soft dependency here
     pass
 
@@ -96,6 +96,7 @@ class MigrationStore:
                 ts                 REAL,
                 body_hash          TEXT,
                 body               TEXT,
+                pinned             INTEGER DEFAULT 0,
                 PRIMARY KEY (source_chat_id, source_msg_id)
             );
             CREATE TABLE IF NOT EXISTS pinned (
@@ -111,6 +112,8 @@ class MigrationStore:
         have = {row[1] for row in self.conn.execute("PRAGMA table_info(messages)")}
         if "body" not in have:
             self.conn.execute("ALTER TABLE messages ADD COLUMN body TEXT")
+        if "pinned" not in have:
+            self.conn.execute("ALTER TABLE messages ADD COLUMN pinned INTEGER DEFAULT 0")
         self.conn.commit()
 
     def upsert_topic(self, source_thread_id: int, **cols: Any) -> None:
@@ -339,6 +342,103 @@ def read_export(path: Path) -> tuple[list[dict[str, Any]], list[Msg]]:
 
 
 # --------------------------------------------------------------------------- #
+# Reader C — Telegram Desktop *HTML* export (messages*.html + photos/).
+# This is the format actually present in ChatExport_*/result.json is absent.
+# --------------------------------------------------------------------------- #
+import html as _html  # noqa: E402
+from datetime import datetime as _dt  # noqa: E402
+
+# NB: Telegram's HTML export uses id="message-<id>" in some files and "message<id>"
+# (no hyphen) in others, so the hyphen must be optional.
+_MSG_SPLIT = _re.compile(r'<div class="message (service|default)[^"]*" id="message-?(\d+)">')
+_HDR = _re.compile(r'<div class="page_header">.*?<div class="text bold">(.*?)</div>', _re.S)
+_DATE = _re.compile(r'<div class="pull_right date details" title="([^"]+)"')
+_FROM = _re.compile(r'<div class="from_name">\s*(.*?)\s*</div>', _re.S)
+_BODY = _re.compile(r'<div class="text">\s*(.*?)\s*</div>', _re.S)
+_SVC = _re.compile(r'<div class="body details">\s*(.*?)\s*</div>', _re.S)
+_REPLY = _re.compile(r'href="#go_to_message-?(\d+)"')
+_PIN = _re.compile(r'(?is)pinned\s+<a[^>]*go_to_message-?(\d+)')
+_MEDIA = _re.compile(r'href="((?:photos|video_files|files)/[^"]+)"')
+
+
+def _clean(fragment: str) -> str:
+    """<br> -> newline, <a href=U>T</a> -> T, strip tags, unescape entities."""
+    t = _re.sub(r"<br\s*/?>", "\n", fragment or "")
+    t = _re.sub(r'(?is)<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>', lambda m: m.group(2) or m.group(1), t)
+    t = _re.sub(r"<[^>]+>", "", t)
+    return _html.unescape(t).strip()
+
+
+def _parse_ts(title: str) -> float:
+    """'10.11.2026 09:20:16 GMT-05:00' -> epoch seconds (tz ignored; all same offset)."""
+    try:
+        core = title.strip()[:19]
+        return _dt.strptime(core, "%d.%m.%Y %H:%M:%S").timestamp()
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def _html_files(export_dir: Path) -> list[Path]:
+    out: list[tuple[int, Path]] = []
+    for p in export_dir.glob("messages*.html"):
+        m = _re.search(r"messages(\d*)\.html$", p.name)
+        out.append((int(m.group(1) or 1) if m else 0, p))
+    return [p for _, p in sorted(out)]
+
+
+def read_export_html(export_dir: Path) -> tuple[list[dict[str, Any]], list[Msg]]:
+    seen: dict[str, int] = {}
+    topics: list[dict[str, Any]] = []
+    msgs: list[Msg] = []
+    pinned_ids: set[int] = set()
+    for p in _html_files(export_dir):
+        raw = p.read_text(encoding="utf-8", errors="replace")
+        hm = _HDR.search(raw)
+        name = (_html.unescape(hm.group(1)).strip() if hm else p.stem) or p.stem
+        if name not in seen:
+            seen[name] = len(seen) + 1
+            topics.append({"thread_id": seen[name], "name": name, "icon_emoji": "", "closed": False})
+        tid = seen[name]
+        marks = list(_MSG_SPLIT.finditer(raw))
+        for i, mk in enumerate(marks):
+            block = raw[mk.end(): marks[i + 1].start() if i + 1 < len(marks) else len(raw)]
+            kind = mk.group(1)
+            mid = int(mk.group(2))
+            if kind == "service":
+                pin = _PIN.search(block)
+                if pin:
+                    pinned_ids.add(int(pin.group(1)))
+                sv = _SVC.search(block)
+                text = _clean(sv.group(1)) if sv else ""
+                if not text or "converted this group" in text or "History cleared" in text:
+                    continue
+                msgs.append(Msg(mid=mid, thread_id=tid, ts=0.0, text=text, service=True))
+                continue
+            dm = _DATE.search(block)
+            bm = _BODY.search(block)
+            text = _clean(bm.group(1)) if bm else ""
+            med = _MEDIA.search(block)
+            media = med.group(1) if med else None
+            if not text and not media:
+                continue
+            rm = _REPLY.search(block)
+            msgs.append(Msg(
+                mid=mid, thread_id=tid, ts=_parse_ts(dm.group(1)) if dm else 0.0, text=text,
+                reply_to=int(rm.group(1)) if rm else None, media=media,
+                pinned=(mid in pinned_ids) or (mid in {int(x) for x in pinned_ids}),
+            ))
+    # second pass: service-message pins can appear AFTER the target message id in the file
+    for m in msgs:
+        if m.id in pinned_ids:
+            m.pinned = True
+    msgs.sort(key=lambda x: x.ts or 0)
+    log(f"export-html: {len(topics)} topic(s), {len(msgs)} messages, {len(pinned_ids)} pinned, "
+        f"media={sum(1 for m in msgs if m.media)} from {export_dir}")
+    return topics, msgs
+
+
+
+# --------------------------------------------------------------------------- #
 # Bot-API writer (createForumTopic / sendMessage / pinChatMessage) + backoff.
 # Uses stdlib urllib so it runs with zero extra deps.
 # --------------------------------------------------------------------------- #
@@ -478,47 +578,147 @@ async def transfer(dest_chat_id: int, source_chat_id: int,
 # --------------------------------------------------------------------------- #
 # Discord replay — push the ledger into the mapped webhooks (idempotent)
 # --------------------------------------------------------------------------- #
-def replay_discord(store: MigrationStore, source_chat_id: int, *, dry: bool) -> int:
+#: kind -> webhook key used when a topic has no explicit Discord channel mapping.
+KIND_ROUTE = {"pick": "live_calls", "wager": "pnl_scorecards", "admin": "announcements",
+              "other": "news", "service": "daily_ledger"}
+DISCORD_SPLIT_MAX = 1900
+
+
+def _split_chunks(text: str, size: int = DISCORD_SPLIT_MAX) -> list[str]:
+    """Split long bodies on line boundaries so nothing is truncated."""
+    text = text or "\u2014"
+    if len(text) <= size:
+        return [text]
+    out: list[str] = []
+    cur = ""
+    for line in text.split("\n"):
+        while len(line) > size:
+            out.append(line[:size])
+            line = line[size:]
+        if len(cur) + len(line) + 1 > size:
+            out.append(cur)
+            cur = line
+        else:
+            cur = (cur + "\n" + line) if cur else line
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _post_webhook(url: str, payload: dict[str, Any], *, retries: int = 5) -> dict[str, Any] | None:
+    import urllib.error
     import urllib.request
 
-    dmap = load_discord_map()          # topic -> webhook key (see data/discord_topic_map.json)
+    for i in range(retries):
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
+                                     headers={"Content-Type": "application/json",
+                                              "User-Agent": "BlackPearlMigrator/1.0 (+https://blackpearl-live.duckdns.org)"})
+        try:
+            with urllib.request.urlopen(req, timeout=25) as resp:  # noqa: S310
+                return json.loads(resp.read().decode("utf-8", "replace") or "{}")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429:
+                try:
+                    ra = float(json.loads(exc.read().decode("utf-8", "replace")).get("retry_after") or 1.0)
+                except Exception:  # noqa: BLE001
+                    ra = 1.0
+                log(f"discord 429, sleeping {ra:.1f}s")
+                time.sleep(ra + 0.3)
+                continue
+            log(f"discord post HTTP {exc.code}")
+            time.sleep(2.0 * (i + 1))
+        except Exception as exc:  # noqa: BLE001
+            log(f"discord post error: {exc}")
+            time.sleep(2.0 * (i + 1))
+    return None
+
+
+def replay_discord(store: MigrationStore, source_chat_id: int, *, dry: bool = False,
+                   limit: int = 0) -> dict[str, Any]:
+    """Replay the ledger into Discord by message KIND — idempotent, 429-safe."""
+    dmap = load_discord_map()
+    rows = store.message_rows(source_chat_id)
+    if limit:
+        rows = rows[:limit]
     posted = 0
-    for r in store.message_rows(source_chat_id):
-        key = dmap.get(str(r["source_thread_id"]))
-        if not key or r["dest_discord_msg_id"]:
+    per_channel: dict[str, int] = {}
+    for r in rows:
+        if r["dest_discord_msg_id"]:
             continue
+        kind = r["kind"] or "other"
+        key = dmap.get(str(r["source_thread_id"])) or KIND_ROUTE.get(kind) or "live_calls"
         url = os.getenv(f"DISCORD_WEBHOOK_{key.upper()}", "").strip()
         if not url:
             continue
-        kind = (r["kind"] or "other").upper()
-        color = {"PICK": 0x29D1B1, "WAGER": 0xE3B95F, "ADMIN": 0xC8A568}.get(kind, 0x8B93A0)
-        embed = {"embeds": [{
-            "title": f"{kind} \u00b7 migrated from Telegram",
-            "description": (r["body"] or "")[:4000],
-            "color": color,
-            "footer": {"text": "The Black Pearl \u00b7 migration backfill"},
-        }]}
+        color = {"pick": 0x29D1B1, "wager": 0xE3B95F, "admin": 0xC8A568}.get(kind, 0x8B93A0)
+        chunks = _split_chunks(r["body"] or "")
         if dry:
             posted += 1
+            per_channel[key] = per_channel.get(key, 0) + 1
             continue
-        try:
-            req = urllib.request.Request(
-                url, data=json.dumps(embed).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-            )
-            with urllib.request.urlopen(req, timeout=20):  # noqa: S310
-                posted += 1
+        ok = True
+        first = True
+        disc_id = ""
+        for ci, chunk in enumerate(chunks):
+            pin_mark = "\U0001f4cc " if (first and r["pinned"]) else ""
+            part = f" ({ci + 1}/{len(chunks)})" if len(chunks) > 1 else ""
+            title = f"{pin_mark}{kind.upper()} \u00b7 migrated{part}"
+            payload = {"embeds": [{
+                "title": title if first else "\u2026",
+                "description": chunk,
+                "color": color,
+                "footer": {"text": "The Black Pearl \u00b7 Telegram backfill"},
+            }]}
+            body = _post_webhook(url, payload)
+            if body is None:
+                ok = False
+                break
+            if first:
+                disc_id = str(body.get("id") or "")
+            first = False
+            time.sleep(1.1)
+        if ok:
             store.conn.execute(
                 "UPDATE messages SET dest_discord_msg_id=? WHERE source_chat_id=? AND source_msg_id=?",
-                ("1", source_chat_id, r["source_msg_id"]),
+                (disc_id or "1", source_chat_id, r["source_msg_id"]),
             )
             store.conn.commit()
-            time.sleep(0.5)
-        except Exception as exc:  # noqa: BLE001 - log + keep going (dead-letter style)
-            log(f"discord replay failed for src_msg={r['source_msg_id']}: {exc}")
-            time.sleep(2.0)
-    log(f"discord replay: {posted} message(s) posted")
-    return posted
+            posted += 1
+            per_channel[key] = per_channel.get(key, 0) + 1
+    log(f"discord replay: {posted} posted  per_channel={per_channel}")
+    return {"posted": posted, "per_channel": per_channel}
+
+
+# --------------------------------------------------------------------------- #
+# Backfill driver: HTML export -> ledger (idempotent) -> Discord
+# --------------------------------------------------------------------------- #
+def backfill_html(export_dir: Path, store: MigrationStore, source_chat_id: int, *,
+                  dry: bool = False, limit: int = 0) -> dict[str, Any]:
+    topics, msgs = read_export_html(export_dir)
+    for t in topics:
+        store.upsert_topic(int(t["thread_id"]), name=t["name"], icon_emoji=t.get("icon_emoji") or "")
+    stored = skipped = 0
+    for m in msgs:
+        if store.seen(source_chat_id, m.id):
+            skipped += 1
+            continue
+        body = m.text or ""
+        if m.media:
+            body = (body + "\n" if body else "") + f"\U0001f5bc\ufe0f [media: {m.media}]"
+        store.record_message(
+            source_chat_id=source_chat_id, source_msg_id=m.id, dest_chat_id=None,
+            dest_tg_msg_id=None, dest_discord_msg_id=None, source_thread_id=m.thread_id,
+            dest_thread_id=None, kind=m.kind, ts=m.ts, body=body, pinned=int(m.pinned),
+        )
+        stored += 1
+    write_topic_map(store)
+    kinds: dict[str, int] = {}
+    for m in msgs:
+        kinds[m.kind] = kinds.get(m.kind, 0) + 1
+    log(f"backfill-html: stored={stored} skipped(already)={skipped} total={len(msgs)} kinds={kinds}")
+    return {"stored": stored, "skipped": skipped, "total": len(msgs),
+            "topics": len(topics), "kinds": kinds}
+
 
 
 # --------------------------------------------------------------------------- #
@@ -547,30 +747,49 @@ def _default_source() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Idempotent Telegram forum migration + Discord backfill")
-    ap.add_argument("--mode", required=True, choices=["topics", "mtproto", "export", "discord", "dry-run"])
-    ap.add_argument("--source", type=int, default=_default_source(), help="source forum chat id")
+    ap.add_argument("--mode", required=True,
+                    choices=["export-html", "mtproto", "export", "discord", "count", "dry-run", "topics"])
+    ap.add_argument("--source", type=int, default=_default_source(), help="source chat id (ledger key)")
     ap.add_argument("--dest", type=int, default=int(os.getenv("TELEGRAM_CHAT_ID_NEW", "0") or 0),
-                    help="destination forum chat id (new supergroup)")
+                    help="destination Telegram forum id (only for a Telegram->Telegram transfer)")
     ap.add_argument("--file", default="", help="Telegram Desktop result.json (export mode)")
+    ap.add_argument("--dir", default="", help="Telegram Desktop HTML export dir (export-html mode)")
+    ap.add_argument("--limit", type=int, default=0, help="process only the first N messages")
+    ap.add_argument("--dry-run", action="store_true", help="parse + store only; never post")
     ap.add_argument("--create-topics", action="store_true", help="(topics mode) create them in --dest")
     args = ap.parse_args(argv)
 
     store = MigrationStore()
 
-    if args.mode == "discord":
-        replay_discord(store, args.source, dry=False)
+    if args.mode == "count":
+        rows = store.message_rows(args.source)
+        done = sum(1 for r in rows if r["dest_discord_msg_id"])
+        print(json.dumps({"total": len(rows), "discord_posted": done,
+                          "remaining": len(rows) - done}, indent=2))
         store.close()
         return 0
 
-    if args.mode == "export" and not args.file:
-        raise SystemExit("--mode export requires --file /path/to/result.json")
-    if not args.dest:
-        raise SystemExit(
-            "Destination group id is required: --dest -100XXXXXXXXXX "
-            "(add TELEGRAM_CHAT_ID_NEW to .env after the new forum exists)."
-        )
+    if args.mode == "discord":
+        replay_discord(store, args.source, dry=False, limit=args.limit)
+        store.close()
+        return 0
 
-    dry = args.mode == "dry-run"
+    if args.mode == "export-html":
+        if not args.dir:
+            store.close()
+            raise SystemExit("--mode export-html requires --dir <ChatExport_...>")
+        st = backfill_html(Path(args.dir), store, args.source, dry=args.dry_run, limit=args.limit)
+        if not args.dry_run:
+            replay_discord(store, args.source, dry=False)
+        store.close()
+        log(f"done export-html {st}")
+        return 0
+
+    if args.mode == "export" and not args.file:
+        store.close()
+        raise SystemExit("--mode export requires --file /path/to/result.json")
+
+    dry = args.dry_run or args.mode == "dry-run"
     if args.mode == "export":
         topics, msgs = read_export(Path(args.file))
     else:
@@ -598,6 +817,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     scan_only(topics, msgs, args.source, store)
+    if not args.dest:
+        store.close()
+        raise SystemExit("--dest <new forum id> is required for a Telegram->Telegram transfer")
     stats = asyncio.run(transfer(args.dest, args.source, topics, msgs, store, dry=dry))
     if not dry:
         replay_discord(store, args.source, dry=False)

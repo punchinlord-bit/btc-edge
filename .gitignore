@@ -34,6 +34,7 @@ data/*.json
 data/*.jsonl
 data/*.lock
 data/*.session
+data/backfill.*
 !data/discord_topic_map.example.json
 
 # Reports

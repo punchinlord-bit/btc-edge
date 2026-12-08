@@ -120,7 +120,7 @@ def _ensure_dotenv() -> None:
     try:
         from dotenv import load_dotenv
 
-        load_dotenv(override=False)
+        load_dotenv(override=True)
     except Exception:  # noqa: BLE001 - optional dependency / unreadable .env
         logger.debug("python-dotenv unavailable; relying on the process environment")
 

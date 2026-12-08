@@ -30,7 +30,7 @@ from dotenv import load_dotenv
 
 # Load .env so PIRATEBTCBOT_TOKEN (and any other config) is in os.environ before
 # any handler reads it — mirroring run_engine.py's load_dotenv() bootstrap.
-load_dotenv()
+load_dotenv(override=True)
 
 ROOT = Path(__file__).resolve().parent.parent
 TOKEN_ENV = "PIRATEBTCBOT_TOKEN"

@@ -739,6 +739,61 @@ preservation, FloodWait/429 backoff (~18 msg/min), and a Discord replay pass. Pl
 `mirrored_messages` dedupe, webhook resolver) and `discord_blueprint.json` defines the
 channel structure. Historical backfill replays the Phase-2 ledger (`--mode discord`).
 Live routing keys `TG_MIRROR_*_CHAT_ID` are **absent** from `.env` -> must be set to the
+
+# Telegram -> Discord Backfill (HTML export) + durable live mirror — 2026-12-08
+
+### Step 1 — stale env-var bug PERMANENTLY fixed
+- `load_dotenv(override=True)` across every engine/bot entrypoint: `scripts/run_engine.py`,
+  `scripts/run_piratebtcbot.py`, `src/btc_edge/config.py` (`_load_dotenv_once`),
+  `src/btc_edge/telegram_telemetry.py`, `src/btc_edge/discord_bot.py::_load_dotenv`,
+  `src/btc_edge/anchor15/collector_daemon.py`, `src/btc_edge/ml/llm_provider.py`. `.env` is
+  now the source of truth, so a placeholder like `TELEGRAM_BOT_TOKEN=y` can never shadow the
+  real value again.
+- `scripts/purge_stale_env.ps1` (NEW) removes placeholder keys from User/Machine/Process
+  scopes. Verified the User/Machine scopes were ALREADY clean (the bad values were
+  process-only, injected by the launch shell) — the purge is a no-op safety net.
+- Engine restarted; Telegram `getUpdates` succeeds, 0 `boty` 404s.
+
+### Step 2 — topic -> channel mapping (reality: the export is a SINGLE flat chat)
+- The supplied export is **HTML** (`messages.html` / `messages2.html` / `messages3.html`) —
+  there is **no `result.json`** — and all three files carry the SAME group header, so the
+  export has **one topic, not six** (no `topic_created` service messages exist).
+- The Discord bot is **403 (no View/Manage Channels)** on `/guilds/{id}`, so it cannot list
+  or create channels — but **webhooks work** and each resolves to its live channel, so the
+  target channels already exist. 10 live webhooks resolved into `data/discord_channel_map.json`
+  (live_calls=1579416062250844234, pnl_scorecards=…569, announcements=…173, daily_ledger=…979,
+  news=…964, …); 8 webhooks are dead (404).
+- Mapping saved to `data/topic_map.json`; live routing is by message KIND.
+
+### Step 3 — full historical backfill (HTML export -> Discord)
+- `scripts/migrate_telegram_full.py` gained `read_export_html()` (stdlib parser for the
+  Telegram Desktop HTML export: `page_header` topic name, `message`/`service` blocks, `<br>`
+  + `<a>` + entity decoding, reply links, pin service messages, media paths). Fixed the
+  export's mixed id forms (`message-123` vs `message123`).
+- **2069 messages** parsed (picks 1166, wagers 809, admin 3, other 45, service 46; 6 pinned;
+  352 media) -> **2062 unique** rows in the SQLite ledger `data/telegram_migration.db`.
+- `replay_discord` routes by kind (pick->live_calls, wager->pnl_scorecards,
+  admin->announcements, other->news), splits >1900 chars, marks pinned, honors 429
+  `retry_after`, and is idempotent.
+- Launched as a detached background job (log `data/backfill.out`); live progress via
+  `--mode count`.
+
+### Step 4 — live mirror + durable dead-letter
+- `.env` sets `TG_MIRROR_LIVE_CALLS_CHAT_ID=-1004487238478`, so live messages from the
+  private whale group mirror to the `live_calls` Discord channel (`load_routing()` verified).
+- `src/btc_edge/discord_mirror.py`: NEW `DeadLetterStore` (`data/discord_deadletter.db`) +
+  `retry_dead_letters()` + a 60s self-healing `_sweep_loop()`. Queue-full and non-2xx posts
+  are now PERSISTED (not dropped) and retried. Tests in `tests/test_discord_mirror_dlq.py`.
+
+### Step 5 — verification
+- `ruff` clean; `pytest tests/test_discord_mirror_dlq.py tests/test_discord.py
+  tests/test_telegram_migration.py` -> 18 passed.
+- A bounded 3-message live run posted successfully before the full run; `--mode count`
+  reports `{total, discord_posted, remaining}`.
+- Committed scripts/config only (no secrets, no `ChatExport_*` / `result.json`).
+
+---
+
 new group's chat/topic ids after Phase 2. Dead-letter is currently log-only.
 
 ### PHASE 4 — Verification

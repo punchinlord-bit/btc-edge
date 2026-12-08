@@ -30,8 +30,11 @@ def _load_dotenv_once() -> None:
 
     ``scripts/run_engine.py`` already calls ``load_dotenv()`` before importing
     the package; this guarded call makes the ``Settings.llm`` default factory work
-    in probes, the desktop app and one-off scripts too. Existing environment
-    variables always win.
+    in probes, the desktop app and one-off scripts too.
+
+    ``override=True`` is deliberate: ``.env`` is the source of truth, so a stale
+    placeholder in the process env (e.g. ``TELEGRAM_BOT_TOKEN=y``) can never shadow
+    the real value and silently break live Telegram calls.
     """
     global _DOTENV_MERGED
     if _DOTENV_MERGED:
@@ -40,7 +43,7 @@ def _load_dotenv_once() -> None:
     try:
         from dotenv import load_dotenv
 
-        load_dotenv(override=False)
+        load_dotenv(override=True)
     except Exception:  # noqa: BLE001 - optional dependency / unreadable .env
         pass
 

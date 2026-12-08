@@ -254,7 +254,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         from dotenv import load_dotenv
 
-        load_dotenv(override=False)
+        load_dotenv(override=True)
     except Exception:  # noqa: BLE001 - optional dependency must not block the daemon
         pass
 

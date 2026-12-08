@@ -37,7 +37,7 @@ import httpx
 try:
     from dotenv import load_dotenv
 
-    load_dotenv()
+    load_dotenv(override=True)
 except Exception:  # noqa: BLE001 - dotenv is optional
     pass
 

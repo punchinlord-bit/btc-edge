@@ -317,8 +317,8 @@ def _load_dotenv() -> None:
         k, v = line.split("=", 1)
         k = k.strip()
         v = v.strip().strip('"').strip("'")
-        if k and k not in os.environ:
-            os.environ[k] = v
+        if k:
+            os.environ[k] = v          # .env wins: never let a stale placeholder shadow it
 
 
 def main() -> None:
