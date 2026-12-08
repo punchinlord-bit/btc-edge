@@ -32,6 +32,7 @@ data/*.db-wal
 data/*.sqlite3
 data/*.json
 data/*.jsonl
+data/*.lock
 
 # Reports
 BACKTEST_VALIDATION_REPORT.md
