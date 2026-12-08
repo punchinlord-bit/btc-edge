@@ -40,6 +40,10 @@ QUEUE_MAXSIZE = 500
 MAX_CONTENT = 2000
 MAX_DESC = 4096
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
+#: Opt-in media uploads (default OFF). Files are read from disk, size-capped, and a
+#: missing/oversized file is skipped with an explicit log instead of aborting.
+UPLOAD_MEDIA = os.getenv("MIGRATE_UPLOAD_MEDIA", "0").strip() == "1"
+MEDIA_MAX_BYTES = int(os.getenv("MIGRATE_MEDIA_MAX_BYTES", str(10 * 1024 * 1024)))
 
 WEBHOOK_KEYS = ("live_calls", "pnl_scorecards", "daily_ledger", "announcements", "alerts")
 
@@ -350,6 +354,26 @@ class DiscordMirror:
             files = {"file": ("scorecard.png", io.BytesIO(image_bytes), "image/png")}
         return {"content": "", "embeds": [embed]}, files
 
+    @staticmethod
+    def _read_media(path: str) -> bytes | None:
+        """Read a media file for upload (opt-in). Skips missing/>cap with an explicit log."""
+        from pathlib import Path
+
+        try:
+            p = Path(path)
+            if not p.exists():
+                logger.warning("discord_mirror: media missing, skipping: %s", path)
+                return None
+            size = p.stat().st_size
+            if size > MEDIA_MAX_BYTES:
+                logger.warning("discord_mirror: media >%dMiB, skipping: %s (%d bytes)",
+                               MEDIA_MAX_BYTES // (1024 * 1024), path, size)
+                return None
+            return p.read_bytes()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("discord_mirror: media read failed, skipping: %s: %s", path, exc)
+            return None
+
     def enqueue(
         self,
         tg_chat_id: Any,
@@ -357,9 +381,12 @@ class DiscordMirror:
         text: str,
         *,
         image_bytes: bytes | None = None,
+        image_path: str | None = None,
     ) -> bool:
         """Non-blocking enqueue; returns False when skipped/undeliverable."""
         key = self.route(tg_chat_id)
+        if image_bytes is None and image_path and UPLOAD_MEDIA:
+            image_bytes = self._read_media(image_path)
         if not key:
             return False
         url = self._webhooks.url_for(key)

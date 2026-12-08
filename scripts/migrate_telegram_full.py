@@ -444,6 +444,15 @@ def read_export_html(export_dir: Path) -> tuple[list[dict[str, Any]], list[Msg]]
 # --------------------------------------------------------------------------- #
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 API = "https://api.telegram.org/bot{token}/{method}"
+DISCORD_BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN", "").strip()
+DISCORD_UA = "BlackPearlMigrator/1.0 (+https://blackpearl-live.duckdns.org)"
+#: Opt-in real pinning / media uploads (both default OFF and degrade gracefully).
+REAL_PINS = os.getenv("DISCORD_ENABLE_REAL_PINS", "0").strip() == "1"
+UPLOAD_MEDIA = os.getenv("MIGRATE_UPLOAD_MEDIA", "0").strip() == "1"
+MAX_MEDIA_BYTES = int(os.getenv("MIGRATE_MEDIA_MAX_BYTES", str(10 * 1024 * 1024)))
+PIN_CAP = 50
+#: Directory the HTML export's media paths are relative to (set from --dir).
+_MEDIA_DIR: Path | None = None
 
 
 def _api(method: str, payload: dict[str, Any], *, retries: int = 4) -> dict[str, Any]:
@@ -605,16 +614,32 @@ def _split_chunks(text: str, size: int = DISCORD_SPLIT_MAX) -> list[str]:
     return out
 
 
-def _post_webhook(url: str, payload: dict[str, Any], *, retries: int = 5) -> dict[str, Any] | None:
+def _encode_multipart(payload: dict[str, Any], file_bytes: bytes, filename: str) -> tuple[bytes, str]:
+    import uuid
+
+    boundary = "----blackpearl" + uuid.uuid4().hex
+    head = (f'--{boundary}\r\nContent-Disposition: form-data; name="payload_json"\r\n\r\n'
+            .encode() + json.dumps(payload, ensure_ascii=False).encode())
+    mid = (f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+           f"Content-Type: application/octet-stream\r\n\r\n").encode() + file_bytes
+    tail = f"\r\n--{boundary}--\r\n".encode()
+    return head + mid + tail, f"multipart/form-data; boundary={boundary}"
+
+
+def _post_webhook(url: str, payload: dict[str, Any],
+                  files: tuple[bytes, str] | None = None, *, retries: int = 5) -> dict[str, Any] | None:
     import urllib.error
     import urllib.request
 
+    if files:
+        body, ctype = _encode_multipart(payload, files[0], files[1])
+    else:
+        body, ctype = json.dumps(payload).encode("utf-8"), "application/json"
+    headers = {"Content-Type": ctype, "User-Agent": DISCORD_UA}
     for i in range(retries):
-        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
-                                     headers={"Content-Type": "application/json",
-                                              "User-Agent": "BlackPearlMigrator/1.0 (+https://blackpearl-live.duckdns.org)"})
+        req = urllib.request.Request(url, data=body, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=25) as resp:  # noqa: S310
+            with urllib.request.urlopen(req, timeout=45) as resp:  # noqa: S310
                 return json.loads(resp.read().decode("utf-8", "replace") or "{}")
         except urllib.error.HTTPError as exc:
             if exc.code == 429:
@@ -633,10 +658,76 @@ def _post_webhook(url: str, payload: dict[str, Any], *, retries: int = 5) -> dic
     return None
 
 
+_MEDIA_RE = _re.compile(r"\[media:\s*(.+?)\]")
+
+
+def _load_media(body: str) -> tuple[bytes, str] | None:
+    """Resolve the export media for a message (opt-in; skip >cap or missing, with a log)."""
+    if not UPLOAD_MEDIA or _MEDIA_DIR is None:
+        return None
+    m = _MEDIA_RE.search(body or "")
+    if not m:
+        return None
+    rel = m.group(1).strip()
+    path = _MEDIA_DIR / rel
+    try:
+        if not path.exists():
+            log(f"media MISSING (skipped): {rel}")
+            return None
+        size = path.stat().st_size
+        if size > MAX_MEDIA_BYTES:
+            log(f"media >{MAX_MEDIA_BYTES // (1024 * 1024)}MiB (skipped): {rel} ({size} bytes)")
+            return None
+        return path.read_bytes(), path.name
+    except Exception as exc:  # noqa: BLE001
+        log(f"media read failed (skipped): {rel}: {exc}")
+        return None
+
+
+def discord_pin(channel_id: str, message_id: str, *, reason: str = "Telegram backfill re-pin") -> bool:
+    """Pin a message via the bot (needs Manage Messages). Gated by DISCORD_ENABLE_REAL_PINS."""
+    import urllib.error
+    import urllib.request
+
+    if not (REAL_PINS and DISCORD_BOT_TOKEN and channel_id and message_id):
+        return False
+    url = f"https://discord.com/api/v10/channels/{channel_id}/pins/{message_id}"
+    req = urllib.request.Request(url, method="PUT", headers={
+        "Authorization": f"Bot {DISCORD_BOT_TOKEN}",
+        "User-Agent": DISCORD_UA,
+        "X-Audit-Log-Reason": reason,
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:  # noqa: S310
+            return resp.status in (200, 204)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 403:
+            log("discord pin 403 (bot lacks Manage Messages) -> keeping the \U0001f4cc tag")
+        else:
+            log(f"discord pin HTTP {exc.code} (channel {channel_id})")
+        return False
+    except Exception as exc:  # noqa: BLE001
+        log(f"discord pin error: {exc}")
+        return False
+
+
+def _load_channel_map() -> dict[str, str]:
+    """webhook key -> live channel id (from data/discord_channel_map.json)."""
+    p = REPO / "data" / "discord_channel_map.json"
+    if p.exists():
+        try:
+            return {str(k): str(v) for k, v in json.loads(p.read_text(encoding="utf-8")).items()}
+        except Exception as exc:  # noqa: BLE001
+            log(f"channel map read failed: {exc}")
+    return {}
+
+
 def replay_discord(store: MigrationStore, source_chat_id: int, *, dry: bool = False,
                    limit: int = 0) -> dict[str, Any]:
     """Replay the ledger into Discord by message KIND — idempotent, 429-safe."""
     dmap = load_discord_map()
+    channel_map = _load_channel_map()
+    pin_counts: dict[str, int] = {}
     rows = store.message_rows(source_chat_id)
     if limit:
         rows = rows[:limit]
@@ -669,7 +760,14 @@ def replay_discord(store: MigrationStore, source_chat_id: int, *, dry: bool = Fa
                 "color": color,
                 "footer": {"text": "The Black Pearl \u00b7 Telegram backfill"},
             }]}
-            body = _post_webhook(url, payload)
+            files = None
+            if first:
+                media = _load_media(r["body"])
+                if media:
+                    payload["attachments"] = [{"id": 0, "filename": media[1]}]
+                    payload["embeds"][0]["image"] = {"url": "attachment://" + media[1]}
+                    files = media
+            body = _post_webhook(url, payload, files)
             if body is None:
                 ok = False
                 break
@@ -685,6 +783,15 @@ def replay_discord(store: MigrationStore, source_chat_id: int, *, dry: bool = Fa
             store.conn.commit()
             posted += 1
             per_channel[key] = per_channel.get(key, 0) + 1
+            # Optional real re-pin via the bot (50-per-channel cap; 📌 tag is the fallback).
+            if r["pinned"] and disc_id and REAL_PINS:
+                ch_id = channel_map.get(key, "")
+                if ch_id:
+                    if pin_counts.get(ch_id, 0) < PIN_CAP:
+                        if discord_pin(ch_id, disc_id):
+                            pin_counts[ch_id] = pin_counts.get(ch_id, 0) + 1
+                    else:
+                        log(f"pin cap ({PIN_CAP}) reached on channel {ch_id}; not pinning {disc_id}")
     log(f"discord replay: {posted} posted  per_channel={per_channel}")
     return {"posted": posted, "per_channel": per_channel}
 
@@ -746,6 +853,7 @@ def _default_source() -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    global _MEDIA_DIR
     ap = argparse.ArgumentParser(description="Idempotent Telegram forum migration + Discord backfill")
     ap.add_argument("--mode", required=True,
                     choices=["export-html", "mtproto", "export", "discord", "count", "dry-run", "topics"])
@@ -770,6 +878,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.mode == "discord":
+        if args.dir:
+            _MEDIA_DIR = Path(args.dir)
         replay_discord(store, args.source, dry=False, limit=args.limit)
         store.close()
         return 0
@@ -778,6 +888,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.dir:
             store.close()
             raise SystemExit("--mode export-html requires --dir <ChatExport_...>")
+        _MEDIA_DIR = Path(args.dir)
         st = backfill_html(Path(args.dir), store, args.source, dry=args.dry_run, limit=args.limit)
         if not args.dry_run:
             replay_discord(store, args.source, dry=False)

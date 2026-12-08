@@ -265,6 +265,8 @@ class AutonomousDeskAgent:
 
         self._tasks: list[asyncio.Task[Any]] = []
         self._started = False
+        #: Live Telegram -> Discord mirror (durable dead-letter on failure).
+        self._mirror: Any = None
 
         self.stats: dict[str, Any] = {
             "events_emitted": 0,
@@ -296,6 +298,40 @@ class AutonomousDeskAgent:
             return
         self._started = True
         self._tasks.append(asyncio.create_task(self._worker(), name="desk-agent-worker"))
+        await self._start_discord_mirror()
+
+    async def _start_discord_mirror(self) -> None:
+        """Start the non-blocking Telegram->Discord mirror (durable DLQ on failure)."""
+        try:
+            from btc_edge.discord_mirror import DiscordMirror
+
+            if self._mirror is None:
+                self._mirror = DiscordMirror()
+            await self._mirror.start()
+            logger.info(
+                "desk agent: Telegram->Discord mirror started (configured=%s)",
+                self._mirror.configured,
+            )
+        except Exception as exc:  # noqa: BLE001 - mirroring is best-effort, never fatal
+            logger.warning("desk agent: Discord mirror start failed: %s", exc)
+
+    def _mirror_telegram(self, msg: dict[str, Any], text: str) -> None:
+        """Feed an accepted Telegram message to the Discord mirror (never blocks).
+
+        Delivery is by chat-id routing (``TG_MIRROR_*_CHAT_ID``): an unmapped chat is
+        skipped, and a failed post is persisted to ``data/discord_deadletter.db`` so a
+        temporary Discord outage never drops a live call.
+        """
+        try:
+            if self._mirror is None:
+                return
+            chat_id = str((msg.get("chat") or {}).get("id") or "")
+            msg_id = int(msg.get("message_id") or 0)
+            if not chat_id or not msg_id:
+                return
+            self._mirror.enqueue(chat_id, msg_id, text)
+        except Exception as exc:  # noqa: BLE001 - a mirror hiccup must not stall the poller
+            logger.debug("desk agent: discord mirror enqueue failed: %s", exc)
 
     async def run_telegram_poller(self) -> None:
         """Long-poll Telegram forever; the ComponentSupervisor owns this lane.
@@ -1574,6 +1610,8 @@ class AutonomousDeskAgent:
                     text = str(msg.get("text") or msg.get("caption") or "").strip()
                     if not text and not msg.get("document"):
                         continue
+                    # Live Telegram -> Discord mirror (non-blocking; durable on failure).
+                    self._mirror_telegram(msg, text)
                     await self._handle_user_message(text, msg)
             except asyncio.CancelledError:
                 raise

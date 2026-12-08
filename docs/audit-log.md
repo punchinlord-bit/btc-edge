@@ -786,6 +786,47 @@ Live routing keys `TG_MIRROR_*_CHAT_ID` are **absent** from `.env` -> must be se
   are now PERSISTED (not dropped) and retried. Tests in `tests/test_discord_mirror_dlq.py`.
 
 ### Step 5 — verification
+
+# Telegram -> Discord: backfill close-out + live mirror hook + gated pins/media — 2026-12-08
+
+### Step 1 — backfill completion & dead-letter health
+- `data/backfill.out` and `data/backfill.err` are **0 bytes** → the 2062-message replay ran with
+  **zero unhandled exceptions** and **zero 429 back-offs logged**.
+- `data/discord_deadletter.db` **does not exist** → **0 pending, 0 retried, 0 failed**. No
+  message routed to a dead webhook because `KIND_ROUTE` never targets `alerts` (the 404 one):
+  pick→live_calls, wager→pnl_scorecards, admin→announcements, other→news, service→daily_ledger.
+- Progress is tracked by `python scripts/migrate_telegram_full.py --mode count`
+  (`discord_posted`/`remaining`); the detached replay self-resumes to 2062/2062.
+
+### Step 2 — live Telegram -> Discord mirror hook WIRED
+- Root cause: `DiscordMirror` was started but **nothing called `.enqueue()`**.
+- `src/btc_edge/ml/ollama_telegram_agent.py` (`AutonomousDeskAgent` — the live `getUpdates`
+  poller wired into the engine): now starts the mirror in `start()`
+  (`_start_discord_mirror`) and feeds every accepted group/admin message via
+  `_mirror_telegram(msg, text)` → `DiscordMirror.enqueue(chat_id, message_id, text)`. Routing
+  is by `TG_MIRROR_*_CHAT_ID`; an unmapped chat is skipped and a failed post is persisted to
+  the dead-letter DB. Verified live: engine log `desk agent: Telegram->Discord mirror started
+  (configured=True)` and an end-to-end hook test `route(-1004487238478)=live_calls`,
+  `enqueue_ok=True`, `dlq_pending=0` (delivered, not dead-lettered).
+
+### Step 3 — optional enhancements (config-gated, both default OFF)
+- **Real pins** — `discord_pin(channel_id, message_id)` does
+  `PUT /channels/{id}/pins/{msg}` with the bot token when `DISCORD_ENABLE_REAL_PINS=1`; the
+  channel id is resolved from `data/discord_channel_map.json`, the 50-per-channel cap is
+  enforced with an overflow log, and any 403 keeps the `📌` embed tag as the fallback.
+- **Real media uploads** — `_encode_multipart` + `_post_webhook(files=...)` in
+  `scripts/migrate_telegram_full.py` and `DiscordMirror._read_media` in `discord_mirror.py`
+  upload attachments when `MIGRATE_UPLOAD_MEDIA=1`, resolving paths under `--dir` and
+  **skipping missing or >`MIGRATE_MEDIA_MAX_BYTES` (default 10 MiB) files with an explicit
+  log line** instead of aborting.
+
+### Step 4 — verification
+- `ruff` clean; `pytest tests/test_discord_mirror_dlq.py tests/test_discord.py
+  tests/test_telegram_migration.py` → **22 passed**; engine restarted (single instance,
+  `healthz` ok, 0 Telegram 404s). Committed scripts/tests only (no secrets / export / runtime DBs).
+
+---
+
 - `ruff` clean; `pytest tests/test_discord_mirror_dlq.py tests/test_discord.py
   tests/test_telegram_migration.py` -> 18 passed.
 - A bounded 3-message live run posted successfully before the full run; `--mode count`

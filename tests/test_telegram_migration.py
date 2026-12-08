@@ -77,3 +77,34 @@ def test_read_export_parses_desktop_json(tmp_path):
     assert [x.id for x in msgs] == [2, 3]
     assert msgs[0].kind == "pick" and msgs[1].kind == "wager"
     assert msgs[1].reply_to == 2
+
+
+def test_load_media_gated_and_size_capped(tmp_path, monkeypatch):
+    m = _load()
+    # OFF by default -> never uploads
+    assert m._load_media("x [media: photos/a.jpg]") is None
+    monkeypatch.setattr(m, "UPLOAD_MEDIA", True)
+    monkeypatch.setattr(m, "_MEDIA_DIR", tmp_path)
+    # missing file -> None (skipped with a log, never raises)
+    assert m._load_media("body [media: photos/missing.jpg]") is None
+    (tmp_path / "photos").mkdir()
+    (tmp_path / "photos" / "a.jpg").write_bytes(b"JPEGDATA")
+    got = m._load_media("body [media: photos/a.jpg]")
+    assert got is not None and got[0] == b"JPEGDATA" and got[1] == "a.jpg"
+    # oversized -> None (cap)
+    monkeypatch.setattr(m, "MAX_MEDIA_BYTES", 3)
+    assert m._load_media("body [media: photos/a.jpg]") is None
+
+
+def test_discord_pin_disabled_is_noop(monkeypatch):
+    m = _load()
+    monkeypatch.setattr(m, "REAL_PINS", False)
+    assert m.discord_pin("123", "456") is False
+
+
+def test_encode_multipart_shape():
+    m = _load()
+    body, ctype = m._encode_multipart({"content": "hi"}, b"RAW", "x.jpg")
+    assert ctype.startswith("multipart/form-data; boundary=")
+    assert b'name="payload_json"' in body and b'name="file"; filename="x.jpg"' in body
+    assert body.endswith(b"--\r\n") and b"RAW" in body

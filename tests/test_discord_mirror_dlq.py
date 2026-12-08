@@ -77,3 +77,40 @@ async def test_enqueue_full_goes_to_dead_letter(tmp_path):
     assert dlq.count() == 1
     assert dlq.pending()[0][5] == "second"
     dlq.close()
+
+
+def test_mirror_read_media_skips_missing_and_oversize(tmp_path, monkeypatch):
+    from btc_edge import discord_mirror as dm
+
+    monkeypatch.setattr(dm, "UPLOAD_MEDIA", True)
+    monkeypatch.setattr(dm, "MEDIA_MAX_BYTES", 4)
+    assert dm.DiscordMirror._read_media(str(tmp_path / "nope.png")) is None
+    ok = tmp_path / "ok.png"
+    ok.write_bytes(b"abc")
+    assert dm.DiscordMirror._read_media(str(ok)) == b"abc"
+    big = tmp_path / "big.png"
+    big.write_bytes(b"abcdef")
+    assert dm.DiscordMirror._read_media(str(big)) is None
+
+
+def test_desk_agent_mirror_hook_calls_enqueue():
+    """The live Telegram poller feeds the Discord mirror via _mirror_telegram()."""
+    from btc_edge.ml.ollama_telegram_agent import AutonomousDeskAgent
+
+    class FakeMirror:
+        def __init__(self):
+            self.calls = []
+
+        def enqueue(self, chat_id, msg_id, text):
+            self.calls.append((chat_id, msg_id, text))
+
+    stub = type("Stub", (), {})()
+    stub._mirror = FakeMirror()
+    msg = {"chat": {"id": -1004487238478}, "message_id": 42}
+    AutonomousDeskAgent._mirror_telegram(stub, msg, "BARBOSSA CALL")
+    assert stub._mirror.calls == [("-1004487238478", 42, "BARBOSSA CALL")]
+
+    # No mirror yet -> no-op, must never raise.
+    stub2 = type("Stub2", (), {})()
+    stub2._mirror = None
+    AutonomousDeskAgent._mirror_telegram(stub2, msg, "x")
