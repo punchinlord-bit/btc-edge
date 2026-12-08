@@ -75,6 +75,11 @@ from btc_edge.web.live_feed import LiveMarketFeed
 #: bug looks in production. Holding them here keeps the startup push alive.
 _CONSOLE_TASKS: list[Any] = []
 
+#: Module logger for the startup path. ``logger`` was referenced by the embedded
+#: anchor15 collector branch (line ~953) but never defined — a latent NameError
+#: that would fire the moment ``ANCHOR15_EMBEDDED_COLLECTOR`` was enabled.
+logger = logging.getLogger("run_engine")
+
 
 def _setup_logging(level: str) -> None:
     logging.basicConfig(
@@ -2015,39 +2020,85 @@ def main() -> int:
     return 0
 
 
-def _acquire_single_instance_lock(port: int = 54321):
-    """Bind a localhost TCP socket to enforce a single running engine.
+def _engine_lock_paths() -> tuple[str, str]:
+    """Return ``(lock_path, meta_path)`` under ``data/`` (created if missing)."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    data_dir = os.path.join(root, "data")
+    with contextlib.suppress(OSError):
+        os.makedirs(data_dir, exist_ok=True)
+    return os.path.join(data_dir, "engine.lock"), os.path.join(data_dir, "engine.lock.json")
 
-    Windows frees the port the instant the process exits or crashes, so this is
-    robust against stale PID files and against the venv stub-launcher that spawns
-    the base interpreter (a venv-parent / base-child pair is still ONE engine).
-    Returns the bound socket, or ``None`` if another engine already holds it.
+
+def _acquire_single_instance_lock():
+    """Cross-platform EXCLUSIVE OS file lock — the single-engine guard.
+
+    Uses ``msvcrt.locking`` on Windows and ``fcntl.flock`` on POSIX to take a
+    non-blocking exclusive lock on ``data/engine.lock``. The OS releases the lock
+    the instant the holding process exits or crashes, so this is stale-file safe
+    (no PID-recycling false positives) and it survives the ``virtualenv`` stub
+    parent → base-python child re-exec, because only the child runs ``__main__``.
+
+    On success it writes ``data/engine.lock.json`` with PID/timestamp/argv metadata
+    for observability and returns the open fd (keep the reference for the process
+    lifetime). Returns ``None`` when another engine already holds the lock.
     """
-    import contextlib
-    import socket
+    import json
 
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    if os.name == "nt":
-        # SO_EXCLUSIVEADDRUSE prevents a second bind even with SO_REUSEADDR set.
-        with contextlib.suppress(OSError):
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    lock_path, meta_path = _engine_lock_paths()
     try:
-        s.bind(("127.0.0.1", port))
-        s.listen(1)
-        return s
-    except OSError:
-        s.close()
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR)
+    except OSError as exc:  # noqa: BLE001 - cannot even open the lock -> do not run blind
+        print(f"engine.lock could not be opened ({exc}); refusing to start a second engine")
         return None
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    # We hold the exclusive lock — record who holds it (best-effort, never fatal).
+    with contextlib.suppress(Exception), open(meta_path, "w", encoding="utf-8") as mf:
+        json.dump(
+            {"pid": os.getpid(), "started_at": time.time(), "argv": list(sys.argv), "cwd": os.getcwd()},
+            mf,
+        )
+    logger.info("single-instance lock acquired (pid=%s, lock=%s)", os.getpid(), lock_path)
+    return fd
+
+
+def _release_single_instance_lock(fd: int | None) -> None:
+    """Release the engine lock (best-effort; the OS also frees it on exit)."""
+    if fd is None:
+        return
+    with contextlib.suppress(Exception):
+        if os.name == "nt":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    with contextlib.suppress(Exception):
+        os.close(fd)
 
 
 if __name__ == "__main__":
     _install_crash_handlers()
     lock = _acquire_single_instance_lock()
     if lock is None:
-        print("Another BTC-Edge engine is already running (port 54321 in use). Exiting.")
+        print("Another BTC-Edge engine is already running (data/engine.lock held). Exiting.")
         sys.exit(1)
     try:
         sys.exit(main())
     finally:
-        lock.close()
+        _release_single_instance_lock(lock)
 

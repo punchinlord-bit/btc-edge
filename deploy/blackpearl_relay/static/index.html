@@ -24,11 +24,18 @@
       // The boat + rocket live inside <iframe> documents that can't see the parent's
       // Telegram initData or ?token=. Inject the auth into their src so their own
       // /api fetches authenticate against the relay.
+      function withAuth(u) { return u + (u.indexOf("?") >= 0 ? "&" : "?") + auth; }
       function inject() {
         document.querySelectorAll("iframe.voyage").forEach(function (f) {
           if (auth && f.src.indexOf("token=") < 0 && f.src.indexOf("initData=") < 0) {
-            f.src = f.src + (f.src.indexOf("?") >= 0 ? "&" : "?") + auth;
+            f.src = withAuth(f.src);
           }
+        });
+        // Full-screen links open in a NEW tab that can't see our initData — carry
+        // auth too, or their own /api + /ws calls would be rejected (401/4401).
+        document.querySelectorAll('a[href*="boat.html"], a[href$="/naval"], a[href*="/naval?"]').forEach(function (a) {
+          var h = a.getAttribute("href") || "";
+          if (auth && h.indexOf("token=") < 0 && h.indexOf("initData=") < 0) a.setAttribute("href", withAuth(h));
         });
       }
       if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", inject);
@@ -89,7 +96,7 @@
 
     <main>
       <section class="chart-panel panel-frame">
-        <div class="chart-heading"><div><span class="section-emblem">⚓</span><span class="section-title">BTC 15 MINUTE VOYAGE (BITCOIN ONLY · COINBASE PRICE)</span></div><a class="tool-button" href="./boat.html" target="_blank" rel="noopener">OPEN FULL SCREEN</a></div>
+        <div class="chart-heading"><div><span class="section-emblem">⚓</span><span class="section-title">BTC 15 MINUTE VOYAGE (BITCOIN ONLY · COINBASE PRICE)</span></div><a class="tool-button" href="/static/boat.html" target="_blank" rel="noopener">OPEN FULL SCREEN</a></div>
         <iframe class="voyage" src="/static/boat.html" title="Pirate ship riding the live Bitcoin price"></iframe>
       </section>
             <section class="chart-panel panel-frame">

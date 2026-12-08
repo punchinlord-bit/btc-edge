@@ -229,7 +229,7 @@ def test_universal_cache_and_sniff_headers(monkeypatch):
 
     mod = _load_server(monkeypatch)
     client = TestClient(mod.app)
-    api = client.get("/api/btc-15m/telemetry")
+    api = client.get("/api/btc-15m/telemetry?token=dev-token")
     assert api.headers.get("x-content-type-options") == "nosniff"
     assert "no-store" in api.headers.get("cache-control", "")
     home = client.get("/naval")
@@ -295,7 +295,7 @@ def test_text_responses_are_utf8(monkeypatch):
 
     mod = _load_server(monkeypatch)
     client = TestClient(mod.app)
-    ct = client.get("/api/btc-15m/telemetry").headers.get("content-type", "")
+    ct = client.get("/api/btc-15m/telemetry?token=dev-token").headers.get("content-type", "")
     assert "charset=utf-8" in ct.lower()
 
 
@@ -427,4 +427,58 @@ def test_publisher_marks_pending_when_market_missing():
     p = build_payload(st)
     assert p["window_status"] == "pending"
     assert p["market_ticker"] is None
+
+
+#: Every relay read endpoint that exposes market data (must not answer unauthenticated).
+_READ_ENDPOINTS = (
+    "/api/candles",
+    "/api/market-summary",
+    "/api/btc-15m/telemetry",
+    "/api/shark/personalities",
+    "/api/status",
+)
+
+
+def test_read_endpoints_reject_unauthorized(monkeypatch):
+    """Each read endpoint 401s with no credential / a bad credential (data is not public)."""
+    from fastapi.testclient import TestClient
+
+    mod = _load_server(monkeypatch)
+    client = TestClient(mod.app)
+    for path in _READ_ENDPOINTS:
+        assert client.get(path).status_code == 401, path
+        assert client.get(f"{path}?initData=bad").status_code == 401, path
+        assert client.get(f"{path}?token=wrong").status_code == 401, path
+
+
+def test_read_endpoints_allow_authorized(monkeypatch):
+    """The same endpoints return 200 for the dev bypass token or a valid initData."""
+    from urllib.parse import quote
+
+    from fastapi.testclient import TestClient
+
+    mod = _load_server(monkeypatch)
+    client = TestClient(mod.app)
+    init = _make_init_data("12345:TESTTOKEN")
+    for path in _READ_ENDPOINTS:
+        assert client.get(f"{path}?token=dev-token").status_code == 200, path
+        assert client.get(f"{path}?initData={quote(init, safe='')}").status_code == 200, path
+
+
+def test_healthz_stays_open(monkeypatch):
+    """``/healthz`` is a liveness probe — it must answer WITHOUT auth."""
+    from fastapi.testclient import TestClient
+
+    mod = _load_server(monkeypatch)
+    client = TestClient(mod.app)
+    assert client.get("/healthz").status_code == 200
+
+
+def test_dashboard_fullscreen_links_carry_auth(monkeypatch):
+    """The relay dashboard rewrites full-screen links to forward initData/token."""
+    html = (RELAY.parent / "static" / "index.html").read_text(encoding="utf-8")
+    assert "/static/boat.html" in html          # full-screen link points at the served asset
+    assert 'a[href*="boat.html"]' in html       # inject() targets the boat full-screen link
+    assert 'a[href$="/naval"]' in html          # and the naval full-screen link
+    assert "withAuth" in html
 

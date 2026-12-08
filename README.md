@@ -24,6 +24,34 @@ probability ensemble, and a paper-first safety architecture.
 > **It starts in PAPER mode.** Nothing is traded with real money until you
 > deliberately flip it to live (two separate switches, on purpose).
 
+### Only ONE engine at a time (single-instance lock)
+
+`scripts/run_engine.py` takes an **exclusive OS file lock** (`data/engine.lock`
+via `msvcrt` on Windows / `fcntl` on POSIX) before it starts, and writes its PID +
+start time to `data/engine.lock.json`. A second launch exits immediately with
+`Another BTC-Edge engine is already running (data/engine.lock held).` instead of
+double-publishing to the relay and jittering the freshness/window clock. (The
+`virtualenv` `pythonw.exe` stub → base-python child re-exec is still **one**
+engine: only the child runs `__main__` and holds the lock.)
+
+The publisher itself is also idempotent — a second `start_publisher()` call
+returns the existing task instead of spawning a competing loop.
+
+**Stop every engine and start exactly one (PowerShell):**
+```powershell
+# 1. Kill any running engine (matches run_engine.py in any interpreter/venv)
+Get-CimInstance Win32_Process -Filter "Name='python.exe' or Name='pythonw.exe'" |
+  Where-Object { $_.CommandLine -match 'run_engine\.py' } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+
+# 2. Start the single .venv engine (headless)
+Start-Process -FilePath ".\.venv\Scripts\pythonw.exe" `
+  -ArgumentList "scripts/run_engine.py" -WorkingDirectory (Get-Location)
+
+# 3. Confirm exactly one engine holds the lock
+Get-Content data\engine.lock.json
+```
+
 ## The two buttons (what each does)
 
 - **▶ RESUME** — clears the emergency halt and lets the bot trade again.

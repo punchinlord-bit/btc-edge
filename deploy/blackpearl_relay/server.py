@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -127,6 +127,18 @@ def _authorized(request: Request) -> bool:
             return validate_init_data(header_init)
     init_data = request.query_params.get("initData") or request.query_params.get("init_data")
     return bool(init_data) and validate_init_data(init_data)
+
+
+def _require_auth(request: Request) -> None:
+    """FastAPI dependency: reject with 401 unless the caller is authorized.
+
+    Applied to the read-only data endpoints (candles / summary / telemetry /
+    personalities) exactly like ``/api/status`` and ``/api/snapshot`` so the relay
+    exposes nothing to an unauthenticated caller. ``/healthz`` stays open on
+    purpose — it is a liveness probe, not data.
+    """
+    if not _authorized(request):
+        raise HTTPException(status_code=401, detail="unauthorized")
 
 
 def _ws_authorized(websocket: WebSocket) -> bool:
@@ -364,30 +376,28 @@ def _signal_strength(snap: dict[str, Any], signal: dict[str, Any]) -> dict[str, 
     return sig
 
 
-@app.get("/api/candles")
-async def api_candles(request: Request) -> JSONResponse:
+@app.get("/api/candles", dependencies=[Depends(_require_auth)])
+async def api_candles() -> JSONResponse:
     return JSONResponse(_latest.get("candles") or {"candles": [], "forecast_fan": None})
 
 
-@app.get("/api/market-summary")
-async def api_market_summary(request: Request) -> JSONResponse:
+@app.get("/api/market-summary", dependencies=[Depends(_require_auth)])
+async def api_market_summary() -> JSONResponse:
     return JSONResponse(_latest.get("summary") or {})
 
 
-@app.get("/api/btc-15m/telemetry")
-async def api_telemetry(request: Request) -> JSONResponse:
+@app.get("/api/btc-15m/telemetry", dependencies=[Depends(_require_auth)])
+async def api_telemetry() -> JSONResponse:
     return JSONResponse(_reconstruct_telemetry(_latest))
 
 
-@app.get("/api/shark/personalities")
-async def api_personalities(request: Request) -> JSONResponse:
+@app.get("/api/shark/personalities", dependencies=[Depends(_require_auth)])
+async def api_personalities() -> JSONResponse:
     return JSONResponse(_latest.get("personalities") or {"personalities": [], "scorecard": {}})
 
 
-@app.get("/api/status")
-async def api_status(request: Request) -> JSONResponse:
-    if not _authorized(request):
-        raise HTTPException(status_code=401, detail="unauthorized")
+@app.get("/api/status", dependencies=[Depends(_require_auth)])
+async def api_status() -> JSONResponse:
     return JSONResponse(_latest.get("snapshot") or {})
 
 

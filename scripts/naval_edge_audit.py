@@ -157,7 +157,12 @@ def format_report(summary: dict[str, Any], decision_sec: float) -> str:
             lines.append(f"  {name:<6} {b['n']:>5}{blanks}")
             continue
         ci = f"[{b['wilson_lo']:.3f},{b['wilson_hi']:.3f}]"
-        verdict = "EDGE" if b["wilson_lo"] > 0.5 else ("FADE?" if b["wilson_hi"] < 0.5 else "INCONCLUSIVE")
+        # Tradeable only when the whole 95% interval sits above a coin flip AND the
+        # two-sided binomial p clears 0.05 (wilson_lo>0.5 implies p<0.05; kept explicit).
+        verdict = (
+            "EDGE" if (b["wilson_lo"] > 0.5 and b["p_two_sided"] < 0.05)
+            else ("FADE?" if b["wilson_hi"] < 0.5 else "INCONCLUSIVE")
+        )
         lines.append(
             f"  {name:<6} {b['n']:>5} {b['wins']:>6}   {b['win_rate']:.3f}   {ci:<15}  "
             f"{b['p_two_sided']:.3f}     {verdict}"
@@ -188,19 +193,51 @@ def load_log(path: str) -> list[dict[str, Any]]:
 class NavalEdgeAudit:
     """Live auditor: relay telemetry (strike) + Coinbase tape (CVD / imbalance)."""
 
-    def __init__(self, telemetry_url: str, out_path: str, decision_sec: float = 60.0) -> None:
+    def __init__(
+        self,
+        telemetry_url: str,
+        out_path: str,
+        decision_sec: float = 60.0,
+        max_windows: int = 0,
+        dedup: bool = True,
+    ) -> None:
         self.telemetry_url = telemetry_url
         self.out_path = out_path
         self.decision_sec = decision_sec
+        self.max_windows = max_windows
+        self.dedup = dedup
         self.tape = RollingTape()
         self.strike: float | None = None
         self.spot: float | None = None
         self.p_up: float | None = None
         self.window_start: int | None = None
+        self.market_ticker: str | None = None
         self.bid_sz = 0.0
         self.ask_sz = 0.0
         self.edge = 0
         self.samples: list[dict[str, Any]] = []
+        #: Keys of records already on disk so a restart never double-writes a window.
+        self.seen: set[tuple[int, Any]] = set()
+        self.windows_done = 0
+        self._load_seen()
+
+    @staticmethod
+    def _key(sample: dict[str, Any]) -> tuple[int, Any] | None:
+        """Stable per-window identity: ``(window_start, market_ticker)``."""
+        ws = sample.get("window_start")
+        if ws is None:
+            return None
+        return (int(ws), sample.get("market_ticker"))
+
+    def _load_seen(self) -> None:
+        """Pre-load recorded window keys so ``--live`` restarts stay idempotent."""
+        if not self.dedup:
+            return
+        with suppress(OSError):
+            for row in load_log(self.out_path):
+                key = self._key(row)
+                if key is not None:
+                    self.seen.add(key)
 
     def _score(self) -> tuple[float, float, float]:
         delta_bps = 0.0
@@ -260,13 +297,22 @@ class NavalEdgeAudit:
                             self.p_up = float(m["p_up"])
                         if m.get("window_start") is not None:
                             self.window_start = int(m["window_start"])
+                        if m.get("market_ticker"):
+                            self.market_ticker = m["market_ticker"]
             except Exception as exc:  # noqa: BLE001 - reconnect forever
                 print(f"[audit] telemetry reconnect: {exc}")
                 await asyncio.sleep(1.0)
 
-    def _write(self, sample: dict[str, Any]) -> None:
+    def _write(self, sample: dict[str, Any]) -> bool:
+        """Append one record per (window, ticker); returns False when it's a dupe."""
+        key = self._key(sample)
+        if self.dedup and key is not None and key in self.seen:
+            return False
         with open(self.out_path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(sample, separators=(",", ":"), default=str) + "\n")
+        if key is not None:
+            self.seen.add(key)
+        return True
 
     async def _sampler(self) -> None:
         """Sample once per window at the decision point; label it at the window close."""
@@ -283,6 +329,7 @@ class NavalEdgeAudit:
                 pending = {
                     "t": round(now, 3),
                     "window_start": self.window_start,
+                    "market_ticker": self.market_ticker,
                     "strike": self.strike,
                     "spot": self.spot,
                     "delta_bps": round(delta_bps, 4),
@@ -300,13 +347,19 @@ class NavalEdgeAudit:
                 if close_spot and pending["strike"]:
                     pending["outcome"] = 1 if close_spot >= pending["strike"] else -1
                     pending["close_spot"] = close_spot
-                self._write(pending)
-                self.samples.append(pending)
-                print(
-                    f"[audit] {pending['window_start']} edge={pending['edge']:+d} "
-                    f"delta_bps={pending['delta_bps']:+.1f} outcome={pending['outcome']}"
-                )
+                if self._write(pending):
+                    self.samples.append(pending)
+                    print(
+                        f"[audit] {pending['window_start']} edge={pending['edge']:+d} "
+                        f"delta_bps={pending['delta_bps']:+.1f} outcome={pending['outcome']}"
+                    )
+                else:
+                    print(f"[audit] {pending['window_start']} already recorded — skipped")
                 pending = None
+                self.windows_done += 1
+                if self.max_windows and self.windows_done >= self.max_windows:
+                    print(f"[audit] reached --windows {self.max_windows}; stopping")
+                    return
 
     async def run(self) -> None:
         await asyncio.gather(self._coinbase(), self._telemetry(), self._sampler())
@@ -321,10 +374,17 @@ def main() -> int:
     ap.add_argument("--token", default="", help="DEV_BYPASS_TOKEN for the telemetry WS")
     ap.add_argument("--init-data", default="", help="Telegram initData for the telemetry WS")
     ap.add_argument("--decision-sec", type=float, default=60.0, help="sample N seconds before close")
+    ap.add_argument("--windows", type=int, default=0, help="stop after N recorded windows (0 = forever)")
+    ap.add_argument("--no-dedup", action="store_true", help="append even if the window is already recorded")
+    ap.add_argument("--json-out", default="", help="also write the summary JSON to this path")
     args = ap.parse_args()
 
     if args.log:
-        print(format_report(summarize(load_log(args.log), args.decision_sec), args.decision_sec))
+        summary = summarize(load_log(args.log), args.decision_sec)
+        print(format_report(summary, args.decision_sec))
+        if args.json_out:
+            with open(args.json_out, "w", encoding="utf-8") as fh:
+                json.dump(summary, fh, indent=2)
         return 0
     if not args.live:
         ap.error("pass --live to record or --log <file> to evaluate")
@@ -334,11 +394,16 @@ def main() -> int:
         base += ("&" if "?" in base else "?") + f"token={args.token}"
     elif args.init_data:
         base += ("&" if "?" in base else "?") + f"initData={args.init_data}"
-    audit = NavalEdgeAudit(base, args.out, args.decision_sec)
+    audit = NavalEdgeAudit(base, args.out, args.decision_sec, args.windows, dedup=not args.no_dedup)
     print(f"[audit] recording -> {args.out}  (Ctrl-C to stop)")
     with suppress(KeyboardInterrupt):
         asyncio.run(audit.run())
-    print(format_report(summarize(audit.samples, args.decision_sec), args.decision_sec))
+    # Evaluate the WHOLE accumulated file so an earlier run's windows still count.
+    summary = summarize(load_log(audit.out_path) or audit.samples, args.decision_sec)
+    print(format_report(summary, args.decision_sec))
+    if args.json_out:
+        with open(args.json_out, "w", encoding="utf-8") as fh:
+            json.dump(summary, fh, indent=2)
     return 0
 
 

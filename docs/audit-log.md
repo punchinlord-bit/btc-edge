@@ -553,6 +553,74 @@ Fix status: tracked below per section.
 ### Verification (this pass)
 - `pytest` (test_discord, test_squid_listener, test_rough_seas, test_quartermaster_active, test_regime_wiring, test_personal_dm_console, test_early_entry_gate) → **48 passed** (+ 11 new early-entry tests, incl. the fail-closed + supervisor-veto cases).
 - `ruff check` on the new/rewritten files → **All checks passed**.
+
+---
+
+# Single-Instance Engine Lock + Relay Read-Auth + Edge-Audit Dedup — DONE
+
+### Task 1 — Single-instance engine lock & process hygiene
+- **Root cause of the "duplicate engine" smell:** the two `run_engine.py` PIDs are a
+  `virtualenv` `pythonw.exe` **stub parent** (1 thread) → base-python **child** (the real
+  engine) re-exec, i.e. ONE engine — but the guard was only an opaque localhost **port bind**
+  (`54321`), which is invisible and false-positives if anything else owns the port.
+- **`scripts/run_engine.py`:** replaced the port-socket guard with a cross-platform
+  **exclusive OS file lock** — `_acquire_single_instance_lock()` takes `msvcrt.locking`
+  (Windows) / `fcntl.flock` (POSIX) `LK_NBLCK` on `data/engine.lock`, writes
+  `data/engine.lock.json` (pid / started_at / argv / cwd) for observability, and returns the
+  fd; `_release_single_instance_lock()` unlocks on the clean path. OS releases the lock on
+  exit/crash → stale-file safe, survives the stub→child re-exec (only the child runs
+  `__main__`). A second engine now exits with
+  `Another BTC-Edge engine is already running (data/engine.lock held).`
+- **`src/btc_edge/dashboard/state_publisher.py`:** `start_publisher()` is now **idempotent**
+  via a module-level `_PUBLISHER_TASK` — a duplicate call returns the live task instead of
+  spawning a second `_publish_loop` (which would double-POST `/api/push`).
+- **Runbook:** README documents the exact PowerShell to kill every `run_engine.py` and start
+  exactly one `.venv` engine, then `Get-Content data\engine.lock.json` to confirm the holder.
+
+### Task 2 — Authoritative Kalshi 15m window & strike hardening (verified end-to-end)
+- `state_publisher.build_payload` → `window_start`/`window_end`/`close_time_ms`/
+  `market_ticker`/`window_status`/`strike_source` all sourced from Kalshi's own
+  `[open_time, close_time)` + `floor_strike`; relay `_reconstruct_telemetry`/`_telemetry_frame`
+  carry them through and **null `strike` unless `window_status == "active"`** (pending /
+  handed-over / stale → `strike: null`); radar clears `S.telemStrike` on handover. `p_up`
+  ships as a **probability** (`MODEL P↑`), never rendered as contract `¢` — no synthetic
+  quote/depth is fabricated upstream.
+
+### Task 3 — Relay read-endpoint auth audit & safe gating
+- **Callers audited:** the only relay-static caller of `/api/candles`, `/api/market-summary`,
+  `/api/btc-15m/telemetry` is `static/js/dataAdapter.js` (its `getJson()` already attaches
+  `initData`/`token`); `boat.html` carries `AUTHQ`; `rocketChart.html` carries `AUTH_QS`.
+  `/api/shark/personalities` has **no caller** (panel removed). `scripts/naval_edge_audit.py`
+  uses the auth'd `/ws/telemetry`, not the HTTP read endpoints.
+- **`deploy/blackpearl_relay/server.py`:** added `_require_auth` (FastAPI dependency) and
+  put `dependencies=[Depends(_require_auth)]` on all four read endpoints **and** `/api/status`
+  (401 without credential); `/healthz` stays open as the liveness probe.
+- **`static/index.html`:** `inject()` now also rewrites the full-screen links
+  (`boat.html`, `/naval`) to forward `initData`/`token` (they open in a new tab that can't
+  see the parent's auth), and the boat full-screen href was fixed to `/static/boat.html`
+  (the old `./boat.html` → `/boat.html` had no route).
+- **Tests:** `test_read_endpoints_reject_unauthorized` / `_allow_authorized` /
+  `test_healthz_stays_open` / `test_dashboard_fullscreen_links_carry_auth`; the two prior
+  unauthenticated `/api/btc-15m/telemetry` header checks now pass `?token=dev-token`.
+
+### Task 4 — Continuous 15m edge audit
+- **`scripts/naval_edge_audit.py`:** records now **dedup by `(window_start, market_ticker)`** —
+  `_write()` returns False on a duplicate, `_load_seen()` pre-loads the on-disk keys so a
+  restart never double-counts; `market_ticker` is captured from telemetry; `--windows N`
+  (stop after N recorded windows), `--json-out`, `--no-dedup`. The verdict gate is now the
+  explicit Wilson lower bound **> 0.50 _and_ two-sided binomial p < 0.05**. The final `--live`
+  report evaluates the **whole accumulated file**.
+- **`scripts/naval_edge_audit.ps1` (NEW):** clean Windows runner —
+  `.\scripts\naval_edge_audit.ps1 [-Windows N] [-Report] [-JsonOut path]`; loads
+  `DEV_BYPASS_TOKEN` from the env or `.env`.
+
+### Task 5 — Verification, deploy, git
+- `pytest tests/test_blackpearl_relay.py tests/test_naval_edge_audit.py` → **all pass**
+  (relay + audit); `node --check` on the relay JS; `ruff` + `py_compile` on the touched
+  Python; relay deployed to `216.128.149.150:/opt/blackpearl_relay`, `blackpearl-ui`
+  restarted, live `/healthz` + `/naval` re-verified; committed + pushed to
+  `origin/feat/dolph-szg-watcher`.
+
 - `mypy` on the new Discord + early-entry modules → **clean** (repo baseline of pre-existing errors unchanged).
 - E2E: `parse_kalshi_ticker`/`build_pirate_ledger_embed` verified on the 3 spec tickers incl. `+$0.00 → None`.
 - `scripts/verify_discord.py --skip-live` → **exit 0** (rate-limit queue + DB/link checks pass).

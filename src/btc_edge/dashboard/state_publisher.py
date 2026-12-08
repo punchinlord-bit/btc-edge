@@ -294,13 +294,26 @@ async def _publish_loop(url: str, secret: str, interval: float) -> None:
         await asyncio.sleep(interval)
 
 
+#: The single live publisher task. A second ``start_publisher`` call (e.g. from a
+#: duplicated engine boot) must NOT spawn a competing loop — two loops would
+#: double-publish to ``/api/push`` and jitter the relay's freshness/window clock.
+_PUBLISHER_TASK: asyncio.Task | None = None
+
+
 def start_publisher(url=None, secret=None, *, interval=DEFAULT_PUSH_INTERVAL_SEC, loop=None):
     """Spawn the background publisher task (non-blocking). Returns None if disabled.
+
+    Idempotent: if a publisher is already live this returns the existing task
+    instead of starting a duplicate loop.
 
     The engine drives its own ``asyncio`` loop via ``new_event_loop()`` /
     ``set_event_loop()`` rather than ``asyncio.run()``, so ``get_running_loop()``
     raises here. Pass ``loop`` explicitly (or fall back to ``get_event_loop()``).
     """
+    global _PUBLISHER_TASK
+    if _PUBLISHER_TASK is not None and not _PUBLISHER_TASK.done():
+        logger.warning("state publisher already running; ignoring duplicate start_publisher()")
+        return _PUBLISHER_TASK
     resolved_url = (url or "").strip() or os.getenv("PEARL_REMOTE_PUSH_URL", "").strip()
     resolved_secret = (secret or "").strip() or os.getenv("PEARL_PUSH_SECRET", "").strip()
     if not resolved_url:
@@ -316,7 +329,8 @@ def start_publisher(url=None, secret=None, *, interval=DEFAULT_PUSH_INTERVAL_SEC
                 logger.warning("state publisher: no event loop available")
                 return None
     logger.info("state publisher started -> %s", resolved_url)
-    return loop.create_task(_publish_loop(resolved_url, resolved_secret, interval))
+    _PUBLISHER_TASK = loop.create_task(_publish_loop(resolved_url, resolved_secret, interval))
+    return _PUBLISHER_TASK
 
 
 __all__ = ["build_full_payload", "build_payload", "publish_once", "push_config", "start_publisher"]
