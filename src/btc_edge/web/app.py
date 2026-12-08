@@ -497,13 +497,21 @@ def health() -> JSONResponse:
         kraken_db = get_squid_db_status()
     except Exception:  # noqa: BLE001 - Kraken is an optional add-on
         kraken_db = "disabled"
+    try:
+        from btc_edge.discord_mirror import mirror_telemetry
+
+        discord = mirror_telemetry()
+    except Exception:  # noqa: BLE001 - Discord mirroring is an optional add-on
+        discord = {"running": False, "configured": False}
     # ``kraken_db`` is the user-facing key; ``squid_db`` is retained for
-    # backward-compatibility with any existing dashboard consumers.
+    # backward-compatibility with any existing dashboard consumers. ``discord`` is
+    # additive: breaker state, 429/fallback counters and DLQ backlog for the cockpit.
     return JSONResponse({
         "status": "ok",
         "tunnel": tunnel,
         "kraken_db": kraken_db,
         "squid_db": kraken_db,
+        "discord": discord,
     })
 
 

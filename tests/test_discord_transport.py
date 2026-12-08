@@ -282,3 +282,98 @@ async def test_probe_webhook_rejects_malformed_url():
     assert alive is False and ch == ""
 
 
+# --------------------------------------------------------------------------- #
+# Telemetry counters (exposed at runtime via DiscordTransport.stats())
+# --------------------------------------------------------------------------- #
+@pytest.mark.asyncio
+async def test_counters_track_success():
+    async def send(url, data, files=None):
+        return 200, {}, '{"id": "1"}'
+
+    t = DiscordTransport(bot_token="", send=send)
+    await t.send(data={}, url=WEBHOOK)
+    assert t.counters["sends"] == 1
+    assert t.counters["ok"] == 1
+    assert t.counters["failures"] == 0
+
+
+@pytest.mark.asyncio
+async def test_counters_track_bot_fallback():
+    async def send(url, data, files=None):
+        return 404, {}, "gone"
+
+    async def bot_send(channel_id, data, files=None):
+        return 200, {}, '{"id": "2"}'
+
+    async def sleep(_sec):
+        return None
+
+    t = DiscordTransport(bot_token="tok", send=send, bot_send=bot_send, sleep=sleep)
+    await t.send(data={}, url=WEBHOOK, channel_id=CHANNEL)
+    assert t.counters["bot_fallbacks"] == 1
+    assert t.counters["ok"] == 1
+
+
+@pytest.mark.asyncio
+async def test_counters_track_429_retries():
+    calls = []
+
+    async def send(url, data, files=None):
+        calls.append(url)
+        if len(calls) == 1:
+            return 429, {"retry-after": "0"}, "{}"
+        return 200, {}, '{"id": "3"}'
+
+    async def sleep(_sec):
+        return None
+
+    t = DiscordTransport(bot_token="", send=send, sleep=sleep, max_attempts=3)
+    await t.send(data={}, url=WEBHOOK)
+    assert t.counters["retries_429"] == 1
+    assert t.counters["ok"] == 1
+
+
+@pytest.mark.asyncio
+async def test_counters_track_5xx_retries():
+    calls = []
+
+    async def send(url, data, files=None):
+        calls.append(url)
+        return (500, {}, "boom") if len(calls) == 1 else (200, {}, '{"id":"4"}')
+
+    async def sleep(_sec):
+        return None
+
+    t = DiscordTransport(bot_token="", send=send, sleep=sleep, max_attempts=2)
+    await t.send(data={}, url=WEBHOOK)
+    assert t.counters["retries_5xx"] == 1
+
+
+@pytest.mark.asyncio
+async def test_counters_track_circuit_open_skips():
+    async def send(url, data, files=None):
+        return 500, {}, "boom"
+
+    async def sleep(_sec):
+        return None
+
+    cb = CircuitBreaker(threshold=1, reset_sec=999)
+    t = DiscordTransport(bot_token="", send=send, sleep=sleep, breaker=cb, max_attempts=1)
+    await t.send(data={}, url=WEBHOOK)
+    await t.send(data={}, url=WEBHOOK)  # breaker open -> skipped
+    assert t.counters["circuit_open_skips"] == 1
+    assert t.counters["failures"] == 2
+
+
+def test_stats_exposes_counters_and_breaker():
+    t = DiscordTransport(bot_token="tok")
+    snap = t.stats()
+    assert set(snap["counters"]) == {
+        "sends", "ok", "failures", "bot_fallbacks",
+        "retries_429", "retries_5xx", "circuit_open_skips",
+    }
+    assert snap["breaker"]["trips"] == 0
+    assert snap["bot_sender_available"] is True
+    assert snap["max_attempts"] >= 1
+
+

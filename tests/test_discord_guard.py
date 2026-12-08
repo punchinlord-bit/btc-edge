@@ -357,10 +357,14 @@ def test_tier_diff_detects_drift():
 
 def test_tier_diff_empty_when_compliant():
     gov = TierGovernor(everyone_id="guild")
+    # A compliant public feed: visible (allow VIEW_CHANNEL) and read-only (deny SEND).
     channels = [{
         "id": "1", "name": "\u2694\ufe0f\u30fbprimary-calls", "type": 0,
-        "permission_overwrites": [{"id": "guild", "allow": "0",
-                                   "deny": str(PERM_SEND_MESSAGES)}],
+        "permission_overwrites": [{
+            "id": "guild",
+            "allow": str(PERM_VIEW_CHANNEL),
+            "deny": str(PERM_SEND_MESSAGES),
+        }],
     }]
     assert gov.diff(channels) == []
 
@@ -438,6 +442,97 @@ def test_default_tier_rules_cover_live_and_vip():
 def test_tier_rule_desired_shape():
     rule = TierRule("x", deny_everyone=PERM_SEND_MESSAGES, allow_everyone=1)
     assert rule.desired() == {"allow": 1, "deny": PERM_SEND_MESSAGES}
+
+
+# --------------------------------------------------------------------------- #
+# Public-feed visibility (require_visible) — a public room must never be hidden
+# --------------------------------------------------------------------------- #
+def _hidden_kraken_channel() -> list[dict]:
+    """Reproduces the live defect: a public feed created with a stray VIEW deny."""
+    return [{
+        "id": "1579834875865858188", "name": "\U0001f419\u30fbkraken-live-calls", "type": 0,
+        "permission_overwrites": [{"id": "guild", "allow": "0",
+                                   "deny": str(PERM_VIEW_CHANNEL)}],
+    }]
+
+
+def test_require_visible_clears_stray_view_deny():
+    """A public feed hidden by an inherited VIEW deny is restored to visible."""
+    gov = TierGovernor(everyone_id="guild")
+    diff = gov.diff(_hidden_kraken_channel())
+    assert len(diff) == 1
+    entry = diff[0]
+    assert entry["slug"] == "kraken-live-calls"
+    assert entry["desired"]["allow"] & PERM_VIEW_CHANNEL
+    assert not entry["desired"]["deny"] & PERM_VIEW_CHANNEL
+    assert entry["restores_visibility"] is True
+    assert entry["widens"] is True          # reported, never silent
+
+
+def test_require_visible_never_grants_send():
+    """Restoring visibility must not hand @everyone the ability to post."""
+    gov = TierGovernor(everyone_id="guild")
+    entry = gov.diff(_hidden_kraken_channel())[0]
+    assert entry["desired"]["deny"] & PERM_SEND_MESSAGES
+    assert not entry["desired"]["allow"] & PERM_SEND_MESSAGES
+
+
+def test_require_visible_is_noop_when_already_visible():
+    gov = TierGovernor(everyone_id="guild")
+    channels = [{
+        "id": "1", "name": "\U0001f419\u30fbkraken-live-calls", "type": 0,
+        "permission_overwrites": [{
+            "id": "guild",
+            "allow": str(PERM_VIEW_CHANNEL),
+            "deny": str(PERM_SEND_MESSAGES),
+        }],
+    }]
+    assert gov.diff(channels) == []
+
+
+def test_public_feeds_are_marked_require_visible():
+    public = {r.slug for r in default_tier_rules() if r.require_visible}
+    assert {"primary-calls", "kraken-live-calls", "15m-btc-calls", "charts-radar",
+            "fleet-wire", "captains-dispatches"} <= public
+
+
+def test_support_desk_is_unmanaged_so_members_can_post():
+    """support-desk must stay two-way: no rule may revoke @everyone's SEND."""
+    assert "support-desk" not in {r.slug for r in default_tier_rules()}
+    gov = TierGovernor(everyone_id="guild")
+    channels = [{
+        "id": "9", "name": "\U0001f6df\u30fbsupport-desk", "type": 0,
+        "permission_overwrites": [{
+            "id": "guild", "allow": str(PERM_VIEW_CHANNEL | PERM_SEND_MESSAGES), "deny": "0",
+        }],
+    }]
+    assert gov.diff(channels) == []
+
+
+def test_voice_and_stage_channels_are_never_managed():
+    """Voice/stream permissions must never be touched by the tier governor."""
+    gov = TierGovernor(everyone_id="guild")
+    channels = [{
+        "id": "2", "name": "15 MIN BTC LIVE", "type": 2,
+        "permission_overwrites": [{
+            "id": "guild", "allow": "66560", "deny": str(PERM_VIEW_CHANNEL),
+        }],
+    }]
+    assert gov.diff(channels) == []
+
+
+def test_tier_widens_flag_false_for_plain_tightening():
+    """A normal tighten-only change must not be flagged as widening."""
+    gov = TierGovernor(everyone_id="guild")
+    diff = gov.diff([
+        {"id": "1", "name": "\u2694\ufe0f\u30fbprimary-calls", "type": 0,
+         "permission_overwrites": [{"id": "guild",
+                                    "allow": str(PERM_VIEW_CHANNEL), "deny": "0"}]},
+    ])
+    assert len(diff) == 1
+    assert diff[0]["widens"] is False
+    assert diff[0]["restores_visibility"] is False
+    assert diff[0]["desired"]["deny"] & PERM_SEND_MESSAGES
 
 
 

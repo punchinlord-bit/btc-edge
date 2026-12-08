@@ -303,10 +303,11 @@ class AutonomousDeskAgent:
     async def _start_discord_mirror(self) -> None:
         """Start the non-blocking Telegram->Discord mirror (durable DLQ on failure)."""
         try:
-            from btc_edge.discord_mirror import DiscordMirror
+            from btc_edge.discord_mirror import DiscordMirror, set_live_mirror
 
             if self._mirror is None:
                 self._mirror = DiscordMirror()
+            set_live_mirror(self._mirror)
             await self._mirror.start()
             logger.info(
                 "desk agent: Telegram->Discord mirror started (configured=%s)",

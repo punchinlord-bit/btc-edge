@@ -257,6 +257,16 @@ class DiscordTransport:
         self._breaker = breaker or CircuitBreaker(now_fn=now_fn)
         self._sleep = sleep or asyncio.sleep
         self.max_attempts = max(1, int(max_attempts if max_attempts is not None else MAX_ATTEMPTS))
+        #: Cumulative delivery counters (exposed as runtime telemetry).
+        self.counters: dict[str, int] = {
+            "sends": 0,
+            "ok": 0,
+            "failures": 0,
+            "bot_fallbacks": 0,
+            "retries_429": 0,
+            "retries_5xx": 0,
+            "circuit_open_skips": 0,
+        }
 
     @property
     def breaker(self) -> CircuitBreaker:
@@ -265,6 +275,15 @@ class DiscordTransport:
     @property
     def has_bot(self) -> bool:
         return bool(self._bot_token)
+
+    def stats(self) -> dict[str, Any]:
+        """Snapshot of delivery counters + breaker state for health/status payloads."""
+        return {
+            "counters": dict(self.counters),
+            "breaker": self._breaker.snapshot(),
+            "bot_sender_available": self.has_bot,
+            "max_attempts": self.max_attempts,
+        }
 
     def _candidates(self, url: str, channel_id: str) -> list[tuple[str, str]]:
         out: list[tuple[str, str]] = []
@@ -287,6 +306,7 @@ class DiscordTransport:
         candidates = self._candidates(url, channel_id)
         if not candidates:
             return TransportResult(ok=False, status=0, reason="no_destination")
+        self.counters["sends"] += 1
 
         result = TransportResult(ok=False, status=0)
         any_allowed = False
@@ -296,6 +316,7 @@ class DiscordTransport:
         for kind, target in candidates:
             dest = f"bot:{target}" if kind == "bot" else target
             if not self._breaker.allow(dest):
+                self.counters["circuit_open_skips"] += 1
                 result.breaker_state = self._breaker.state(dest).value
                 continue
             any_allowed = True
@@ -322,9 +343,13 @@ class DiscordTransport:
                     result.message_id = _extract_id(body)
                     result.used_bot_fallback = kind == "bot" and bool(url)
                     result.breaker_state = self._breaker.state(dest).value
+                    self.counters["ok"] += 1
+                    if result.used_bot_fallback:
+                        self.counters["bot_fallbacks"] += 1
                     return result
 
                 if status == 429:
+                    self.counters["retries_429"] += 1
                     wait = _retry_after(headers)
                     if wait is None:
                         wait = backoff_delay(attempt)
@@ -334,6 +359,7 @@ class DiscordTransport:
                     continue
 
                 if status in RETRYABLE_STATUS or status == 0:
+                    self.counters["retries_5xx"] += 1
                     await self._sleep(backoff_delay(attempt))
                     continue
 
@@ -358,6 +384,7 @@ class DiscordTransport:
         pick = f"bot:{channel_id}" if channel_id else url
         if pick:
             result.breaker_state = self._breaker.state(pick).value
+        self.counters["failures"] += 1
         return result
 
     async def probe_webhook(self, url: str) -> tuple[bool, str]:

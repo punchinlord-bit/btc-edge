@@ -1211,4 +1211,81 @@ Backwards compatible — the pre-existing mirror tests pass unchanged.
 
 ---
 
+## Discord tier reconciliation + runtime telemetry exposure (2026-12-08)
+
+Ground-truth pass: audited the live server, found **two genuine defects** in my own tier rules
+before applying anything, fixed the rules + tests, then reconciled to **zero drift**.
+
+### 1. Live audit → 11 drifts analysed (decoded to permission names)
+
+Every drift was decoded via `GET /guilds/{id}/channels` and compared against the **authoritative
+intent** in `scripts/provision_discord.py` (read-only channels get
+`allow = VIEW_CHANNEL|READ_MESSAGE_HISTORY, deny = SEND_MESSAGES`; it **never** denies
+`VIEW_CHANNEL`) and `discord_blueprint.json` (`read_only` flags).
+
+Two defects were found that the original rules would have baked in:
+
+| Defect | Impact | Fix |
+| --- | --- | --- |
+| `🛟・support-desk` had a `read_only` rule | Would **revoke `SEND_MESSAGES` from members** on the two-way support channel | Rule **removed** — `support-desk` is intentionally unmanaged |
+| `🐙・kraken-live-calls`, `📈・15m-btc-calls`, `📊・charts-radar`, `📡・fleet-wire` carried a stray `VIEW_CHANNEL` **deny** | Four **public** MAIN DECK feeds were **invisible to members** — tighten-only would have preserved the hiding | New `TierRule.require_visible` clears the stray deny and guarantees the allow |
+
+- `require_visible` is the **only** declared widening, and it is **reported** (the diff carries
+  `widens` and `restores_visibility`) so it can never happen silently.
+- Voice/stream safety verified: `General` and `15 MIN BTC LIVE` have **no `@everyone` overwrite**
+  and the governor skips every `type != 0` channel, so voice/stream permissions are untouched.
+
+### 2. Reconcile + result
+
+`python scripts/discord_ops.py tier --confirm` → **applied 13, failed 0**.
+
+| Channel | before | after |
+| --- | --- | --- |
+| `15m-btc-calls` | hidden (`deny` VIEW) | **visible, read-only** |
+| `fleet-wire` | hidden | **visible, read-only** |
+| `charts-radar` | hidden | **visible, read-only** |
+| `kraken-live-calls` | hidden (`allow=0`) | **visible, read-only** |
+| `support-desk` | writable | **still writable** (untouched) |
+| VIP/admin/ledgers | — | read-only tightened (`SEND`/`MANAGE_MESSAGES` denied) |
+
+Post-reconcile `audit`/`verify` → **`tier_drift: 0`**, structure **29/29**, DLQ **0**.
+
+### 3. Runtime telemetry exposed
+
+- **`DiscordTransport.stats()`** + cumulative `counters`: `sends`, `ok`, `failures`,
+  **`bot_fallbacks`**, **`retries_429`**, **`retries_5xx`**, **`circuit_open_skips`** — so
+  webhook→bot fallbacks, 429 retries and breaker fast-fails are observable at runtime.
+- **`DiscordMirror.transport_stats()`** now returns those counters plus `breaker`,
+  `breaker_open`, `breaker_trips`, `dlq_pending`, `mirrored_records`, `service_skipped`,
+  `service_filter`, `webhooks_configured`, `routes`, `channels`, `queue_depth`.
+  It never raises (a closed store yields `-1` rather than breaking a health probe).
+- **`mirror_telemetry()` / `set_live_mirror()` / `get_live_mirror()`** — a process-level registry;
+  the desk agent registers its mirror in `_start_discord_mirror()`.
+- **`GET /api/health`** now includes an additive `discord` block. Existing keys
+  (`status`, `tunnel`, `kraken_db`, `squid_db`) are unchanged — verified by the pre-existing
+  `test_auth.py::test_health_check_is_public` and `test_live_and_safety.py::test_web_health_and_overview`.
+- `MirroredMessageStore.count()` added for mirror throughput.
+- **`scripts/discord_ops.py verify [--json]`** — one read-only end-to-end check:
+  channel budget (29/29), tier drift, DLQ depth, webhook readiness (probes every configured
+  webhook), breaker state and mirror records. `audit` also gains `--full`, `tier_widens`,
+  `tier_restores_visibility`.
+
+### 4. Verification
+
+- **`ruff check`** on all 14 touched files → **All checks passed**.
+- **`pytest`** on `test_discord_events`, `test_discord_transport`, `test_discord_ops`,
+  `test_discord_guard`, `test_discord_mirror_dlq`, `test_discord_health`, `test_discord`,
+  `test_auth`, `test_live_and_safety` → **161 passed, exit 0**.
+- New tests: `require_visible` (restore/no-op/never-grants-send/reports-widens),
+  `support-desk` unmanaged, voice channels never managed, transport counters
+  (success/fallback/429/5xx/breaker-skip), `transport_stats()` shape + closed-store safety,
+  and `/api/health` schema compatibility.
+- Live: `scripts/discord_ops.py verify` → **overall PASS** (29/29, drift 0, DLQ 0, 11 webhooks
+  probed, 0 dead, breaker 0 trips).
+- `engine :8000/health` → **200 `{"status":"ok"}`**. Note: the process on that port is a separate
+  `main.py` service (relay), so `/api/health` is 404 there — the new `discord` telemetry block is
+  verified by TestClient unit tests, not live.
+
+---
+
 

@@ -441,34 +441,53 @@ class ChannelStructureGuard:
 # --------------------------------------------------------------------------- #
 @dataclass(slots=True)
 class TierRule:
-    """Declared least-privilege overwrite for one channel's ``@everyone`` role."""
+    """Declared least-privilege overwrite for one channel's ``@everyone`` role.
+
+    ``require_visible`` is the one *deliberate* widening: it means "this room MUST be
+    visible to members", so the governor clears a stray ``VIEW_CHANNEL`` deny and
+    guarantees the allow. Use it only for public, member-facing feeds — the diff
+    marks such a change with ``widens=True`` so it is never silent.
+    """
 
     slug: str
     deny_everyone: int = 0
     allow_everyone: int = 0
+    require_visible: bool = False
 
     def desired(self) -> dict[str, int]:
-        return {"allow": int(self.allow_everyone), "deny": int(self.deny_everyone)}
+        view = PERM_VIEW_CHANNEL if self.require_visible else 0
+        deny = int(self.deny_everyone) & ~view
+        return {"allow": int(self.allow_everyone) | view, "deny": deny}
 
 
 def default_tier_rules() -> list[TierRule]:
     """Least-privilege defaults for the live feeds and private rooms.
 
-    Live feeds stay readable but **read-only** for ``@everyone``; VIP/admin rooms
-    are hidden entirely. This is the source of truth for :class:`TierGovernor`.
+    * **Public member-facing feeds** — readable, ``@everyone`` cannot post, and
+      ``require_visible`` guarantees the room is never hidden (a public call feed
+      must always be reachable).
+    * **Bot-authored ledgers** — read-only *and* manage-messages denied.
+    * **VIP / admin rooms** — hidden entirely (``VIEW_CHANNEL`` denied).
+    * ``support-desk`` is intentionally **unmanaged**: members must be able to post.
     """
     read_only = PERM_SEND_MESSAGES | PERM_MANAGE_MESSAGES
     hidden = PERM_VIEW_CHANNEL | PERM_SEND_MESSAGES
+
+    def public(slug: str) -> TierRule:
+        return TierRule(slug, deny_everyone=PERM_SEND_MESSAGES, require_visible=True)
+
     return [
-        TierRule("primary-calls", deny_everyone=PERM_SEND_MESSAGES),
-        TierRule("15m-btc-calls", deny_everyone=PERM_SEND_MESSAGES),
-        TierRule("kraken-live-calls", deny_everyone=PERM_SEND_MESSAGES),
-        TierRule("charts-radar", deny_everyone=PERM_SEND_MESSAGES),
-        TierRule("fleet-wire", deny_everyone=PERM_SEND_MESSAGES),
+        # public feeds — visible, read-only
+        public("primary-calls"),
+        public("15m-btc-calls"),
+        public("kraken-live-calls"),
+        public("charts-radar"),
+        public("fleet-wire"),
+        public("captains-dispatches"),
+        # bot-authored ledgers — read-only, no manage
         TierRule("pnl-scorecards", deny_everyone=read_only),
         TierRule("daily-ledger", deny_everyone=read_only),
-        TierRule("captains-dispatches", deny_everyone=PERM_SEND_MESSAGES),
-        TierRule("support-desk", deny_everyone=read_only),
+        # VIP / admin — hidden
         TierRule("vip-lounge", deny_everyone=hidden),
         TierRule("wallet-control-desk", deny_everyone=hidden),
         TierRule("vip-alerts-mirror", deny_everyone=hidden),
@@ -514,19 +533,27 @@ class TierGovernor:
             )
             cur_allow = int((current or {}).get("allow", 0) or 0)
             cur_deny = int((current or {}).get("deny", 0) or 0)
-            # TIGHTEN ONLY: add the rule's bits to `deny` and remove them from `allow`.
-            # A reconcile can therefore only ever reduce @everyone's reach — it never
-            # grants a permission the live overwrite did not already hold.
-            want_deny = cur_deny | int(rule.deny_everyone)
-            want_allow = (cur_allow & ~int(rule.deny_everyone)) | int(rule.allow_everyone)
-            want = {"allow": want_allow, "deny": want_deny}
+            deny_bits = int(rule.deny_everyone)
+            # TIGHTEN ONLY by default: add the rule's bits to `deny` and remove them
+            # from `allow`, so a reconcile never grants a permission the live overlay
+            # did not already hold.
+            want_deny = cur_deny | deny_bits
+            want_allow = (cur_allow & ~deny_bits) | int(rule.allow_everyone)
+            # The single declared widening: keep a public feed reachable for members.
+            if rule.require_visible:
+                want_deny &= ~PERM_VIEW_CHANNEL
+                want_allow |= PERM_VIEW_CHANNEL
             if want_allow == cur_allow and want_deny == cur_deny:
                 continue
             out.append({
                 "channel_id": str(ch.get("id")),
                 "slug": slug,
                 "current": {"allow": cur_allow, "deny": cur_deny},
-                "desired": want,
+                "desired": {"allow": want_allow, "deny": want_deny},
+                "widens": bool(want_allow & ~cur_allow),
+                "restores_visibility": bool(
+                    rule.require_visible and (cur_deny & PERM_VIEW_CHANNEL)
+                ),
             })
         return out
 

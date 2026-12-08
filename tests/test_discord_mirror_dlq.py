@@ -114,3 +114,62 @@ def test_desk_agent_mirror_hook_calls_enqueue():
     stub2 = type("Stub2", (), {})()
     stub2._mirror = None
     AutonomousDeskAgent._mirror_telegram(stub2, msg, "x")
+
+
+def test_transport_stats_exposes_runtime_telemetry(tmp_path):
+    """transport_stats() must surface breaker, retry/fallback counters and DLQ depth."""
+
+    class _WH:
+        def configured(self):
+            return True
+
+        def url_for(self, key):
+            return "https://x/y"
+
+    store = MirroredMessageStore(str(tmp_path / "m.db"))
+    dlq = DeadLetterStore(str(tmp_path / "d.db"))
+    mirror = DiscordMirror(
+        webhooks=_WH(),
+        store=store,
+        routing={"-100": "live_calls"},
+        dlq=dlq,
+        channels={"live_calls": "123"},
+    )
+    stats = mirror.transport_stats()
+
+    assert stats["dlq_pending"] == 0
+    assert stats["mirrored_records"] == 0
+    assert stats["breaker_trips"] == 0
+    assert stats["breaker_open"] == []
+    assert stats["webhooks_configured"] is True
+    assert stats["service_filter"] is True
+    assert stats["service_skipped"] == 0
+    assert stats["routes"] == 1
+
+    counters = stats["counters"]
+    assert counters["sends"] == 0
+    assert "bot_fallbacks" in counters
+    assert "retries_429" in counters
+
+    store.close()
+    dlq.close()
+
+
+def test_transport_stats_never_raises_on_closed_store(tmp_path):
+    """Telemetry must degrade gracefully, never blow up a health endpoint."""
+
+    class _WH:
+        def configured(self):
+            return True
+
+        def url_for(self, key):
+            return "https://x/y"
+
+    store = MirroredMessageStore(str(tmp_path / "m2.db"))
+    dlq = DeadLetterStore(str(tmp_path / "d2.db"))
+    mirror = DiscordMirror(webhooks=_WH(), store=store, routing={}, dlq=dlq, channels={})
+    store.close()
+    dlq.close()
+    stats = mirror.transport_stats()
+    assert stats["mirrored_records"] == -1
+    assert stats["dlq_pending"] == -1

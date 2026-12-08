@@ -211,6 +211,10 @@ class MirroredMessageStore:
         )
         self._conn.commit()
 
+    def count(self) -> int:
+        """Number of deduplicated messages recorded (mirror throughput telemetry)."""
+        return int(self._conn.execute("SELECT COUNT(*) FROM mirrored_messages").fetchone()[0])
+
     def close(self) -> None:
         self._conn.close()
 
@@ -579,11 +583,34 @@ class DiscordMirror:
         return sent
 
     def transport_stats(self) -> dict[str, Any]:
-        """Breaker + service-filter telemetry for the cockpit health card."""
+        """Runtime telemetry for the cockpit health/status card.
+
+        Exposes circuit-breaker state, 429/5xx retry counts, webhook-to-bot
+        fallbacks, DLQ backlog and the service-filter counter. Never raises.
+        """
+        try:
+            mirrored = self._store.count()
+        except Exception:  # noqa: BLE001 - telemetry must never raise
+            mirrored = -1
+        try:
+            dlq_pending = self._dlq.count()
+        except Exception:  # noqa: BLE001
+            dlq_pending = -1
+        transport = self._transport.stats()
+        breaker = transport.get("breaker", {})
         return {
-            "breaker": self._transport.breaker.snapshot(),
+            "transport": transport,
+            "counters": transport.get("counters", {}),
+            "breaker": breaker,
+            "breaker_open": list(breaker.get("open", [])),
+            "breaker_trips": int(breaker.get("trips", 0)),
             "service_skipped": self._service_skipped,
-            "dlq_pending": self._dlq.count(),
+            "service_filter": self._filter_service,
+            "dlq_pending": dlq_pending,
+            "mirrored_records": mirrored,
+            "webhooks_configured": self._webhooks.configured(),
+            "routes": len(self._routing),
+            "channels": len(self._channels),
             "queue_depth": self._queue.qsize(),
         }
 
@@ -619,6 +646,40 @@ class DiscordMirror:
         self._bucket[url] = {"remaining": rem, "reset_after": reset}
 
 
+# --------------------------------------------------------------------------- #
+# Process-level registry so health/status endpoints can read live telemetry
+# --------------------------------------------------------------------------- #
+_live_mirror: DiscordMirror | None = None
+
+
+def set_live_mirror(mirror: DiscordMirror | None) -> None:
+    """Register the running mirror so status endpoints can report its telemetry."""
+    global _live_mirror
+    _live_mirror = mirror
+
+
+def get_live_mirror() -> DiscordMirror | None:
+    """The registered mirror, or ``None`` when the desk agent has not started one."""
+    return _live_mirror
+
+
+def mirror_telemetry() -> dict[str, Any]:
+    """Safe telemetry snapshot for health payloads.
+
+    Returns ``{"running": False, ...}`` when no mirror is registered. Never raises:
+    a broken or half-closed store must never take down a health probe.
+    """
+    mirror = _live_mirror
+    if mirror is None:
+        return {"running": False, "configured": False}
+    try:
+        stats = mirror.transport_stats()
+    except Exception as exc:  # noqa: BLE001 - telemetry must never break health
+        logger.debug("discord_mirror: telemetry snapshot failed: %s", exc)
+        return {"running": True, "configured": False, "error": str(exc)[:120]}
+    return {"running": True, "configured": bool(mirror.configured), **stats}
+
+
 __all__ = [
     "COLOR_ALERT",
     "COLOR_DAILY",
@@ -644,5 +705,8 @@ __all__ = [
     "load_channel_map",
     "load_routing",
     "mask_url",
+    "get_live_mirror",
+    "mirror_telemetry",
+    "set_live_mirror",
 ]
 

@@ -43,9 +43,14 @@ from btc_edge.discord_guard import (  # noqa: E402
     MessageHygiene,
     TierGovernor,
 )
-from btc_edge.discord_mirror import DeadLetterStore, WebhookResolver  # noqa: E402
+from btc_edge.discord_mirror import (  # noqa: E402
+    WEBHOOK_KEYS,
+    DeadLetterStore,
+    MirroredMessageStore,
+    WebhookResolver,
+)
 from btc_edge.discord_ops import DLQAdmin  # noqa: E402
-from btc_edge.discord_transport import USER_AGENT  # noqa: E402
+from btc_edge.discord_transport import USER_AGENT, DiscordTransport  # noqa: E402
 
 API = "https://discord.com/api/v10"
 TOKEN = os.getenv("DISCORD_BOT_TOKEN", "").strip()
@@ -103,22 +108,99 @@ def emit(payload: dict) -> None:
 # --------------------------------------------------------------------------- #
 # Commands
 # --------------------------------------------------------------------------- #
-def cmd_audit(_args: argparse.Namespace) -> int:
+def cmd_audit(args: argparse.Namespace) -> int:
     channels = fetch_channels()
     structure = ChannelStructureGuard().audit(channels).as_dict()
     resolver = WebhookResolver()
     dlq = DeadLetterStore()
     tier_diff = TierGovernor(everyone_id=GUILD).diff(channels) if channels else []
-    emit({
+    payload: dict = {
         "structure": structure,
         "tier_drift": len(tier_diff),
-        "tier_preview": tier_diff[:5],
+        "tier_widens": sum(1 for d in tier_diff if d.get("widens")),
+        "tier_restores_visibility": sum(1 for d in tier_diff if d.get("restores_visibility")),
+        "tier_preview": tier_diff if getattr(args, "full", False) else tier_diff[:5],
         "webhooks_configured": resolver.configured(),
         "webhook_keys": sorted(resolver._urls),
         "dlq": dlq.stats(),
-    })
+    }
+    emit(payload)
     dlq.close()
     return 0 if structure["ok"] else 1
+
+
+async def cmd_verify(args: argparse.Namespace) -> int:
+    """Single read-only end-to-end health check.
+
+    Covers the channel-structure budget, tier drift, DLQ depth, webhook readiness
+    (probing each configured webhook) and circuit-breaker state. Never writes.
+    """
+    channels = fetch_channels()
+    structure = ChannelStructureGuard().audit(channels)
+    tier_diff = TierGovernor(everyone_id=GUILD).diff(channels) if channels else []
+
+    resolver = WebhookResolver()
+    configured = dict(getattr(resolver, "_urls", {}))
+    missing_keys = sorted(set(WEBHOOK_KEYS) - set(configured))
+
+    transport = DiscordTransport()
+    probes: dict[str, dict] = {}
+    for key, url in sorted(configured.items()):
+        alive, ch_id = await transport.probe_webhook(url)
+        probes[key] = {"alive": alive, "channel_id": ch_id}
+    dead = sorted(k for k, v in probes.items() if not v["alive"])
+
+    dlq = DeadLetterStore()
+    dlq_stats = dlq.stats()
+    mirror = MirroredMessageStore()
+    mirrored = mirror.count()
+
+    checks: dict[str, dict] = {
+        "channel_budget": {
+            "ok": structure.ok,
+            "total": structure.total,
+            "budget": structure.budget,
+            "orphans": len(structure.orphans),
+            "misnamed": len(structure.misnamed),
+            "unknown": len(structure.unknown),
+            "missing": len(structure.missing),
+        },
+        "tier_drift": {
+            "ok": not tier_diff,
+            "count": len(tier_diff),
+            "widens": sum(1 for d in tier_diff if d.get("widens")),
+            "restores_visibility": sum(1 for d in tier_diff if d.get("restores_visibility")),
+            "slugs": sorted({d.get("slug", "") for d in tier_diff}),
+        },
+        "dlq": {"ok": int(dlq_stats.get("total", 0)) == 0, **dlq_stats},
+        "webhooks": {
+            "ok": bool(configured) and not missing_keys,
+            "configured": len(configured),
+            "core_keys_expected": len(WEBHOOK_KEYS),
+            "missing_keys": missing_keys,
+        },
+        "webhook_probes": {"ok": not dead, "dead": dead, "probed": len(probes)},
+        "breaker": {
+            "ok": not transport.breaker.snapshot()["open"],
+            **transport.breaker.snapshot(),
+        },
+        "mirror": {"ok": True, "mirrored_records": mirrored},
+    }
+    ok = all(bool(c.get("ok")) for c in checks.values())
+    result = {"ok": ok, "guild": GUILD, "checks": checks}
+
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2, default=str))
+    else:
+        print(f"Discord verify — guild {GUILD}")
+        print(f"  overall: {'PASS' if ok else 'FAIL'}")
+        for name, c in checks.items():
+            mark = "PASS" if c.get("ok") else "FAIL"
+            detail = {k: v for k, v in c.items() if k != "ok"}
+            print(f"  [{mark}] {name}: {json.dumps(detail, default=str)}")
+    dlq.close()
+    mirror.close()
+    return 0 if ok else 1
 
 
 async def cmd_dlq(args: argparse.Namespace) -> int:
@@ -188,7 +270,11 @@ def main(argv: list[str] | None = None) -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("audit", help="read-only structure/tier/webhook/DLQ snapshot")
+    a = sub.add_parser("audit", help="read-only structure/tier/webhook/DLQ snapshot")
+    a.add_argument("--full", action="store_true", help="list every tier diff, not just 5")
+
+    v = sub.add_parser("verify", help="single read-only end-to-end health check")
+    v.add_argument("--json", action="store_true", help="machine-readable output")
 
     d = sub.add_parser("dlq", help="inspect / replay / purge the dead-letter queue")
     d.add_argument("--limit", type=int, default=50)
@@ -208,9 +294,10 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("--confirm", action="store_true", help="★ actually write")
 
     args = ap.parse_args(argv)
-    if not TOKEN and args.cmd in ("audit", "prune", "tier"):
+    if not TOKEN and args.cmd in ("audit", "verify", "prune", "tier"):
         print("[warn] DISCORD_BOT_TOKEN is not set — live commands will fail closed")
-    handlers = {"audit": cmd_audit, "dlq": cmd_dlq, "prune": cmd_prune, "tier": cmd_tier}
+    handlers = {"audit": cmd_audit, "verify": cmd_verify, "dlq": cmd_dlq,
+                "prune": cmd_prune, "tier": cmd_tier}
     result = handlers[args.cmd](args)
     if asyncio.iscoroutine(result):
         result = asyncio.run(result)
