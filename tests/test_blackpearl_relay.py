@@ -258,3 +258,59 @@ def test_radar_asset_is_self_contained_and_compatible(monkeypatch):
     buttons = re.findall(r"<button[^>]*>(.*?)</button>", html, re.S)
     assert buttons and all(all(ord(c) < 128 for c in b) for b in buttons), buttons
 
+
+def _snap(p_up=None, quorum=20, quorum_total=20, n=30, down=False):
+    hist = [[i, 100000.0 - (i * 20.0 if down else -i * 20.0)] for i in range(n)]
+    snap = {"price_history": hist}
+    if p_up is not None:
+        snap["model_prob"] = {"kalshi": p_up}
+        snap["swarm"] = {"kalshi": {"consensus_prob": p_up, "quorum": quorum, "quorum_total": quorum_total}}
+    return snap
+
+
+def test_signal_strength_is_bounded_not_pegged(monkeypatch):
+    """Unanimous swarm + 29.5% P(up) must NOT peg the gauge at 100%."""
+    mod = _load_server(monkeypatch)
+    sig = mod._signal_strength(_snap(p_up=0.295, down=True), {})
+    assert sig["verdict"] == "DOWN"
+    assert 0 < sig["confidence"] < 100, sig["confidence"]
+    assert sig["confidenceBasis"] == "model + swarm + momentum"
+
+
+def test_signal_strength_no_edge_near_coinflip(monkeypatch):
+    mod = _load_server(monkeypatch)
+    sig = mod._signal_strength(_snap(p_up=0.505), {})
+    assert sig["verdict"] == "NO EDGE"
+    assert sig["confidenceBasis"] == "near coin-flip"
+
+
+def test_signal_strength_without_model_is_no_edge(monkeypatch):
+    mod = _load_server(monkeypatch)
+    sig = mod._signal_strength({}, {})
+    assert sig["verdict"] == "NO EDGE" and sig["confidence"] is None
+
+
+def test_text_responses_are_utf8(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    mod = _load_server(monkeypatch)
+    client = TestClient(mod.app)
+    ct = client.get("/api/btc-15m/telemetry").headers.get("content-type", "")
+    assert "charset=utf-8" in ct.lower()
+
+
+def test_dashboard_has_no_shark_personalities(monkeypatch):
+    home = (RELAY.parent / "static" / "index.html").read_text(encoding="utf-8")
+    assert "SHARK PERSONALITIES" not in home
+    assert "personalityCards" not in home
+
+
+def test_web_assets_have_no_mojibake():
+    """No double-encoded UTF-8 (cp1252 mojibake) and no BOM in the shipped assets."""
+    markers = ("\u00e2\u20ac", "\u00ef\u00bc", "\u00f0\u0178", "\u00c3\u00a2")
+    for rel in ("index.html", "js/app.js", "js/dataAdapter.js", "css/black-pearl.css"):
+        text = (RELAY.parent / "static" / rel).read_text(encoding="utf-8")
+        for marker in markers:
+            assert marker not in text, (rel, repr(marker))
+        assert not text.startswith("\ufeff"), rel
+

@@ -1,10 +1,10 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#080d13">
-  <title>The Black Pearl â€” Kalshi Market Command</title>
+  <title>The Black Pearl — Kalshi Market Command</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@500;600;700;800&family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -48,7 +48,7 @@
       <div class="top-controls">
         <label class="select-wrap"><span class="sr-only">Market</span>
           <select id="symbolSelect" aria-label="Market">
-            <option value="BTC">â‚¿ BTC</option><option value="ETH">â—† ETH</option><option value="SOL">â—Ž SOL</option>
+            <option value="BTC">₿ BTC</option><option value="ETH">◆ ETH</option><option value="SOL">◎ SOL</option>
           </select>
         </label>
         <div class="timeframes" role="group" aria-label="Chart timeframe">
@@ -57,7 +57,7 @@
           <button class="tf-btn" data-timeframe="4h">4H</button>
           <button class="tf-btn" data-timeframe="1d">1D</button>
         </div>
-        <div class="live-pill"><i class="pulse-dot"></i><b id="liveLabel">CONNECTING</b><span id="utcClock">--:--:-- UTC</span><span class="block-number">BLOCK <b id="blockNumber">â€”</b></span></div>
+        <div class="live-pill"><i class="pulse-dot"></i><b id="liveLabel">CONNECTING</b><span id="utcClock">--:--:-- UTC</span><span class="block-number">BLOCK <b id="blockNumber">—</b></span></div>
       </div>
     </header>
 
@@ -97,7 +97,7 @@
       </section>
       <section class="chart-panel panel-frame">
         <div class="chart-heading">
-          <div><span class="section-emblem">â˜ </span><span class="section-title" id="chartTitle">BTC / USD â€” 15 MINUTE CANDLESTICKS</span></div>
+          <div><span class="section-emblem">☠</span><span class="section-title" id="chartTitle">BTC / USD — 15 MINUTE CANDLESTICKS</span></div>
           <div class="chart-tools">
             <span class="feed-chip" id="candleFeedState">â— CONNECTING</span>
             <button id="toggleCross" class="tool-button active" aria-pressed="true">CROSSHAIR</button>
@@ -114,38 +114,38 @@
           <div class="chart-tooltip" id="chartTooltip" hidden></div>
           <div class="chart-legend">
             <span class="legend-ema9">â” EMA 9</span><span class="legend-ema21">â” EMA 21</span><span class="legend-ema50">â” EMA 50</span>
-            <span class="legend-target">â”„ TARGET</span><span class="legend-entry">â”„ ENTRY</span><span class="legend-support">â”„ SUPPORT</span><span id="emaValues"></span>
+            <span class="legend-target">┄ TARGET</span><span class="legend-entry">┄ ENTRY</span><span class="legend-support">┄ SUPPORT</span><span id="emaValues"></span>
           </div>
           <div class="chart-watermark">THE BLACK PEARL <small>MARKET COMMAND</small></div>
         </div>
-        <div class="chart-statusline"><span id="chartStatus">Waiting for candle streamâ€¦</span><span id="chartLastUpdated">LAST UPDATE â€”</span></div>
+        <div class="chart-statusline"><span id="chartStatus">Waiting for candle stream…</span><span id="chartLastUpdated">LAST UPDATE —</span></div>
       </section>
 
       <section class="bottom-grid" aria-label="Market intelligence">
         <article class="intel-card panel-frame">
           <div class="card-heading"><span>01</span> MARKET INSIGHTS</div>
           <dl class="data-list">
-            <div><dt>Trend</dt><dd id="insightTrend">â€”</dd></div>
-            <div><dt>Momentum</dt><dd id="insightMomentum">â€”</dd></div>
-            <div><dt>Volatility</dt><dd id="insightVolatility">â€”</dd></div>
-            <div><dt>Liquidity</dt><dd id="insightLiquidity">â€”</dd></div>
+            <div><dt>Trend</dt><dd id="insightTrend">—</dd></div>
+            <div><dt>Momentum</dt><dd id="insightMomentum">—</dd></div>
+            <div><dt>Volatility</dt><dd id="insightVolatility">—</dd></div>
+            <div><dt>Liquidity</dt><dd id="insightLiquidity">—</dd></div>
           </dl>
         </article>
         <article class="intel-card panel-frame">
           <div class="card-heading"><span>02</span> KEY LEVELS</div>
           <dl class="data-list">
-            <div><dt>Resistance</dt><dd id="levelResistance">â€”</dd></div>
-            <div><dt>Strike</dt><dd id="levelStrike">â€”</dd></div>
-            <div><dt>Support</dt><dd id="levelSupport">â€”</dd></div>
-            <div><dt>Entry</dt><dd id="levelEntry">â€”</dd></div>
+            <div><dt>Resistance</dt><dd id="levelResistance">—</dd></div>
+            <div><dt>Strike</dt><dd id="levelStrike">—</dd></div>
+            <div><dt>Support</dt><dd id="levelSupport">—</dd></div>
+            <div><dt>Entry</dt><dd id="levelEntry">—</dd></div>
           </dl>
         </article>
         <article class="intel-card panel-frame">
           <div class="card-heading"><span>03</span> PREDICTION RANGE</div>
           <dl class="data-list">
-            <div><dt>High</dt><dd id="rangeHigh">â€”</dd></div>
-            <div><dt>Low</dt><dd id="rangeLow">â€”</dd></div>
-            <div><dt>Model P(up)</dt><dd id="rangeProbability">â€”</dd></div>
+            <div><dt>High</dt><dd id="rangeHigh">—</dd></div>
+            <div><dt>Low</dt><dd id="rangeLow">—</dd></div>
+            <div><dt>Model P(up)</dt><dd id="rangeProbability">—</dd></div>
             <div><dt>Horizon</dt><dd id="rangeHorizon">15m</dd></div>
           </dl>
         </article>
@@ -155,7 +155,7 @@
             <svg class="strength-gauge" viewBox="0 0 180 112" aria-label="Signal strength gauge">
               <path class="gauge-track" d="M18 94 A72 72 0 0 1 162 94" pathLength="100"/>
               <path class="gauge-value" id="gaugeArc" d="M18 94 A72 72 0 0 1 162 94" pathLength="100"/>
-              <text x="90" y="79" text-anchor="middle" id="gaugePercent">â€”%</text>
+              <text x="90" y="79" text-anchor="middle" id="gaugePercent">—%</text>
               <text x="90" y="98" text-anchor="middle" class="gauge-caption">ENGINE CONFIDENCE</text>
             </svg>
             <div class="gauge-verdict"><strong id="signalVerdict">AWAITING MODEL</strong><span id="signalDetail">No engine telemetry attached</span></div>
@@ -167,46 +167,38 @@
             <div><dt>Spot</dt><dd id="feedSpot"><i class="feed-dot"></i> FALLBACK</dd></div>
             <div><dt>Kalshi</dt><dd id="feedKalshi"><i class="feed-dot"></i> WAITING</dd></div>
             <div><dt>Radar</dt><dd id="feedRocket"><i class="feed-dot"></i> WAITING</dd></div>
-            <div><dt>Age</dt><dd id="feedAge">â€”</dd></div>
+            <div><dt>Age</dt><dd id="feedAge">—</dd></div>
           </dl>
         </article>
       </section>
     </main>
 
-    <section class="personality-grid panel-frame" aria-label="Shark personalities">
-      <div class="chart-heading">
-        <div><span class="section-emblem">🦈</span><span class="section-title">SHARK PERSONALITIES</span></div>
-        <span class="feed-chip" id="personalityScorecard">—</span>
-      </div>
-      <div class="personality-cards" id="personalityCards"><!-- 4 cards injected by JS --></div>
-    </section>
-
     <div class="ticker-bar panel-frame">
-      <span class="ticker-icon">âš“</span>
+      <span class="ticker-icon">⚓</span>
       <span class="ticker-title">KALSHI CHARTS &amp; MARKET COMMAND</span>
-      <span class="ticker-divider">â—†</span><span class="ticker-status" id="connectionHeadline">INITIALIZING FEEDS</span>
-      <span class="ticker-latency" id="latencyValue">PING â€”</span>
+      <span class="ticker-divider">◆</span><span class="ticker-status" id="connectionHeadline">INITIALIZING FEEDS</span>
+      <span class="ticker-latency" id="latencyValue">PING —</span>
     </div>
 
     <section class="hero-metrics" aria-label="Market summary">
       <article class="metric-card spot-card">
-        <div class="metric-label"><span id="spotName">BTC SPOT</span> <span class="live-mini" id="spotMode">â€”</span></div>
-        <div class="metric-value gold-value" id="spotPrice">$â€”</div>
+        <div class="metric-label"><span id="spotName">BTC SPOT</span> <span class="live-mini" id="spotMode">—</span></div>
+        <div class="metric-value gold-value" id="spotPrice">$—</div>
         <div class="metric-foot positive" id="spotDelta">Waiting for feed</div>
       </article>
       <article class="metric-card">
-        <div class="metric-label">24H HIGH</div><div class="metric-value" id="high24">$â€”</div><div class="metric-foot" id="highFoot">Awaiting statistics</div>
+        <div class="metric-label">24H HIGH</div><div class="metric-value" id="high24">$—</div><div class="metric-foot" id="highFoot">Awaiting statistics</div>
       </article>
       <article class="metric-card">
-        <div class="metric-label">24H LOW</div><div class="metric-value" id="low24">$â€”</div><div class="metric-foot" id="lowFoot">Awaiting statistics</div>
+        <div class="metric-label">24H LOW</div><div class="metric-value" id="low24">$—</div><div class="metric-foot" id="lowFoot">Awaiting statistics</div>
       </article>
       <article class="metric-card">
-        <div class="metric-label">24H VOL</div><div class="metric-value" id="volume24">â€”</div><div class="metric-foot">Underlying spot volume</div>
+        <div class="metric-label">24H VOL</div><div class="metric-value" id="volume24">—</div><div class="metric-foot">Underlying spot volume</div>
       </article>
       <article class="metric-card sentiment-card">
         <div class="metric-label">MARKET SENTIMENT <span id="sentimentLabel">NEUTRAL</span></div>
         <div class="sentiment-track"><span id="sentimentFill"></span></div>
-        <div class="sentiment-scale"><span>BEARISH</span><span id="sentimentValue">â€”</span><span>BULLISH</span></div>
+        <div class="sentiment-scale"><span>BEARISH</span><span id="sentimentValue">—</span><span>BULLISH</span></div>
         <div class="metric-foot" id="sentimentFoot">Awaiting data</div>
       </article>
       <article class="metric-card signal-card">
@@ -217,7 +209,7 @@
 
     
 
-    <footer class="footer"><span>THE BLACK PEARL TRADING TERMINAL</span><span class="footer-motto">SAIL SMART <b>â€¢</b> TRADE STRONG</span><span id="footerMode">CONNECTING</span></footer>
+    <footer class="footer"><span>THE BLACK PEARL TRADING TERMINAL</span><span class="footer-motto">SAIL SMART <b>•</b> TRADE STRONG</span><span id="footerMode">CONNECTING</span></footer>
   </div>
   <script type="module" src="/static/js/app.js"></script>
   <script>

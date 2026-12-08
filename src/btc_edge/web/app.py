@@ -809,14 +809,7 @@ def _telemetry_signal(engine_state: EngineState, venue: str, spot: Any) -> dict[
     quorum_total = int(swarm.get("quorum_total", 20) or 20)
 
     p_up = consensus if consensus is not None else model_prob
-    verdict = "UP" if (p_up or 0.5) >= 0.5 else "DOWN"
-
-    # Confidence 0-100: prefer the swarm quorum (% of the 20 agents agreeing with
-    # the consensus side), fall back to model conviction (distance from 50%).
-    if quorum_total > 0:
-        confidence = round(quorum / quorum_total * 100.0)
-    else:
-        confidence = round(abs((p_up or 0.5) - 0.5) * 200.0)
+    direction = 1 if (p_up or 0.5) >= 0.5 else -1
 
     history = engine_state.price_history or []
     closes = [float(p) for _, p in history[-60:]]
@@ -831,11 +824,42 @@ def _telemetry_signal(engine_state: EngineState, venue: str, spot: Any) -> dict[
             var = sum((r - mean) ** 2 for r in rets) / (len(rets) - 1)
             volatility = math.sqrt(var * 525600.0)
 
+    # --- Signal strength: a BOUNDED blend of independent evidence --------------
+    # ``quorum`` is the count of agents AGREEING with the consensus side, so
+    # ``quorum/total`` is 1.0 whenever the swarm is unanimous — an *agreement*
+    # fraction, NOT a calibrated confidence. Using it directly pegged the gauge at
+    # 100% and contradicted the model/trend readouts. We instead blend the model
+    # conviction (distance from a coin flip) with momentum + sentiment agreement,
+    # use agreement only as a reliability WEIGHT, penalise high volatility, and
+    # explicitly report NO EDGE / WEAK when the evidence is thin.
+    sentiment = (p_up * 100.0) if p_up is not None else 50.0
+    confidence: int | None = None
+    verdict = "NO EDGE"
+    basis = "no model probability"
+    if p_up is not None:
+        conviction = abs(p_up - 0.5) * 200.0                          # 0-100
+        agreement = (quorum / quorum_total) if quorum_total > 0 else 0.5
+        mom_ok = 1.0 if (momentum is not None and (momentum > 0) == (direction > 0)) else 0.0
+        sent_ok = 1.0 if ((sentiment >= 50) == (direction > 0)) else 0.0
+        evidence = 0.55 * conviction + 0.25 * (mom_ok * 100.0) + 0.20 * (sent_ok * 100.0)
+        score = evidence * (0.65 + 0.35 * agreement)
+        if volatility is not None and volatility > 1.2:
+            score *= 0.85
+        confidence = int(round(max(0.0, min(100.0, score))))
+        if conviction < 8.0:
+            verdict, basis = "NO EDGE", "near coin-flip"
+        elif confidence < 20:
+            verdict, basis = "WEAK", "thin evidence"
+        else:
+            verdict = "UP" if direction > 0 else "DOWN"
+            basis = "model + swarm + momentum"
+
     return {
         "verdict": verdict,
         "confidence": confidence,
-        "sentiment": round((p_up or 0.5) * 100.0, 1),
-        "trend": verdict,
+        "confidenceBasis": basis,
+        "sentiment": round(sentiment, 1),
+        "trend": ("UP" if direction > 0 else "DOWN") if p_up is not None else None,
         "momentum": round(momentum, 4) if momentum is not None else None,
         "volatility": round(volatility, 4) if volatility is not None else None,
         "support": round(support, 2) if support is not None else None,

@@ -57,10 +57,17 @@ function render(s) {
   set("rangeHigh", money(t.predictionHigh)); set("rangeLow", money(t.predictionLow));
   set("rangeProbability", pct(t.probabilityUp, 1)); set("rangeHorizon", t.horizon ?? "N/A");
   const conf = Number.isFinite(t.confidence) && t.confidence >= 0 && t.confidence <= 100 ? t.confidence : null;
-  set("gaugePercent", conf === null ? "—%" : `${Math.round(conf)}%`);
-  $("gaugeArc").style.strokeDasharray = `${conf ?? 0} 100`;
-  set("signalVerdict", t.verdict ?? "AWAITING MODEL");
-  set("signalDetail", demo ? "Sample value, not a signal" : conf === null ? "No engine confidence" : "Engine confidence (0–100)");
+  const verdict = t.verdict ?? "AWAITING MODEL";
+  const sigStale = t.stale === true;
+  const confText = sigStale || conf === null ? "—%" : `${Math.round(conf)}%`;
+  set("gaugePercent", confText);
+  $("gaugeArc").style.strokeDasharray = `${sigStale || conf === null ? 0 : conf} 100`;
+  $("gaugeArc").style.stroke = verdict === "DOWN" ? "#f0788c" : verdict === "UP" ? "#38d4b1" : "#8b93a0";
+  set("signalVerdict", sigStale ? "STALE — HOLD" : verdict);
+  set("signalDetail", demo ? "Sample value, not a signal"
+    : sigStale ? "Engine feed stale — no live edge"
+    : conf === null ? "No model probability"
+    : `${t.confidenceBasis || "bounded evidence"} · ${Math.round(conf)}%`);
   feed("feedSpot", live && ok.summary, demo ? "DEMO" : ok.summary ? label : "MISSING");
   feed("feedKalshi", live && t.kalshiConnected, demo ? "DEMO" : t.kalshiConnected ? "CONNECTED" : "NOT REPORTED");
   feed("feedRocket", live && t.rocketConnected, demo ? "DEMO" : t.rocketConnected ? "CONNECTED" : "NOT REPORTED");
@@ -91,45 +98,5 @@ setInterval(() => {
 }, 1000);
 document.body.classList.add("not-live");
 
-// 🦈 Shark personality cards + activity scorecard
-async function loadPersonalities() {
-  const cards = $("personalityCards");
-  const chip = $("personalityScorecard");
-  if (!cards) return;
-  try {
-    const key = localStorage.getItem("btcApiKey") || "btcmoney";
-    const r = await fetch("/api/shark/personalities", { headers: { "X-API-Key": key }, cache: "no-store" });
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    const j = await r.json();
-    const pers = j.personalities || [];
-    cards.innerHTML = "";
-    pers.forEach(p => {
-      const card = document.createElement("div");
-      card.className = "pcard" + (p.active_members > 0 ? " active" : "");
-      card.innerHTML = [
-        `<div class="pcard-head"><span class="pcard-emoji">${p.emoji}</span><span class="pcard-name">${p.name}</span></div>`,
-        `<div class="pcard-desc">${p.description}</div>`,
-        `<div class="pcard-params">`,
-        `<span>Edge ≥ <b>${(p.min_net_edge * 100).toFixed(1)}%</b></span>`,
-        `<span>Longshot ≥ <b>${Math.round(p.min_contract_price * 100)}¢</b></span>`,
-        `<span>Kelly <b>${Math.round(p.kelly_fraction * 100)}%</b></span>`,
-        `<span>Bankroll ≤ <b>${Math.round(p.max_bankroll_pct * 100)}%</b></span>`,
-        `<span>Slots <b>${p.max_positions_per_window}</b></span>`,
-        `<span>Cooldown <b>${p.cooldown_seconds}s</b></span>`,
-        `</div>`,
-        `<div class="pcard-members">👥 ${p.active_members} member${p.active_members === 1 ? "" : "s"}</div>`,
-      ].join("");
-      cards.appendChild(card);
-    });
-    const sc = j.scorecard || {};
-    if (chip) chip.textContent =
-      `📊 ${sc.windows_evaluated ?? 0} win · ${sc.identified ?? 0} id · ${sc.qualified ?? 0} qual · ` +
-      `${sc.rejected ?? 0} rej · ${sc.wagers ?? 0} wag · ${sc.failures ?? 0} fail`;
-  } catch (e) {
-    if (chip) chip.textContent = "personality feed unavailable";
-    console.warn("shark personalities:", e);
-  }
-}
-loadPersonalities();
-setInterval(loadPersonalities, 15000);
+// Shark/overall personality control now lives in its own dedicated view.
 adapter.start();

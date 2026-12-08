@@ -59,6 +59,11 @@ async def _harden_headers(request: Request, call_next):
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers.setdefault("Referrer-Policy", "no-referrer")
+    ctype = response.headers.get("content-type", "")
+    if ctype and "charset" not in ctype.lower() and (
+        ctype.startswith("text/") or "javascript" in ctype or "json" in ctype
+    ):
+        response.headers["content-type"] = ctype + "; charset=utf-8"
     if request.url.path.startswith("/api/"):
         response.headers["Cache-Control"] = NO_STORE
     return response
@@ -220,6 +225,8 @@ def _reconstruct_telemetry(payload: dict[str, Any]) -> dict[str, Any]:
     snap = payload.get("snapshot") or {}
     signal = payload.get("signal") or {}
     now = time.time()
+    age_ms = int(max(0.0, now - _last_push_at) * 1000) if _last_push_at else -1
+    stale = (age_ms < 0) or (age_ms > TELEM_STALE_MS)
     start = int(now) // 900 * 900
 
     model_prob = (snap.get("model_prob") or {}).get("kalshi")
@@ -264,8 +271,70 @@ def _reconstruct_telemetry(payload: dict[str, Any]) -> dict[str, Any]:
         "strike_price": strike,
         "current_price": spot,
         "model_prob_up": model_prob,
-        **signal,
+        "age_ms": age_ms,
+        "stale": stale,
+        **_signal_strength(snap, signal),
     }
+
+
+def _signal_strength(snap: dict[str, Any], signal: dict[str, Any]) -> dict[str, Any]:
+    """Recompute the BOUNDED signal strength on the relay (parity with the engine).
+
+    ``quorum`` is the count of agents AGREEING with the consensus side, so
+    ``quorum/total`` is 1.0 whenever the swarm is unanimous — an agreement fraction,
+    not a calibrated confidence. Recomputing here means a stale engine build can
+    never peg the gauge at 100%; it blends model conviction with momentum +
+    sentiment agreement, weights by agreement, penalises high vol, and reports
+    NO EDGE / WEAK when the evidence is thin.
+    """
+    import math
+
+    sig = dict(signal) if isinstance(signal, dict) else {}
+    swarm = (snap.get("swarm") or {}).get("kalshi") or {}
+    p_up = swarm.get("consensus_prob")
+    if p_up is None:
+        p_up = (snap.get("model_prob") or {}).get("kalshi")
+    quorum = int(swarm.get("quorum", 0) or 0)
+    quorum_total = int(swarm.get("quorum_total", 20) or 20)
+    closes = [float(p) for _, p in (snap.get("price_history") or [])[-60:]]
+    momentum = volatility = None
+    if len(closes) >= 2:
+        momentum = (closes[-1] / closes[0] - 1.0) * 100.0
+        rets = [
+            math.log(closes[i] / closes[i - 1])
+            for i in range(1, len(closes))
+            if closes[i] > 0 and closes[i - 1] > 0
+        ]
+        if len(rets) >= 2:
+            mean = sum(rets) / len(rets)
+            var = sum((r - mean) ** 2 for r in rets) / (len(rets) - 1)
+            volatility = math.sqrt(var * 525600.0)
+    if p_up is None:
+        sig.update({"verdict": "NO EDGE", "confidence": None, "confidenceBasis": "no model probability"})
+        return sig
+    direction = 1 if p_up >= 0.5 else -1
+    sentiment = p_up * 100.0
+    conviction = abs(p_up - 0.5) * 200.0
+    agreement = (quorum / quorum_total) if quorum_total > 0 else 0.5
+    mom_ok = 1.0 if (momentum is not None and (momentum > 0) == (direction > 0)) else 0.0
+    sent_ok = 1.0 if ((sentiment >= 50) == (direction > 0)) else 0.0
+    score = (0.55 * conviction + 0.25 * mom_ok * 100.0 + 0.20 * sent_ok * 100.0) * (0.65 + 0.35 * agreement)
+    if volatility is not None and volatility > 1.2:
+        score *= 0.85
+    confidence = int(round(max(0.0, min(100.0, score))))
+    if conviction < 8.0:
+        verdict, basis = "NO EDGE", "near coin-flip"
+    elif confidence < 20:
+        verdict, basis = "WEAK", "thin evidence"
+    else:
+        verdict, basis = ("UP" if direction > 0 else "DOWN"), "model + swarm + momentum"
+    sig.update({
+        "verdict": verdict, "confidence": confidence, "confidenceBasis": basis,
+        "momentum": round(momentum, 4) if momentum is not None else None,
+        "volatility": round(volatility, 4) if volatility is not None else None,
+        "sentiment": round(sentiment, 1),
+    })
+    return sig
 
 
 @app.get("/api/candles")

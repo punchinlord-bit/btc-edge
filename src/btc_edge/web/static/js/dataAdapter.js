@@ -53,8 +53,12 @@ export function normalizeTelemetry(body) {
   for (const [key, names] of Object.entries(numbers)) out[key] = num(pick(...names.map(n => src[n])));
   // model_prob_up / modelProbUp arrive as a 0-1 probability; the UI wants percent.
   if (out.probabilityUp !== null && out.probabilityUp > 0 && out.probabilityUp <= 1) out.probabilityUp = out.probabilityUp * 100;
+  const ageMs = num(pick(d.age_ms, d.ageMs));
   Object.assign(out, {
     horizon: d.horizon ?? null, verdict: d.verdict ?? d.signal ?? null, trend: d.trend ?? null, liquidity: d.liquidity ?? null,
+    confidenceBasis: d.confidenceBasis ?? d.confidence_basis ?? null,
+    stale: d.stale === true || (ageMs !== null && ageMs > 6000),
+    ageMs,
     rocketConnected: flag(pick(d.rocketConnected, d.rocket_connected)) || out.probabilityUp !== null,
     kalshiConnected: flag(pick(d.kalshiConnected, d.kalshi_connected)) || flag(venue.armed) || ["ok", "active", "ready", "connected"].includes(d.kalshiAuthStatus),
     blockNumber: pick(d.blockNumber, d.block_number)
@@ -91,8 +95,13 @@ export class DataAdapter extends EventTarget {
   }
   clear() { this.real = null; }
   async getJson(url, params) {
-    const key = localStorage.getItem("btcApiKey") || "btcmoney";
-    const res = await fetch(`${url}?${new URLSearchParams(params)}`, { headers: { Accept: "application/json", "X-API-Key": key }, cache: "no-store", signal: AbortSignal.timeout(8000) });
+    // Relay auth: attach Telegram initData (Mini App) or the dev bypass token as a
+    // query param — the relay validates initData via HMAC, so no API key is used.
+    const initData = (window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.initData) || "";
+    const token = new URLSearchParams(location.search).get("token") || "";
+    if (initData) params.initData = initData;
+    if (token) params.token = token;
+    const res = await fetch(`${url}?${new URLSearchParams(params)}`, { headers: { Accept: "application/json" }, cache: "no-store", signal: AbortSignal.timeout(8000) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.json();
   }

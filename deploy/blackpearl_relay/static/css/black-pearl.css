@@ -2,6 +2,7 @@
   color-scheme: dark;
   --bg: #070b11; --panel: #0b111a; --panel2: #0e1620; --line: #39404a;
   --gold: #c8a568; --gold-bright: #f0d18c; --muted-gold: #89734e;
+  --brass: #c8a568; --brass-bright: #f0d18c; --brass-dim: #8a6f43; --mahogany: #5a3320; --sea-glow: #4fd6b4;
   --text: #d7dce2; --muted: #7f8a97; --green: #2dd6b4; --red: #f06a83;
   --cyan: #4fd9e9; --blue: #55aeea; --purple: #b47be9;
   font-family: Inter, system-ui, sans-serif;
@@ -34,22 +35,34 @@ button, select { font:inherit; }
 .pulse-dot,.status-light { width:7px; height:7px; border-radius:50%; background:var(--green); box-shadow:0 0 9px var(--green); display:inline-block; }
 .block-number { border-left:1px solid #315348; padding-left:7px; color:#829d96; }
 .block-number b { color:#c2d8ce; }
-.ticker-bar { height:32px; margin:7px 0; border-radius:7px; display:flex; align-items:center; justify-content:center; gap:10px; font:600 10px "IBM Plex Mono",monospace; letter-spacing:1px; color:#d7c59e; }
-.ticker-icon { color:var(--gold); font-size:14px; }.ticker-divider { color:#77613d; }.ticker-status { color:#7ecab5; }.ticker-latency { color:#4ed7bc; margin-left:12px; }
-.hero-metrics { display:grid; grid-template-columns:1.2fr 1fr 1fr 1fr 1.25fr 1.2fr; gap:7px; margin-bottom:8px; }
-.metric-card { min-height:76px; padding:10px 12px 8px; border:1px solid #39414b; border-radius:7px; background:linear-gradient(135deg,#101923,#080e15); box-shadow:inset 0 1px #ffffff09,0 3px 12px #0007; overflow:hidden; }
-.metric-label { color:#8793a0; font:9px "IBM Plex Mono",monospace; letter-spacing:1.2px; display:flex; justify-content:space-between; }
-.live-mini { color:#45d5b3; font-size:8px; }
-.metric-value { margin-top:6px; font:600 17px "IBM Plex Mono",monospace; color:#e4e8eb; white-space:nowrap; }
-.gold-value { color:#f0d18c; font-size:20px; }
-.metric-foot { margin-top:4px; color:#75818e; font:9px "IBM Plex Mono",monospace; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.positive { color:#43d5ae; }.negative { color:#f0788c; }
-.sentiment-card { padding-top:9px; }.sentiment-card .metric-label span { color:#d2b77f; }
-.sentiment-track { height:7px; background:linear-gradient(90deg,#9d4658,#6b7076 50%,#188f78); border-radius:5px; margin:10px 0 5px; overflow:hidden; }
-.sentiment-track span { display:block; height:100%; width:50%; background:#d8c08d; box-shadow:0 0 8px #e4c98d; transition:width .3s; }
-.sentiment-scale { display:flex; justify-content:space-between; color:#687581; font:8px "IBM Plex Mono",monospace; }
-.signal-status { display:flex; align-items:center; gap:8px; margin-top:8px; }.signal-status strong { color:#e5c98e; font:600 12px "IBM Plex Mono",monospace; }
-.status-light.offline { background:#d65c70; box-shadow:0 0 8px #d65c70; }
+/* ── KALSHI CHARTS & MARKET COMMAND — pirate ship command deck ─────────────── */
+.ticker-bar { height:38px; margin:8px 0; border-radius:8px; display:flex; align-items:center; justify-content:center; gap:12px;
+  font:700 10.5px "IBM Plex Mono",monospace; letter-spacing:1.4px; color:var(--brass-bright); text-transform:uppercase;
+  background:linear-gradient(180deg,#2a1d12,#160f08 62%,#0d0905); border:1px solid var(--brass-dim);
+  box-shadow:inset 0 1px 0 #f4d79a22,0 3px 14px #000a; position:relative; overflow:hidden; }
+.ticker-bar:before { content:""; position:absolute; inset:2px; border:1px solid #c79d4b22; border-radius:6px; pointer-events:none; }
+.ticker-icon { color:var(--brass); font-size:15px; filter:drop-shadow(0 0 5px #b58d4b66); }
+.ticker-divider { color:var(--brass-dim); }.ticker-title { color:var(--brass-bright); text-shadow:0 1px 6px #0008; }
+.ticker-status { color:var(--sea-glow); }.ticker-latency { color:var(--sea-glow); margin-left:14px; opacity:.85; }
+
+.hero-metrics { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:8px; margin-bottom:10px; }
+.metric-card { min-height:80px; padding:11px 13px 9px 15px; border-radius:8px; overflow:hidden; position:relative;
+  background:linear-gradient(160deg,rgba(58,42,24,.5),rgba(16,11,6,.3) 55%),linear-gradient(135deg,#141d26,#0a0f15);
+  border:1px solid var(--brass-dim); box-shadow:inset 0 1px 0 #f4d79a1f,0 4px 16px #0009; }
+.metric-card:before { content:""; position:absolute; left:0; top:0; bottom:0; width:3px;
+  background:linear-gradient(180deg,var(--brass),var(--mahogany)); opacity:.85; }
+.metric-label { color:#b9a480; font:9px "IBM Plex Mono",monospace; letter-spacing:1.4px; display:flex; justify-content:space-between; text-transform:uppercase; }
+.live-mini { color:var(--sea-glow); font-size:8px; }
+.metric-value { margin-top:7px; font:700 18px "IBM Plex Mono",monospace; color:#f2ead6; white-space:nowrap; text-shadow:0 1px 6px #0007; }
+.gold-value { color:var(--brass-bright); font-size:21px; }
+.metric-foot { margin-top:5px; color:#8f8467; font:9px "IBM Plex Mono",monospace; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.positive { color:var(--sea-glow); }.negative { color:#f0899b; }
+.sentiment-card { padding-top:10px; }.sentiment-card .metric-label span { color:var(--brass-bright); }
+.sentiment-track { height:8px; background:linear-gradient(90deg,#8f3f4e,#5f5a54 50%,#128a74); border-radius:5px; margin:11px 0 6px; overflow:hidden; border:1px solid #00000055; }
+.sentiment-track span { display:block; height:100%; width:50%; background:linear-gradient(90deg,var(--brass),var(--brass-bright)); box-shadow:0 0 9px var(--brass); transition:width .3s; }
+.sentiment-scale { display:flex; justify-content:space-between; color:#7b7160; font:8px "IBM Plex Mono",monospace; }
+.signal-status { display:flex; align-items:center; gap:8px; margin-top:9px; }.signal-status strong { color:var(--brass-bright); font:700 12px "IBM Plex Mono",monospace; }
+.status-light.offline { background:#e06a7c; box-shadow:0 0 9px #e06a7c; }
 .chart-panel { border-radius:9px; padding:9px 10px 6px; margin-bottom:8px; }
 .chart-heading { display:flex; align-items:center; justify-content:space-between; padding:0 5px 7px; gap:10px; }
 .chart-heading>div:first-child { display:flex; align-items:center; gap:8px; }
@@ -76,7 +89,8 @@ button, select { font:inherit; }
 .feed-list dd { color:#7ed0b8; font-size:9px; }.feed-dot { display:inline-block; width:6px; height:6px; border-radius:50%; background:#d5a957; margin-right:5px; }
 .footer { display:flex; justify-content:space-between; padding:12px 4px 4px; color:#6f7b86; font:9px "IBM Plex Mono",monospace; letter-spacing:1px; }.footer-motto { color:#bca477; }.footer-motto b { color:#6b8b80; }
 .sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
-@media (max-width:1100px) { .hero-metrics{grid-template-columns:repeat(3,1fr)} .bottom-grid{grid-template-columns:repeat(3,1fr)} .ship-vignette{left:25%;right:25%} }
+@media (max-width:1500px) { .hero-metrics{grid-template-columns:repeat(3,minmax(0,1fr))} }
+@media (max-width:1100px) { .hero-metrics{grid-template-columns:repeat(3,minmax(0,1fr))} .bottom-grid{grid-template-columns:repeat(3,minmax(0,1fr))} .ship-vignette{left:25%;right:25%} }
 @media (max-width:720px) { body{padding:5px}.topbar{align-items:flex-start;flex-direction:column;gap:10px}.brand{min-width:0}.brand-copy strong{font-size:18px}.top-controls{width:100%;flex-wrap:wrap}.ship-vignette{display:none}.live-pill{margin-left:auto}.hero-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.chart-wrap{height:330px}.chart-heading{align-items:flex-start;flex-direction:column}.bottom-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.strength-card{grid-column:span 2}.footer{gap:8px;flex-wrap:wrap}.chart-legend{gap:6px;font-size:8px;flex-wrap:wrap;max-width:90%} }
 @media (max-width:420px) { .hero-metrics,.bottom-grid{grid-template-columns:1fr}.strength-card{grid-column:auto}.live-pill{margin-left:0}.metric-card{min-height:70px} }
 .chart-tools{flex-wrap:wrap}
@@ -90,18 +104,4 @@ button:focus-visible,select:focus-visible,canvas:focus-visible{outline:2px solid
 .not-live .live-mini{color:#e3b95f}
 .voyage{display:block;width:100%;height:520px;border:0}
 @media(max-width:720px){.voyage{height:430px}}
-/* 🦈 Shark personality cards */
-.personality-grid{padding:.7rem .8rem}
-.personality-cards{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:.55rem}
-@media(max-width:1100px){.personality-cards{grid-template-columns:repeat(2,1fr)}}
-@media(max-width:640px){.personality-cards{grid-template-columns:1fr}}
-.pcard{border:1px solid var(--line);border-radius:8px;background:var(--panel2);padding:.65rem .7rem;display:flex;flex-direction:column;gap:.4rem}
-.pcard.active{border-color:var(--green);box-shadow:0 0 0 1px var(--green)}
-.pcard-head{display:flex;align-items:center;gap:.5rem}
-.pcard-emoji{font-size:1.35rem;line-height:1}
-.pcard-name{font:700 12px Cinzel,serif;color:var(--gold-bright);letter-spacing:.5px}
-.pcard-desc{font:10px/1.4 Inter,sans-serif;color:var(--muted)}
-.pcard-params{display:grid;grid-template-columns:1fr 1fr;gap:.25rem .6rem;font:10px "IBM Plex Mono",monospace;color:var(--muted)}
-.pcard-params b{color:var(--text);font-weight:600}
-.pcard-members{font:10px "IBM Plex Mono",monospace;color:var(--gold)}
 
