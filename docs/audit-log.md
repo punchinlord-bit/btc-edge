@@ -1141,3 +1141,74 @@ server, dead webhooks). This pass fixes the whole Discord integration end-to-end
 
 ---
 
+## Discord cockpit hardening: event state machine + autonomous room management (2026-12-08)
+
+Depth pass on the Discord integration: no new channels (the **zero-bloat** guard now enforces
+that), and the bot gains real room/state/management automation.
+
+### New modules (cohesive, dependency-injected, fully unit-tested)
+
+| Module | Responsibility |
+| --- | --- |
+| `src/btc_edge/discord_events.py` | Pure event model, deterministic idempotency keys, service-noise filter, live-card state machine |
+| `src/btc_edge/discord_transport.py` | Resilient egress: circuit breaker, 429 exp-backoff+jitter, webhook health probe, webhook→bot fallback ladder |
+| `src/btc_edge/discord_ops.py` | Post-once/edit-in-place live cards, bounded pin reconciliation, safe DLQ inspect/replay/purge |
+| `src/btc_edge/discord_guard.py` | Zero-bloat structure guard, TTL hygiene pruning, destructive-action guard, `@everyone` tier reconciliation |
+
+### 1. Event-driven state machine + idempotency
+- `DeskEvent.event_id` = `kind:source:subject:sha256(content)`. An **identical retry reuses the
+  id** (dropped as a duplicate → reconnects/backfills never double-post); a **content change**
+  yields a new id that is routed to the existing card as an **in-place edit**.
+- `LifecycleState` (`open → updated → settled/closed → archived`) with `can_transition()`:
+  a terminal card **refuses** out-of-order updates (a settled trade cannot be resurrected).
+- `is_service_event()` filters Telegram `joined/boosted/created-topic/pinned/date-banner` noise;
+  `DiscordMirror` now drops it in `enqueue()` (default ON), in addition to `MIGRATE_SKIP_SERVICE`.
+
+### 2. Autonomous room & management controls
+- **Live embed lifecycle:** `LiveCardController` posts a card once, then **edits it in place**
+  via bot-channel `PATCH` (webhook `PATCH` fallback) as authoritative transitions arrive.
+- **Pin reconciliation:** `PUT /channels/{id}/pins/{msg}`, bounded by `DISCORD_PIN_CAP` (50),
+  idempotent (a pinned card is never re-pinned), and a failed pin is never recorded as pinned.
+- **Room hygiene:** `MessageHygiene` plans (pure) then prunes stale messages with batched
+  (≤100) bulk deletes, routing >14-day-old messages to single deletes; **dry-run by default**.
+- **Access governance:** `TierGovernor` diffs live `@everyone` overwrites against a declared
+  least-privilege spec. Reconcile is **tighten-only** — it can add bits to `deny` and remove them
+  from `allow`, but never grants a permission the live overwrite did not already hold.
+- **Self-healing transport:** per-destination `CircuitBreaker` (closed/open/half-open, injectable
+  clock) fast-fails instead of hammering a dead endpoint; 429 always honours `retry-after` first,
+  otherwise exponential backoff with full jitter; `403/404` falls through to the bot sender.
+- **DLQ control:** `DLQAdmin` inspects (webhook tokens redacted), replays, and purges with
+  dry-run + `confirm=True` gating, writing an audit line for every action.
+
+### 3. Wiring (minimal blast radius)
+`DiscordMirror._deliver()` / `retry_dead_letters()` now delegate to `DiscordTransport`;
+`enqueue()` service-filters; `transport_stats()` exposes breaker/filter/DLQ telemetry.
+`DeadLetterStore` gained public `rows()`, `stats()`, `purge()` for the admin surface.
+Backwards compatible — the pre-existing mirror tests pass unchanged.
+
+### 4. Verification (exact numbers)
+- **New tests: 112** — `test_discord_events.py` (29), `test_discord_transport.py` (19),
+  `test_discord_ops.py` (23), `test_discord_guard.py` (41) — covering idempotency,
+  dead-webhook→bot fallback, 429/5xx backoff, circuit-breaker open/half-open, service filtering,
+  pin reconciliation, and DLQ replay. Combined run: **112 passed, exit 0**.
+- **Full suite: 7,559 tests.** Ran to completion in batches: root batches A+B, `tests/lanes`
+  (exit 0, 100%), `tests/quartermaster` — **3 failures, all pre-existing and reproducible on
+  pristine HEAD with my change stashed** (proven via `git stash`):
+  1. `test_rough_seas.py::test_rough_seas_endpoints_enforce_auth_and_toggle` (import-time API key)
+  2. `test_whale_e2e_execution.py::test_whale_call_places_orders_on_both_wallets` (PARTNER orders)
+  3. `test_whale_e2e_execution.py::test_primary_plan_failure_still_fires_partner` (PARTNER fallback)
+- **`ruff check` on every touched file → All checks passed.**
+- **Live (read-only):** `python scripts/discord_ops.py audit` → structure `ok: true` (29/29
+  budget, 0 orphans/misnamed/unknown), tier drift 11 (tighten-only), DLQ 0 rows.
+  `python scripts/discord_ops.py dlq` → `total: 0`.
+
+### Assumptions flagged (not observable in unit tests)
+- Guild `1579198784179536097`, bot `1579253792442945658`, and the live channel/permission state
+  are only observable against the real API; unit tests inject fakes for all HTTP.
+- The 11 tier drifts are **reported, not applied** — `--confirm` is required and the operator
+  should review the diff first (a reconcile tightens `@everyone`, which can hide a room).
+- `engine:8000/health` was not re-checked this pass; the Discord path is independent of it.
+
+---
+
+

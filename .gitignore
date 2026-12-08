@@ -98,6 +98,19 @@ data/purge*.out
 data/gap.*
 data/backfill.*
 
+# Local pytest / verification dumps (throwaway; never committed)
+data/pytest*.txt
+data/pytest*.err
+data/co.txt
+data/batch_*.txt
+data/planes.txt
+data/prest.txt
+data/prs*.txt
+data/psus.txt
+data/pw*.txt
+data/pa.txt
+data/pb*.txt
+
 # Ad-hoc root audit scripts (throwaway probes; never part of the package)
 /_*.py
 

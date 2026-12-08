@@ -23,6 +23,9 @@ import time
 from pathlib import Path
 from typing import Any
 
+from btc_edge.discord_events import is_service_event
+from btc_edge.discord_transport import DiscordTransport
+
 logger = logging.getLogger(__name__)
 
 # Embed accent colors (Discord int form).
@@ -258,6 +261,42 @@ class DeadLetterStore:
     def count(self) -> int:
         return int(self._conn.execute("SELECT COUNT(*) FROM dead_letter").fetchone()[0])
 
+    def rows(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Full rows (incl. ``reason``) for inspection / admin tooling."""
+        cols = ("id", "tg_chat_id", "tg_message_id", "key", "url", "text", "reason", "attempts")
+        cur = self._conn.execute(
+            "SELECT id, tg_chat_id, tg_message_id, key, url, text, reason, attempts"
+            " FROM dead_letter ORDER BY ts LIMIT ?",
+            (int(limit),),
+        )
+        return [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
+
+    def stats(self) -> dict[str, Any]:
+        """Totals + per-reason breakdown (telemetry without dumping message bodies)."""
+        by_reason = {
+            str(r[0] or "unknown"): int(r[1])
+            for r in self._conn.execute(
+                "SELECT reason, COUNT(*) FROM dead_letter GROUP BY reason ORDER BY 2 DESC"
+            )
+        }
+        max_att = self._conn.execute(
+            "SELECT COALESCE(MAX(attempts), 0) FROM dead_letter"
+        ).fetchone()[0]
+        return {"total": self.count(), "by_reason": by_reason, "max_attempts": int(max_att)}
+
+    def purge(self, *, ids: list[int] | None = None) -> int:
+        """Delete rows by id (``ids=None`` clears the queue). Returns rows removed."""
+        cur = self._conn.cursor()
+        if ids is None:
+            cur.execute("DELETE FROM dead_letter")
+        elif not ids:
+            return 0
+        else:
+            marks = ",".join("?" for _ in ids)
+            cur.execute(f"DELETE FROM dead_letter WHERE id IN ({marks})", tuple(ids))
+        self._conn.commit()
+        return int(cur.rowcount or 0)
+
     def close(self) -> None:
         self._conn.close()
 
@@ -354,6 +393,8 @@ class DiscordMirror:
         dlq: DeadLetterStore | None = None,
         bot_send: Any = None,
         channels: dict[str, str] | None = None,
+        transport: DiscordTransport | None = None,
+        filter_service: bool = True,
     ) -> None:
         self._webhooks = webhooks or WebhookResolver()
         self._store = store or MirroredMessageStore()
@@ -362,6 +403,11 @@ class DiscordMirror:
         self._bot_send = bot_send or _post_bot
         self._channels = channels if channels is not None else load_channel_map()
         self._dlq = dlq or DeadLetterStore()
+        #: Self-healing egress: circuit breaker + 429 backoff + webhook->bot fallback.
+        self._transport = transport or DiscordTransport(send=self._send, bot_send=self._bot_send)
+        #: Telegram service/banner noise is dropped before it can reach Discord.
+        self._filter_service = bool(filter_service)
+        self._service_skipped = 0
         self._queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=queue_size)
         self._worker_task: asyncio.Task | None = None
         self._sweep_task: asyncio.Task | None = None
@@ -424,7 +470,14 @@ class DiscordMirror:
         image_bytes: bytes | None = None,
         image_path: str | None = None,
     ) -> bool:
-        """Non-blocking enqueue; returns False when skipped/undeliverable."""
+        """Non-blocking enqueue; returns False when skipped/undeliverable.
+
+        Telegram service/banner events are dropped here (default ON) so they can
+        never be ingested or mirrored, whatever the caller does.
+        """
+        if self._filter_service and is_service_event(text):
+            self._service_skipped += 1
+            return False
         key = self.route(tg_chat_id)
         if image_bytes is None and image_path and UPLOAD_MEDIA:
             image_bytes = self._read_media(image_path)
@@ -486,62 +539,53 @@ class DiscordMirror:
                 self._queue.task_done()
 
     async def _deliver(self, item: dict[str, Any]) -> None:
+        """Deliver one queue item via the hardened transport (breaker + backoff + fallback)."""
         url = str(item.get("url") or "")
-        orig_url = url
         ch_id = str(item.get("channel_id") or "")
-        await self._wait_if_limited(url or ch_id)
-        for _attempt in range(2):
-            if url:
-                status, headers, body = await self._send(url, item["data"], item["files"])
-            else:
-                status, headers, body = await self._bot_send(ch_id, item["data"], item["files"])
-            self._update_bucket(url or ch_id, headers)
-            if status in (200, 204):
-                self._store.record(
-                    item["tg_chat_id"], item["tg_message_id"],
-                    discord_message_id=self._discord_id(body),
-                )
-                return
-            if status == 429:
-                retry_after = float(headers.get("retry-after") or 1.0) + 0.25
-                logger.warning("discord_mirror 429 on %s, sleep %.2fs", item["key"], retry_after)
-                await asyncio.sleep(retry_after)
-                continue
-            if status in (403, 404) and url and ch_id and BOT_TOKEN:
-                # Dead/unauthorised webhook -> retry once straight through the bot.
-                logger.warning("discord_mirror: webhook HTTP %s on %s -> bot fallback to %s",
-                               status, item.get("key"), ch_id)
-                url = ""
-                continue
-            logger.warning("discord_mirror rejected HTTP %s: %s", status, str(body)[:160])
-            self._dlq.add(tg_chat_id=item.get("tg_chat_id"), tg_message_id=item.get("tg_message_id"),
-                          key=item.get("key", ""), url=orig_url, text=item.get("text", ""),
-                          reason=f"http_{status}")
+        result = await self._transport.send(
+            data=item["data"], files=item["files"], url=url, channel_id=ch_id,
+            key=item.get("key", ""),
+        )
+        if result.ok:
+            self._store.record(
+                item["tg_chat_id"], item["tg_message_id"],
+                discord_message_id=result.message_id,
+            )
+            if result.used_bot_fallback:
+                logger.info("discord_mirror: %s delivered via bot fallback", item.get("key"))
             return
+        self._dlq.add(
+            tg_chat_id=item.get("tg_chat_id"), tg_message_id=item.get("tg_message_id"),
+            key=item.get("key", ""), url=url, text=item.get("text", ""),
+            reason=result.reason or f"http_{result.status}",
+        )
+        logger.warning("discord_mirror: dead-lettered %s (%s)", item.get("key"), result.reason)
 
     async def retry_dead_letters(self, limit: int = 50) -> int:
-        """Re-enqueue pending dead-letter rows (call periodically, e.g. every 60s)."""
+        """Drain pending dead-letter rows through the transport (safe to call on a timer)."""
         sent = 0
         for row in self._dlq.pending(limit):
             row_id, chat_id, msg_id, key, url, text, _attempts = row
             data, files = self.build_payload(text, key=key)
-            try:
-                status, headers, body = await self._send(url, data, files)
-            except Exception:  # noqa: BLE001 - keep the row, retry next sweep
-                self._dlq.mark_attempt(row_id, ok=False)
-                continue
-            if status in (200, 204):
-                self._store.record(chat_id, msg_id, discord_message_id=self._discord_id(body))
+            result = await self._transport.send(data=data, files=files, url=url, key=key)
+            if result.ok:
+                self._store.record(chat_id, msg_id, discord_message_id=result.message_id)
                 self._dlq.mark_attempt(row_id, ok=True)
                 sent += 1
-            elif status == 429:
-                await asyncio.sleep(float(headers.get("retry-after") or 1.0) + 0.25)
-                self._dlq.mark_attempt(row_id, ok=False)
             else:
                 self._dlq.mark_attempt(row_id, ok=False)
         if sent:
             logger.info("discord_mirror: drained %d dead-letter message(s)", sent)
         return sent
+
+    def transport_stats(self) -> dict[str, Any]:
+        """Breaker + service-filter telemetry for the cockpit health card."""
+        return {
+            "breaker": self._transport.breaker.snapshot(),
+            "service_skipped": self._service_skipped,
+            "dlq_pending": self._dlq.count(),
+            "queue_depth": self._queue.qsize(),
+        }
 
     @staticmethod
     def _discord_id(body: str) -> str:
