@@ -52,6 +52,14 @@ Start-Process -FilePath ".\.venv\Scripts\pythonw.exe" `
 Get-Content data\engine.lock.json
 ```
 
+> **Important — the launcher env must not carry a stale `PEARL_PUSH_SECRET`.**
+> `load_dotenv()` never overrides an env var that already exists, so a bogus value
+> (e.g. `PEARL_PUSH_SECRET=x`) silently makes **every relay push 401** and the
+> dashboard candle chart falls back to "DEMO DATA — NOT LIVE" while the engine
+> itself looks healthy. If you start the engine from a shell that has that var set,
+> clear it (`Remove-Item Env:\PEARL_PUSH_SECRET`) or set the real value from `.env`
+> first. The publisher now logs `N consecutive pushes … failed` to make this loud.
+
 ## The two buttons (what each does)
 
 - **▶ RESUME** — clears the emergency halt and lets the bot trade again.

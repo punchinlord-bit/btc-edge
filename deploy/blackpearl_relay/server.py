@@ -27,6 +27,7 @@ from collections import deque
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -94,25 +95,31 @@ def validate_init_data(init_data: str) -> bool:
     """Validate Telegram ``WebApp.initData`` per the WebAppData HMAC spec."""
     if not init_data or not TELEGRAM_BOT_TOKEN:
         return False
-    params: dict[str, str] = {}
+    raw: dict[str, str] = {}
     for pair in init_data.split("&"):
         if "=" in pair:
             k, _, v = pair.partition("=")
-            params[k] = v
-    received_hash = params.pop("hash", None)
+            raw[k] = v
+    received_hash = raw.pop("hash", None)
     if not received_hash:
         return False
     try:
-        auth_date = int(params.get("auth_date", "0"))
+        auth_date = int(raw.get("auth_date", "0"))
     except ValueError:
         auth_date = 0
     # Reject data older than 48h so a stale/copied initData can't be replayed.
     if auth_date and abs(int(time.time()) - auth_date) > 48 * 3600:
         return False
-    check_string = "\n".join(f"{k}={params[k]}" for k in sorted(params))
     secret_key = _hmac_sha256(b"WebAppData", TELEGRAM_BOT_TOKEN.encode())
-    expected = _hmac_sha256(secret_key, check_string.encode()).hex()
-    return hmac.compare_digest(expected, received_hash)
+    # Telegram's official data-check-string is built from the URL-DECODED values, but
+    # some clients send the values still percent-encoded. Accept BOTH so a real
+    # WebApp.initData (encoded values) and a hand-built one (raw values) both verify.
+    for values in ({k: unquote(v) for k, v in raw.items()}, raw):
+        check_string = "\n".join(f"{k}={values[k]}" for k in sorted(values))
+        expected = _hmac_sha256(secret_key, check_string.encode()).hex()
+        if hmac.compare_digest(expected, received_hash):
+            return True
+    return False
 
 
 def _authorized(request: Request) -> bool:
@@ -227,7 +234,7 @@ async def api_snapshot(request: Request) -> JSONResponse:
     return JSONResponse(_latest.get("glance") or _latest)
 
 
-def _reconstruct_telemetry(payload: dict[str, Any]) -> dict[str, Any]:
+def _reconstruct_telemetry(payload: dict[str, Any], *, include_account: bool = False) -> dict[str, Any]:
     """Reconstruct the ``/api/btc-15m/telemetry`` shape from the pushed snapshot.
 
     The dashboard (app.js + dataAdapter.js) and the rocket widget both read this
@@ -295,6 +302,14 @@ def _reconstruct_telemetry(payload: dict[str, Any]) -> dict[str, Any]:
         "bets": bets,
         "lastSettledBet": last_settled if isinstance(last_settled, dict) and last_settled.get("venue") == "kalshi" else None,
     }
+    if not include_account:
+        # The live MARKET feed (price / strike / window / P(up) / swarm) is public so
+        # the dashboard's candles + radar work without a login, but the ACCOUNT data
+        # (balance, wins/losses, PnL, equity, open bets) is redacted for an
+        # unauthenticated caller — it is served only to initData/token holders.
+        venue["stats"] = {}
+        venue["bets"] = []
+        venue["lastSettledBet"] = None
     return {
         "venues": {"kalshi": venue, "polymarket": {}},
         "priceHistory": [{"t": float(ts), "p": float(p)} for ts, p in history[-900:]],
@@ -376,19 +391,22 @@ def _signal_strength(snap: dict[str, Any], signal: dict[str, Any]) -> dict[str, 
     return sig
 
 
-@app.get("/api/candles", dependencies=[Depends(_require_auth)])
+@app.get("/api/candles")
 async def api_candles() -> JSONResponse:
+    """Public OHLC + forecast cone — the dashboard's candlestick feed (no account data)."""
     return JSONResponse(_latest.get("candles") or {"candles": [], "forecast_fan": None})
 
 
-@app.get("/api/market-summary", dependencies=[Depends(_require_auth)])
+@app.get("/api/market-summary")
 async def api_market_summary() -> JSONResponse:
+    """Public rolling market summary (price/high/low/volume) — no account data."""
     return JSONResponse(_latest.get("summary") or {})
 
 
-@app.get("/api/btc-15m/telemetry", dependencies=[Depends(_require_auth)])
-async def api_telemetry() -> JSONResponse:
-    return JSONResponse(_reconstruct_telemetry(_latest))
+@app.get("/api/btc-15m/telemetry")
+async def api_telemetry(request: Request) -> JSONResponse:
+    """Public market telemetry; account fields (balance/PnL/bets) redacted unless authenticated."""
+    return JSONResponse(_reconstruct_telemetry(_latest, include_account=_authorized(request)))
 
 
 @app.get("/api/shark/personalities", dependencies=[Depends(_require_auth)])
@@ -425,7 +443,7 @@ def _telemetry_frame() -> dict[str, Any]:
     sends ``strike: null`` so a prior-window strike can never bleed into a new one.
     ``server_time_ms`` lets the radar align its countdown to the engine clock.
     """
-    tele = _reconstruct_telemetry(_latest)
+    tele = _reconstruct_telemetry(_latest, include_account=True)
     kalshi = (tele.get("venues") or {}).get("kalshi") or {}
     now = time.time()
     age_ms = int(max(0.0, now - _last_push_at) * 1000) if _last_push_at else -1

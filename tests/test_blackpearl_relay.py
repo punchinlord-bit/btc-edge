@@ -429,30 +429,36 @@ def test_publisher_marks_pending_when_market_missing():
     assert p["market_ticker"] is None
 
 
-#: Every relay read endpoint that exposes market data (must not answer unauthenticated).
-_READ_ENDPOINTS = (
-    "/api/candles",
-    "/api/market-summary",
-    "/api/btc-15m/telemetry",
-    "/api/shark/personalities",
-    "/api/status",
-)
+#: Public market-data feeds the dashboard needs without a login (no account data).
+_PUBLIC_ENDPOINTS = ("/api/candles", "/api/market-summary", "/api/btc-15m/telemetry")
+#: Endpoints that expose ACCOUNT data and must reject an unauthenticated caller.
+_GATED_ENDPOINTS = ("/api/shark/personalities", "/api/status")
 
 
-def test_read_endpoints_reject_unauthorized(monkeypatch):
-    """Each read endpoint 401s with no credential / a bad credential (data is not public)."""
+def test_public_market_endpoints_answer_without_auth(monkeypatch):
+    """Candles/summary/telemetry are public market data (the dashboard's candlestick feed)."""
     from fastapi.testclient import TestClient
 
     mod = _load_server(monkeypatch)
     client = TestClient(mod.app)
-    for path in _READ_ENDPOINTS:
+    for path in _PUBLIC_ENDPOINTS:
+        assert client.get(path).status_code == 200, path
+
+
+def test_gated_endpoints_reject_unauthorized(monkeypatch):
+    """Account-bearing endpoints 401 with no credential / a bad credential."""
+    from fastapi.testclient import TestClient
+
+    mod = _load_server(monkeypatch)
+    client = TestClient(mod.app)
+    for path in _GATED_ENDPOINTS:
         assert client.get(path).status_code == 401, path
         assert client.get(f"{path}?initData=bad").status_code == 401, path
         assert client.get(f"{path}?token=wrong").status_code == 401, path
 
 
-def test_read_endpoints_allow_authorized(monkeypatch):
-    """The same endpoints return 200 for the dev bypass token or a valid initData."""
+def test_gated_endpoints_allow_authorized(monkeypatch):
+    """The gated endpoints return 200 for the dev bypass token or a valid initData."""
     from urllib.parse import quote
 
     from fastapi.testclient import TestClient
@@ -460,9 +466,42 @@ def test_read_endpoints_allow_authorized(monkeypatch):
     mod = _load_server(monkeypatch)
     client = TestClient(mod.app)
     init = _make_init_data("12345:TESTTOKEN")
-    for path in _READ_ENDPOINTS:
+    for path in _GATED_ENDPOINTS:
         assert client.get(f"{path}?token=dev-token").status_code == 200, path
         assert client.get(f"{path}?initData={quote(init, safe='')}").status_code == 200, path
+
+
+def test_public_telemetry_redacts_account(monkeypatch):
+    """Public telemetry keeps market fields but zeroes balance/PnL/bets for an anon caller."""
+    from urllib.parse import quote
+
+    from fastapi.testclient import TestClient
+
+    mod = _load_server(monkeypatch)
+    client = TestClient(mod.app)
+    _push(mod, client, snapshot={
+        "open_strike": 97000.0, "btc_price": 97050.0,
+        "wallet_balances": {"kalshi": 1234.56},
+        "venue_stats": {"kalshi": {"wins": 5, "losses": 2, "pnl_usd": 77.0, "equity_usd": 1300.0}},
+    })
+    anon = client.get("/api/btc-15m/telemetry").json()["venues"]["kalshi"]
+    assert anon["price"] == 97050.0 and anon["stats"] == {} and anon["bets"] == []
+    init = _make_init_data("12345:TESTTOKEN")
+    auth = client.get(f"/api/btc-15m/telemetry?initData={quote(init, safe='')}").json()["venues"]["kalshi"]
+    assert auth["stats"]["balanceUsd"] == 1234.56 and auth["stats"]["wins"] == 5
+
+
+def test_validate_init_data_accepts_urlencoded(monkeypatch):
+    """A real WebApp.initData (percent-encoded values) must verify, not only a raw one."""
+    from urllib.parse import quote
+
+    mod = _load_server(monkeypatch)
+    params = {"query_id": "AAH", "user": '{"id":1,"first_name":"A B"}', "auth_date": str(int(time.time()))}
+    check = "\n".join(f"{k}={params[k]}" for k in sorted(params))
+    secret = hmac.new(b"WebAppData", "12345:TESTTOKEN".encode(), hashlib.sha256).digest()
+    params["hash"] = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+    encoded = "&".join(f"{k}={quote(v, safe='')}" for k, v in params.items())
+    assert mod.validate_init_data(encoded) is True
 
 
 def test_healthz_stays_open(monkeypatch):

@@ -286,11 +286,26 @@ async def publish_once(url: str, secret: str) -> bool:
 
 
 async def _publish_loop(url: str, secret: str, interval: float) -> None:
+    consecutive_failures = 0
     while True:
         try:
-            await publish_once(url, secret)
+            ok = await publish_once(url, secret)
         except Exception as exc:  # noqa: BLE001 - the loop must never die
+            ok = False
             logger.warning("state publish loop error: %s", exc)
+        if ok:
+            consecutive_failures = 0
+        else:
+            consecutive_failures += 1
+            # A silently-broken relay feed (wrong PEARL_PUSH_SECRET / network / DNS)
+            # used to fail at DEBUG only, so the dashboard went stale with no trace.
+            # Surface it loudly once it is clearly not a one-off blip.
+            if consecutive_failures in (5, 15) or consecutive_failures % 60 == 0:
+                logger.warning(
+                    "state publisher: %d consecutive pushes to %s failed "
+                    "(check PEARL_PUSH_SECRET / network)",
+                    consecutive_failures, url,
+                )
         await asyncio.sleep(interval)
 
 
