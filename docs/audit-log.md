@@ -820,6 +820,39 @@ Live routing keys `TG_MIRROR_*_CHAT_ID` are **absent** from `.env` -> must be se
   **skipping missing or >`MIGRATE_MEDIA_MAX_BYTES` (default 10 MiB) files with an explicit
   log line** instead of aborting.
 
+
+# Telegram -> Discord gap pass: real pins + media uploads — 2026-12-08
+
+Idempotent follow-up on top of `f9e3f2f` (`DISCORD_ENABLE_REAL_PINS=1` + `MIGRATE_UPLOAD_MEDIA=1`).
+Only gaps were applied — the 2,062 posted messages were NOT re-sent (`posted: 0` in the summary).
+
+### Media — 352 uploaded / 0 skipped
+- `replay_discord` is now a two-pass loop: rows already posted get a GAP pass driven by new
+  ledger flags (`media_applied`, `pinned_applied`).
+- **Bug found & fixed:** the original 2,062 posts used `wait=false`, so Discord returned a
+  bodyless 204 and NO message id was captured (`dest_discord_msg_id='1'`). `_post_webhook`
+  now requests `?wait=true`, and the multipart part was renamed **`files[0]`** (the legacy
+  `file` part next to an `attachments` array is a `400 Bad Request`).
+- Because the original messages have no stored ids, media were delivered as **addendum**
+  messages (a `PATCH /webhooks/.../messages/{id}` is used whenever a real snowflake exists).
+- Result: `media_ok: 352`, `media_skipped_size: 0`, `media_skipped_missing: 0`.
+
+### Pins — 0 succeeded / 5 fell back to the `📌` tag
+- Root cause for the existing posts: no message id was stored (see above) and the bot is
+  `403` on `/guilds/{id}`, so it cannot list channel messages to recover them —
+  `PUT /channels/{id}/pins/{msg}` returns `400 Unknown Message`.
+- The gated `discord_pin()` helper works; posts made after this change carry real ids. The
+  `📌` embed tag stays the fallback until the bot is granted **Manage Messages**.
+
+### Verification
+- `--mode count` → `{total: 2062, discord_posted: 2062, remaining: 0}`;
+  `data/discord_deadletter.db` → **0 rows** (0 pending / 0 retried / 0 failed).
+- Engine: one logical instance holding `data/engine.lock`; `/healthz` `ok:true, age_sec≈1.7`;
+  `AutonomousDeskAgent` mirror active for `-1004487238478` (0 new DLQ rows).
+- `pytest` → **23 passed**; `ruff` clean. Committed scripts/tests/`.gitignore` only.
+
+---
+
 ### Step 4 — verification
 - `ruff` clean; `pytest tests/test_discord_mirror_dlq.py tests/test_discord.py
   tests/test_telegram_migration.py` → **22 passed**; engine restarted (single instance,

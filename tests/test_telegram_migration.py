@@ -106,5 +106,5 @@ def test_encode_multipart_shape():
     m = _load()
     body, ctype = m._encode_multipart({"content": "hi"}, b"RAW", "x.jpg")
     assert ctype.startswith("multipart/form-data; boundary=")
-    assert b'name="payload_json"' in body and b'name="file"; filename="x.jpg"' in body
+    assert b'name="payload_json"' in body and b'name="files[0]"; filename="x.jpg"' in body
     assert body.endswith(b"--\r\n") and b"RAW" in body

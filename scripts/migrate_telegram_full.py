@@ -97,6 +97,8 @@ class MigrationStore:
                 body_hash          TEXT,
                 body               TEXT,
                 pinned             INTEGER DEFAULT 0,
+                pinned_applied     INTEGER DEFAULT 0,
+                media_applied      INTEGER DEFAULT 0,
                 PRIMARY KEY (source_chat_id, source_msg_id)
             );
             CREATE TABLE IF NOT EXISTS pinned (
@@ -114,6 +116,10 @@ class MigrationStore:
             self.conn.execute("ALTER TABLE messages ADD COLUMN body TEXT")
         if "pinned" not in have:
             self.conn.execute("ALTER TABLE messages ADD COLUMN pinned INTEGER DEFAULT 0")
+        if "pinned_applied" not in have:
+            self.conn.execute("ALTER TABLE messages ADD COLUMN pinned_applied INTEGER DEFAULT 0")
+        if "media_applied" not in have:
+            self.conn.execute("ALTER TABLE messages ADD COLUMN media_applied INTEGER DEFAULT 0")
         self.conn.commit()
 
     def upsert_topic(self, source_thread_id: int, **cols: Any) -> None:
@@ -188,7 +194,7 @@ def write_topic_map(store: MigrationStore) -> dict[str, Any]:
 def load_discord_map() -> dict[str, str]:
     if DISCORD_MAP_PATH.exists():
         try:
-            return json.loads(DISCORD_MAP_PATH.read_text(encoding="utf-8"))
+            return json.loads(DISCORD_MAP_PATH.read_text(encoding="utf-8-sig"))
         except Exception as exc:  # noqa: BLE001
             log(f"discord map read failed: {exc}")
     return {}
@@ -620,17 +626,22 @@ def _encode_multipart(payload: dict[str, Any], file_bytes: bytes, filename: str)
     boundary = "----blackpearl" + uuid.uuid4().hex
     head = (f'--{boundary}\r\nContent-Disposition: form-data; name="payload_json"\r\n\r\n'
             .encode() + json.dumps(payload, ensure_ascii=False).encode())
-    mid = (f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+    mid = (f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="files[0]"; filename="{filename}"\r\n'
            f"Content-Type: application/octet-stream\r\n\r\n").encode() + file_bytes
     tail = f"\r\n--{boundary}--\r\n".encode()
     return head + mid + tail, f"multipart/form-data; boundary={boundary}"
 
 
 def _post_webhook(url: str, payload: dict[str, Any],
-                  files: tuple[bytes, str] | None = None, *, retries: int = 5) -> dict[str, Any] | None:
+                  files: tuple[bytes, str] | None = None, *, wait: bool = True,
+                  retries: int = 5) -> dict[str, Any] | None:
     import urllib.error
     import urllib.request
 
+    # ``?wait=true`` makes Discord return the created message object (with its id) instead
+    # of a bodyless 204 — required so pins/media can target the message later.
+    if wait:
+        url = url + ("&" if "?" in url else "?") + "wait=true"
     if files:
         body, ctype = _encode_multipart(payload, files[0], files[1])
     else:
@@ -658,7 +669,57 @@ def _post_webhook(url: str, payload: dict[str, Any],
     return None
 
 
+def _patch_webhook(url: str, message_id: str, payload: dict[str, Any],
+                   files: tuple[bytes, str] | None = None, *, retries: int = 3) -> dict[str, Any] | None:
+    """Edit an existing webhook message (used to attach media to an already-posted call)."""
+    import urllib.error
+    import urllib.request
+
+    if files:
+        body, ctype = _encode_multipart(payload, files[0], files[1])
+    else:
+        body, ctype = json.dumps(payload).encode(), "application/json"
+    req = urllib.request.Request(f"{url}/messages/{message_id}", data=body,
+                                 headers={"Content-Type": ctype, "User-Agent": DISCORD_UA}, method="PATCH")
+    for i in range(retries):
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:  # noqa: S310
+                return json.loads(resp.read().decode("utf-8", "replace") or "{}")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429:
+                try:
+                    ra = float(json.loads(exc.read().decode("utf-8", "replace")).get("retry_after") or 1.0)
+                except Exception:  # noqa: BLE001
+                    ra = 1.0
+                time.sleep(ra + 0.3)
+                continue
+            log(f"discord patch HTTP {exc.code} (msg {message_id})")
+            time.sleep(1.5 * (i + 1))
+        except Exception as exc:  # noqa: BLE001
+            log(f"discord patch error: {exc}")
+            time.sleep(1.5 * (i + 1))
+    return None
+
+
 _MEDIA_RE = _re.compile(r"\[media:\s*(.+?)\]")
+
+
+def _media_status(body: str) -> str:
+    """Classify a media marker WITHOUT uploading: ok | missing | size | none | off."""
+    if not UPLOAD_MEDIA or _MEDIA_DIR is None:
+        return "off"
+    m = _MEDIA_RE.search(body or "")
+    if not m:
+        return "none"
+    path = _MEDIA_DIR / m.group(1).strip()
+    try:
+        if not path.exists():
+            return "missing"
+        if path.stat().st_size > MAX_MEDIA_BYTES:
+            return "size"
+        return "ok"
+    except Exception:  # noqa: BLE001
+        return "missing"
 
 
 def _load_media(body: str) -> tuple[bytes, str] | None:
@@ -716,7 +777,7 @@ def _load_channel_map() -> dict[str, str]:
     p = REPO / "data" / "discord_channel_map.json"
     if p.exists():
         try:
-            return {str(k): str(v) for k, v in json.loads(p.read_text(encoding="utf-8")).items()}
+            return {str(k): str(v) for k, v in json.loads(p.read_text(encoding="utf-8-sig")).items()}
         except Exception as exc:  # noqa: BLE001
             log(f"channel map read failed: {exc}")
     return {}
@@ -724,32 +785,92 @@ def _load_channel_map() -> dict[str, str]:
 
 def replay_discord(store: MigrationStore, source_chat_id: int, *, dry: bool = False,
                    limit: int = 0) -> dict[str, Any]:
-    """Replay the ledger into Discord by message KIND — idempotent, 429-safe."""
+    """Replay the ledger into Discord by KIND — idempotent, 429-safe.
+
+    One loop, two passes:
+      * rows with no ``dest_discord_msg_id`` -> POST the message (media attached inline)
+      * rows already posted                  -> GAP pass: apply a missing real pin
+        (``pinned_applied``) and/or attach missing media (``media_applied``)
+    """
     dmap = load_discord_map()
     channel_map = _load_channel_map()
     pin_counts: dict[str, int] = {}
     rows = store.message_rows(source_chat_id)
     if limit:
         rows = rows[:limit]
-    posted = 0
-    per_channel: dict[str, int] = {}
+    stats: dict[str, Any] = {
+        "posted": 0, "skipped": 0, "pins_ok": 0, "pins_fallback": 0,
+        "media_ok": 0, "media_skipped_size": 0, "media_skipped_missing": 0, "per_channel": {},
+    }
     for r in rows:
-        if r["dest_discord_msg_id"]:
-            continue
         kind = r["kind"] or "other"
         key = dmap.get(str(r["source_thread_id"])) or KIND_ROUTE.get(kind) or "live_calls"
         url = os.getenv(f"DISCORD_WEBHOOK_{key.upper()}", "").strip()
         if not url:
             continue
+        ch_id = channel_map.get(key, "")
+
+        # ---------- GAP PASS: already posted -> apply pins / media only ----------
+        if r["dest_discord_msg_id"]:
+            msg_id = str(r["dest_discord_msg_id"])
+            real_id = msg_id.isdigit() and len(msg_id) >= 15   # a Discord snowflake
+            if REAL_PINS and r["pinned"] and not r["pinned_applied"] and ch_id:
+                if real_id and pin_counts.get(ch_id, 0) < PIN_CAP and discord_pin(ch_id, msg_id):
+                    stats["pins_ok"] += 1
+                    pin_counts[ch_id] = pin_counts.get(ch_id, 0) + 1
+                else:
+                    stats["pins_fallback"] += 1
+                    log(f"pin fallback for {r['source_msg_id']} on {key} "
+                        f"({'no message id' if not real_id else 'cap/403'}); keeping the tag")
+                store.conn.execute(
+                    "UPDATE messages SET pinned_applied=1 WHERE source_chat_id=? AND source_msg_id=?",
+                    (source_chat_id, r["source_msg_id"]))
+                store.conn.commit()
+            if UPLOAD_MEDIA and not r["media_applied"] and _MEDIA_RE.search(r["body"] or ""):
+                state = _media_status(r["body"])
+                if state == "ok":
+                    media = _load_media(r["body"])
+                    res = None
+                    if media:
+                        if real_id:
+                            res = _patch_webhook(
+                                url, msg_id, {"attachments": [{"id": 0, "filename": media[1]}]}, media)
+                        else:
+                            # The original post has no stored id -> deliver the media as an
+                            # ADDENDUM message (new content, not a duplicate of the 2,062).
+                            res = _post_webhook(url, {"embeds": [{
+                                "title": f"\U0001f5bc\ufe0f media \u00b7 msg {r['source_msg_id']}",
+                                "color": 0x8B93A0,
+                                "image": {"url": "attachment://" + media[1]},
+                            }], "attachments": [{"id": 0, "filename": media[1]}]}, media)
+                    if res is not None:
+                        stats["media_ok"] += 1
+                        store.conn.execute(
+                            "UPDATE messages SET media_applied=1 WHERE source_chat_id=? AND source_msg_id=?",
+                            (source_chat_id, r["source_msg_id"]))
+                        store.conn.commit()
+                    time.sleep(1.1)
+                elif state in ("size", "missing"):
+                    stats["media_skipped_size" if state == "size" else "media_skipped_missing"] += 1
+                    store.conn.execute(
+                        "UPDATE messages SET media_applied=1 WHERE source_chat_id=? AND source_msg_id=?",
+                        (source_chat_id, r["source_msg_id"]))
+                    store.conn.commit()
+            else:
+                stats["skipped"] += 1
+            continue
+
+        # ---------- POST PASS: brand-new message ----------
         color = {"pick": 0x29D1B1, "wager": 0xE3B95F, "admin": 0xC8A568}.get(kind, 0x8B93A0)
         chunks = _split_chunks(r["body"] or "")
         if dry:
-            posted += 1
-            per_channel[key] = per_channel.get(key, 0) + 1
+            stats["posted"] += 1
+            stats["per_channel"][key] = stats["per_channel"].get(key, 0) + 1
             continue
         ok = True
         first = True
         disc_id = ""
+        media_applied = 0
         for ci, chunk in enumerate(chunks):
             pin_mark = "\U0001f4cc " if (first and r["pinned"]) else ""
             part = f" ({ci + 1}/{len(chunks)})" if len(chunks) > 1 else ""
@@ -767,6 +888,7 @@ def replay_discord(store: MigrationStore, source_chat_id: int, *, dry: bool = Fa
                     payload["attachments"] = [{"id": 0, "filename": media[1]}]
                     payload["embeds"][0]["image"] = {"url": "attachment://" + media[1]}
                     files = media
+                    media_applied = 1
             body = _post_webhook(url, payload, files)
             if body is None:
                 ok = False
@@ -777,23 +899,25 @@ def replay_discord(store: MigrationStore, source_chat_id: int, *, dry: bool = Fa
             time.sleep(1.1)
         if ok:
             store.conn.execute(
-                "UPDATE messages SET dest_discord_msg_id=? WHERE source_chat_id=? AND source_msg_id=?",
-                (disc_id or "1", source_chat_id, r["source_msg_id"]),
+                "UPDATE messages SET dest_discord_msg_id=?, media_applied=? "
+                "WHERE source_chat_id=? AND source_msg_id=?",
+                (disc_id or "1", media_applied, source_chat_id, r["source_msg_id"]),
             )
             store.conn.commit()
-            posted += 1
-            per_channel[key] = per_channel.get(key, 0) + 1
-            # Optional real re-pin via the bot (50-per-channel cap; 📌 tag is the fallback).
-            if r["pinned"] and disc_id and REAL_PINS:
-                ch_id = channel_map.get(key, "")
-                if ch_id:
-                    if pin_counts.get(ch_id, 0) < PIN_CAP:
-                        if discord_pin(ch_id, disc_id):
-                            pin_counts[ch_id] = pin_counts.get(ch_id, 0) + 1
-                    else:
-                        log(f"pin cap ({PIN_CAP}) reached on channel {ch_id}; not pinning {disc_id}")
-    log(f"discord replay: {posted} posted  per_channel={per_channel}")
-    return {"posted": posted, "per_channel": per_channel}
+            stats["posted"] += 1
+            stats["per_channel"][key] = stats["per_channel"].get(key, 0) + 1
+            if r["pinned"] and disc_id and REAL_PINS and ch_id:
+                if pin_counts.get(ch_id, 0) < PIN_CAP and discord_pin(ch_id, disc_id):
+                    stats["pins_ok"] += 1
+                    pin_counts[ch_id] = pin_counts.get(ch_id, 0) + 1
+                    store.conn.execute(
+                        "UPDATE messages SET pinned_applied=1 WHERE source_chat_id=? AND source_msg_id=?",
+                        (source_chat_id, r["source_msg_id"]))
+                    store.conn.commit()
+                else:
+                    stats["pins_fallback"] += 1
+    log(f"discord replay: {stats}")
+    return stats
 
 
 # --------------------------------------------------------------------------- #
@@ -852,6 +976,12 @@ def _default_source() -> int:
         return -1004487238478
 
 
+def _resolve_media_dir(cli_dir: str) -> Path | None:
+    """Media base dir from ``--dir`` or ``MIGRATE_EXPORT_DIR`` (avoids shell-quoting issues)."""
+    raw = (cli_dir or os.getenv("MIGRATE_EXPORT_DIR", "")).strip().strip('"')
+    return Path(raw) if raw else None
+
+
 def main(argv: list[str] | None = None) -> int:
     global _MEDIA_DIR
     ap = argparse.ArgumentParser(description="Idempotent Telegram forum migration + Discord backfill")
@@ -878,8 +1008,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.mode == "discord":
-        if args.dir:
-            _MEDIA_DIR = Path(args.dir)
+        _MEDIA_DIR = _resolve_media_dir(args.dir)
         replay_discord(store, args.source, dry=False, limit=args.limit)
         store.close()
         return 0
@@ -888,7 +1017,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.dir:
             store.close()
             raise SystemExit("--mode export-html requires --dir <ChatExport_...>")
-        _MEDIA_DIR = Path(args.dir)
+        _MEDIA_DIR = _resolve_media_dir(args.dir)
         st = backfill_html(Path(args.dir), store, args.source, dry=args.dry_run, limit=args.limit)
         if not args.dry_run:
             replay_discord(store, args.source, dry=False)
