@@ -33,6 +33,8 @@ data/*.sqlite3
 data/*.json
 data/*.jsonl
 data/*.lock
+data/*.session
+!data/discord_topic_map.example.json
 
 # Reports
 BACKTEST_VALIDATION_REPORT.md

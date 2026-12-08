@@ -700,6 +700,51 @@ Building on `6c1cecf`. `?kiosk=1` now fits every section into ONE fullscreen 16:
   (+2: kiosk split-layout CSS, ResizeObservers on all canvases; launcher test now asserts
   `--window-size`).
 - `node --check` on all ESM modules + the inline scripts of index.html / radar / boat → 0;
+
+# Telegram Migration Runbook (Phase 1 FIXED · Phases 2-3 BLOCKED on creds) — 2026-12-08
+
+### PHASE 1 — Tunnel / Engine / Live Telegram — ✅ PASS
+- **Root cause of the Telegram outage:** the engine's process env carried a 1-char
+  `TELEGRAM_BOT_TOKEN=y` (a launcher placeholder), so EVERY call went to
+  `https://api.telegram.org/boty/...` -> HTTP 404 (`getUpdates`, `sendMessage`). Same
+  class of bug as the earlier `PEARL_PUSH_SECRET=x`. `load_dotenv()` never overrides an
+  existing env var, so `.env`'s real 46-char token was ignored.
+- **Fix:** killed the engine and relaunched it after clearing all 134 env keys that also
+  appear in `.env` (so `load_dotenv()` repopulates them). Verified: the desk agent now
+  drains updates (`drained 1 stale Telegram update; resuming at offset 277275670`) and
+  **0** `boty` 404s remain.
+- **Single instance:** one `run_engine.py` (10712 stub -> 38064 child) holding
+  `data/engine.lock`. No duplicate pollers; `telegram-vip-gate` is a DIFFERENT bot
+  (id 8964... vs 9197...) so there is **no 409 conflict**.
+- **Tunnel:** the reverse-SSH tunnel (child of the engine, `-R 127.0.0.1:4555`) is already
+  hardened by `tunnel_supervisor.py` — `ExitOnForwardFailure=yes`, `ServerAliveInterval=15`
+  (stricter than the requested 30), `ServerAliveCountMax=3`, auto-restart + orphan sweep.
+- **Relay:** `/healthz` -> `{"ok":true,"age_sec":1.0,"stale":false}`.
+- **Bot identity/rights:** @cleansebtcbot (9197355873) in
+  `🐋🏴‍☠️ BLACK PEARL | WHALE CALLS…` (forum): status=administrator, pin=True, delete=True,
+  **manage_topics=FALSE ⚠️** (blocker for Phase 2 topic creation — grant it in Telegram).
+- **Live test ping:** `sendMessage` -> `ok=true msg_id=13074 chat=8462870321`.
+
+### PHASE 2 — Full Telegram migration — ⛔ BLOCKED (needs your input)
+Blockers discovered: (1) **no MTProto creds** (`TG_API_ID`/`TG_API_HASH`/session absent);
+(2) the Bot API **cannot enumerate forum topics or read history**; (3) **destination group
+id unknown**; (4) bot lacks **Manage Topics**.
+Delivered: **`scripts/migrate_telegram_full.py`** (idempotent) with `--mode topics|mtproto|export|discord|dry-run`,
+a SQLite checkpoint (`data/telegram_migration.db`), `topic_map.json`, reply-thread + pin
+preservation, FloodWait/429 backoff (~18 msg/min), and a Discord replay pass. Plus
+`data/discord_topic_map.example.json`. `pytest tests/test_telegram_migration.py` -> pass.
+
+### PHASE 3 — Discord mirroring — ⚠️ PARTIAL (depends on Phase 2)
+`src/btc_edge/discord_mirror.py` is already production-grade (async queue, 429 retry_after,
+`mirrored_messages` dedupe, webhook resolver) and `discord_blueprint.json` defines the
+channel structure. Historical backfill replays the Phase-2 ledger (`--mode discord`).
+Live routing keys `TG_MIRROR_*_CHAT_ID` are **absent** from `.env` -> must be set to the
+new group's chat/topic ids after Phase 2. Dead-letter is currently log-only.
+
+### PHASE 4 — Verification
+- 0 duplicate engines; lockfile held. `pytest` (relay + audit + migration) -> **49 passed**;
+  `ruff` clean on the new files. Committed the scripts (no secrets/sessions).
+
   CSS braces balanced (187/187).
 - **Headless render (Edge `--headless=new`)** at 1920x1080 AND 2560x1440 confirms a single
   full-screen, no-scroll split layout with the radar's top bar + battle canvas + bottom

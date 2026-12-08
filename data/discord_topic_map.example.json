@@ -1,0 +1,16 @@
+{
+  "_comment": "Copy to data/discord_topic_map.json (git-ignored). Keys = SOURCE Telegram forum thread_ids; values = Discord webhook keys whose URLs live in .env as DISCORD_WEBHOOK_<KEY>. Populate the numeric keys after running: python scripts/migrate_telegram_full.py --mode topics",
+  "_webhook_keys": ["live_calls", "announcements", "alerts", "pnl_scorecards", "daily_ledger"],
+  "_name_to_webhook": {
+    "PRIMARY CALL CHANNEL": "live_calls",
+    "REAL-TIME PLAY 15M": "live_calls",
+    "SPARROWS TREASURY": "pnl_scorecards",
+    "THE CAPTAIN'S LOG": "daily_ledger",
+    "THE PIRATE WIRE": "alerts",
+    "CAPTAIN'S GUIDE": "announcements"
+  },
+  "_example_thread_ids_replace_me": {
+    "2": "announcements",
+    "849": "live_calls"
+  }
+}
