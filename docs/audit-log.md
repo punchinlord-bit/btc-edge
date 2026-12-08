@@ -1112,7 +1112,9 @@ server, dead webhooks). This pass fixes the whole Discord integration end-to-end
 - **10 of 19 webhooks were dead (404)**, including `DISCORD_WEBHOOK_VIP_KRAKEN` — the reason Kraken
   calls were silently dropped. **`scripts/discord_repair_webhooks.py`** (new) validates every route
   and **mints a fresh webhook via the bot** when dead/stale, upserting into
-  `data/discord_webhooks.db` → **11/11 routes live**.
+  `data/discord_webhooks.db` → **11/11 routes live**. The 10 dead `.env` entries are now inert:
+  `WebhookResolver` reads the DB first, so it never falls back to them. All 11 webhook display
+  names were also re-skinned (e.g. `⚔ Black Pearl · Primary Calls`, `🐙 Black Pearl · Kraken Desk`).
 - **`src/btc_edge/discord_mirror.py`:** added the `kraken_live` route + `TG_MIRROR_KRAKEN_CHAT_ID`
   and a **bot-token sender fallback** (`_post_bot`, `load_channel_map`) so a dead/missing webhook
   (or a `403/404`) retries once through the bot rather than dropping the call. The SQLite

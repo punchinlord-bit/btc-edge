@@ -94,6 +94,37 @@ def _parts(url: str) -> tuple[str, str] | None:
     return (m.group(1), m.group(2)) if m else None
 
 
+#: themed webhook display names (the author line shown in Discord)
+NAMES: dict[str, str] = {
+    "live_calls": "\u2694\ufe0f Black Pearl \u00b7 Primary Calls",
+    "kraken_live": "\U0001f419 Black Pearl \u00b7 Kraken Desk",
+    "pnl_scorecards": "\U0001f3c6 Black Pearl \u00b7 PnL Scorecards",
+    "daily_ledger": "\U0001f4d2 Black Pearl \u00b7 Daily Ledger",
+    "announcements": "\U0001f4e2 Black Pearl \u00b7 Captain's Dispatches",
+    "alerts": "\u26a0\ufe0f Black Pearl \u00b7 Storm Warnings",
+    "news": "\U0001f4e1 Black Pearl \u00b7 Fleet Wire",
+    "public_btc": "\U0001f4c8 Black Pearl \u00b7 15M BTC Calls",
+    "charts": "\U0001f4ca Black Pearl \u00b7 Charts & Radar",
+    "admin_telemetry": "\U0001f916 Black Pearl \u00b7 Telemetry",
+    "vip_alerts": "\U0001f514 Black Pearl \u00b7 VIP Alerts",
+}
+
+
+def rename(url: str, name: str) -> bool:
+    """Re-skin a webhook's display name (the author line)."""
+    p = _parts(url)
+    if not p:
+        return False
+    req = urllib.request.Request(
+        f"{API}/webhooks/{p[0]}/{p[1]}", data=json.dumps({"name": name}).encode(), method="PATCH",
+        headers={"User-Agent": UA, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:  # noqa: S310
+            return r.status in (200, 204)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def existing_urls() -> dict[str, str]:
     urls: dict[str, str] = {}
     if DB_PATH.exists():
@@ -182,6 +213,10 @@ def main(argv: list[str] | None = None) -> int:
             table.append(f"{key:16} OK     -> {label}")
     if not args.dry_run:
         save(repaired)
+        for key, url in repaired.items():
+            name = NAMES.get(key, f"Black Pearl {key.upper()}")
+            if url and rename(url, name):
+                table.append(f"{key:16} renamed -> {name}")
     log("\n" + "\n".join(table))
     log(f"{len(repaired)}/{len(ROUTES)} routes live" + (" (dry-run)" if args.dry_run else ""))
     return 0
