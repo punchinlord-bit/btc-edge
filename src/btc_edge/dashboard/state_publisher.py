@@ -85,16 +85,36 @@ def build_payload(state: Any) -> dict[str, Any]:
     now = time.time()
     kalshi = getattr(state, "kalshi_market", None) or {}
 
-    strike = getattr(state, "open_strike", None)
+    # Strike: prefer Kalshi's own window-open BRTI reference (``floor_strike``,
+    # how the series actually settles), else the engine's 60s-TWAP ``open_strike``.
+    strike = kalshi.get("floor_strike") or getattr(state, "open_strike", None)
     if strike is None:
-        strike = kalshi.get("floor_strike") or kalshi.get("strike")
+        strike = kalshi.get("strike")
 
+    # Authoritative 15m window: prefer Kalshi's own ``[open_time, close_time)`` so
+    # the countdown/strike lock to the ACTIVE contract rather than a local-clock
+    # guess. Fall back to the UTC :00/:15 boundary ONLY when the contract metadata
+    # is missing. ``window_status`` is ``pending`` whenever the window is not open
+    # or the strike is absent — the relay/radar must never treat a pending/handed-
+    # over window as the live strike.
+    open_ts = kalshi.get("open_time")
     close_ts = kalshi.get("close_time")
     try:
-        window_end = float(close_ts) if close_ts else (int(now) // 900 + 1) * 900
+        window_start = float(open_ts) if open_ts else float(int(now) // 900 * 900)
     except (TypeError, ValueError):
-        window_end = (int(now) // 900 + 1) * 900
+        window_start = float(int(now) // 900 * 900)
+    try:
+        window_end = float(close_ts) if close_ts else (window_start + 900.0)
+    except (TypeError, ValueError):
+        window_end = window_start + 900.0
+    if window_end <= window_start:
+        window_end = window_start + 900.0
     seconds_remaining = max(0.0, window_end - now)
+    in_window = bool(open_ts and close_ts and window_start <= now < window_end)
+    strike_ok = strike is not None and float(strike) > 0
+    window_status = "active" if (in_window and strike_ok) else "pending"
+    market_ticker = kalshi.get("ticker")
+    strike_source = "kalshi_floor" if kalshi.get("floor_strike") else ("engine_twap" if strike_ok else "none")
 
     model_prob = getattr(state, "model_prob", None) or {}
     p_up = model_prob.get("kalshi") if isinstance(model_prob, dict) else None
@@ -114,6 +134,13 @@ def build_payload(state: Any) -> dict[str, Any]:
         "ts": now,
         "btc_price": btc_price,
         "strike": strike,
+        "strike_source": strike_source,
+        "floor_strike": kalshi.get("floor_strike"),
+        "market_ticker": market_ticker,
+        "window_start": window_start,
+        "window_end": window_end,
+        "close_time_ms": int(window_end * 1000),
+        "window_status": window_status,
         "seconds_remaining": round(seconds_remaining, 1),
         "p_up": p_up,
         "candles": candles,

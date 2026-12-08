@@ -223,6 +223,7 @@ def _reconstruct_telemetry(payload: dict[str, Any]) -> dict[str, Any]:
     the local engine.
     """
     snap = payload.get("snapshot") or {}
+    glance = payload.get("glance") or {}
     signal = payload.get("signal") or {}
     now = time.time()
     age_ms = int(max(0.0, now - _last_push_at) * 1000) if _last_push_at else -1
@@ -232,12 +233,29 @@ def _reconstruct_telemetry(payload: dict[str, Any]) -> dict[str, Any]:
     model_prob = (snap.get("model_prob") or {}).get("kalshi")
     history = snap.get("price_history") or []
     kalshi = snap.get("kalshi_market") or {}
-    strike = snap.get("open_strike") or kalshi.get("floor_strike")
-    close_ts = kalshi.get("close_time")
+    # Authoritative window: the publisher already resolved Kalshi's own
+    # [open_time, close_time); fall back to the raw contract metadata, then the
+    # local :00/:15 boundary. ``window_status`` is ``pending`` whenever the window
+    # is not open or the strike is absent, so a handed-over window can never be
+    # reported as the live strike.
+    strike = glance.get("strike") or snap.get("open_strike") or kalshi.get("floor_strike")
+    market_ticker = glance.get("market_ticker") or kalshi.get("ticker")
+    strike_source = glance.get("strike_source") or (
+        "kalshi_floor" if kalshi.get("floor_strike") else "engine_twap"
+    )
     try:
-        window_end = float(close_ts) if close_ts else (start + 900)
+        window_start = float(glance.get("window_start") or kalshi.get("open_time") or start)
     except (TypeError, ValueError):
-        window_end = start + 900
+        window_start = float(start)
+    try:
+        window_end = float(glance.get("window_end") or kalshi.get("close_time") or (window_start + 900))
+    except (TypeError, ValueError):
+        window_end = window_start + 900
+    if window_end <= window_start:
+        window_end = window_start + 900
+    in_window = window_start <= now < window_end
+    strike_ok = strike is not None and float(strike) > 0
+    window_status = glance.get("window_status") or ("active" if (in_window and strike_ok) else "pending")
     spot = snap.get("btc_price")
 
     stats = (snap.get("venue_stats") or {}).get("kalshi", {}) or {}
@@ -247,8 +265,11 @@ def _reconstruct_telemetry(payload: dict[str, Any]) -> dict[str, Any]:
         "price": spot,
         "strike": strike,
         "ts": now,
-        "windowStart": start,
+        "windowStart": window_start,
         "windowEnd": window_end,
+        "marketTicker": market_ticker,
+        "windowStatus": window_status,
+        "strikeSource": strike_source,
         "modelProbUp": model_prob,
         "swarm": (snap.get("swarm") or {}).get("kalshi", {}),
         "stats": {
@@ -271,6 +292,12 @@ def _reconstruct_telemetry(payload: dict[str, Any]) -> dict[str, Any]:
         "strike_price": strike,
         "current_price": spot,
         "model_prob_up": model_prob,
+        "window_start": window_start,
+        "window_end": window_end,
+        "close_time_ms": int(window_end * 1000),
+        "market_ticker": market_ticker,
+        "window_status": window_status,
+        "strike_source": strike_source,
         "age_ms": age_ms,
         "stale": stale,
         **_signal_strength(snap, signal),
@@ -380,33 +407,36 @@ async def naval_radar() -> HTMLResponse:
 
 
 def _telemetry_frame() -> dict[str, Any]:
-    """Build the compact radar frame with freshness + window scoping baked in.
+    """Build the compact radar frame with the AUTHORITATIVE Kalshi 15m window.
 
-    ``age_ms`` / ``stale`` let the radar refuse to treat a frozen strike as live;
-    ``window_start`` / ``window_end`` let it scope the strike to the 15m window it
-    was computed for (a rollover can never inherit the previous window's strike);
+    ``window_start`` / ``window_end`` / ``market_ticker`` / ``window_status`` come
+    from the publisher's resolved Kalshi ``[open_time, close_time)``. ``strike`` is
+    emitted only when the window is ``active`` — a pending/handed-over/stale window
+    sends ``strike: null`` so a prior-window strike can never bleed into a new one.
     ``server_time_ms`` lets the radar align its countdown to the engine clock.
     """
     tele = _reconstruct_telemetry(_latest)
     kalshi = (tele.get("venues") or {}).get("kalshi") or {}
     now = time.time()
     age_ms = int(max(0.0, now - _last_push_at) * 1000) if _last_push_at else -1
-    window_end = kalshi.get("windowEnd")
-    window_start = kalshi.get("windowStart")
-    if window_start is None and window_end is not None:
-        try:
-            window_start = int(window_end) - 900
-        except (TypeError, ValueError):
-            window_start = None
+    stale = (age_ms < 0) or (age_ms > TELEM_STALE_MS)
+    window_start = tele.get("window_start")
+    window_end = tele.get("window_end")
+    window_status = tele.get("window_status") or "pending"
+    if stale:
+        window_status = "stale"
     frame: dict[str, Any] = {
         "type": "telemetry",
         "server_time_ms": int(now * 1000),
         "age_ms": age_ms,
-        "stale": (age_ms < 0) or (age_ms > TELEM_STALE_MS),
+        "stale": stale,
         "window_start": window_start,
         "window_end": window_end,
-        "strike_source": "ENGINE" if kalshi.get("strike") else "NONE",
-        "strike": kalshi.get("strike"),
+        "close_time_ms": int(window_end * 1000) if window_end else None,
+        "market_ticker": tele.get("market_ticker"),
+        "window_status": window_status,
+        "strike_source": tele.get("strike_source") or ("ENGINE" if kalshi.get("strike") else "NONE"),
+        "strike": kalshi.get("strike") if window_status == "active" else None,
         "spot": kalshi.get("price"),
     }
     # The engine's model P(up) is a PROBABILITY, not a Kalshi contract price.

@@ -133,7 +133,7 @@ def test_telemetry_frame_has_freshness_and_window(monkeypatch):
     assert frame["type"] == "telemetry"
     assert frame["strike"] == 97000.0
     assert frame["p_up"] == 0.62
-    assert frame["strike_source"] == "ENGINE"
+    assert frame["strike_source"] in ("engine_twap", "kalshi_floor")
     assert frame["stale"] is False
     assert frame["age_ms"] >= 0
     assert frame["window_end"] == close_ts
@@ -313,4 +313,118 @@ def test_web_assets_have_no_mojibake():
         for marker in markers:
             assert marker not in text, (rel, repr(marker))
         assert not text.startswith("\ufeff"), rel
+
+
+def _push_full(mod, client, glance, snapshot=None):
+    body = {"glance": glance, "snapshot": snapshot or {}}
+    return client.post("/api/push", json=body, headers={"X-Pearl-Secret": "push-secret"})
+
+
+def _win(now):
+    ws = int(now // 900) * 900
+    return ws, ws + 900
+
+
+def test_telemetry_frame_uses_authoritative_kalshi_window(monkeypatch):
+    """The frame carries Kalshi's own [open_time, close_time) + ticker + status."""
+    from fastapi.testclient import TestClient
+
+    mod = _load_server(monkeypatch)
+    client = TestClient(mod.app)
+    ws, we = _win(time.time())
+    glance = {
+        "strike": 97000.0, "strike_source": "kalshi_floor",
+        "market_ticker": "KXBTC15M-26DEC061330-30",
+        "window_start": ws, "window_end": we, "window_status": "active",
+    }
+    snap = {"btc_price": 97050.0, "kalshi_market": {
+        "ticker": "KXBTC15M-26DEC061330-30", "open_time": ws, "close_time": we, "floor_strike": 97000.0}}
+    _push_full(mod, client, glance, snap)
+    frame = mod._telemetry_frame()
+    assert frame["window_start"] == ws and frame["window_end"] == we
+    assert frame["close_time_ms"] == we * 1000
+    assert frame["market_ticker"] == "KXBTC15M-26DEC061330-30"
+    assert frame["window_status"] == "active"
+    assert frame["strike"] == 97000.0
+    assert frame["strike_source"] == "kalshi_floor"
+
+
+def test_telemetry_frame_pending_window_carries_no_strike(monkeypatch):
+    """A handed-over/pending window must NOT report the prior strike as live."""
+    from fastapi.testclient import TestClient
+
+    mod = _load_server(monkeypatch)
+    client = TestClient(mod.app)
+    ws, we = _win(time.time())
+    glance = {"strike": 97000.0, "window_start": ws, "window_end": we, "window_status": "pending",
+              "market_ticker": "KXBTC15M-26DEC061330-30"}
+    _push_full(mod, client, glance, {"btc_price": 97050.0})
+    frame = mod._telemetry_frame()
+    assert frame["window_status"] == "pending"
+    assert frame["strike"] is None
+
+
+def test_telemetry_frame_stale_engine_marks_stale_and_drops_strike(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    mod = _load_server(monkeypatch)
+    client = TestClient(mod.app)
+    ws, we = _win(time.time())
+    _push_full(mod, client,
+               {"strike": 97000.0, "window_start": ws, "window_end": we, "window_status": "active"},
+               {"btc_price": 97050.0})
+    mod._last_push_at = time.time() - 30
+    frame = mod._telemetry_frame()
+    assert frame["stale"] is True and frame["window_status"] == "stale"
+    assert frame["strike"] is None
+
+
+def test_ws_telemetry_frame_has_window_fields(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    mod = _load_server(monkeypatch)
+    client = TestClient(mod.app)
+    ws, we = _win(time.time())
+    _push_full(mod, client, {"strike": 97000.0, "window_start": ws, "window_end": we,
+                             "window_status": "active", "market_ticker": "KXBTC15M-X"},
+               {"btc_price": 97050.0})
+    with client.websocket_connect("/ws/telemetry?token=dev-token") as sock:
+        frame = json.loads(sock.receive_text())
+    for key in ("window_start", "window_end", "close_time_ms", "market_ticker",
+                "window_status", "server_time_ms", "age_ms", "stale", "strike", "spot"):
+        assert key in frame, key
+    assert frame["window_start"] == ws and frame["window_end"] == we
+
+
+def test_publisher_resolves_kalshi_window_and_strike():
+    """state_publisher prefers Kalshi's [open_time, close_time) + floor_strike."""
+    from types import SimpleNamespace
+
+    from btc_edge.dashboard.state_publisher import build_payload
+
+    now = time.time()
+    ws, we = _win(now)
+    st = SimpleNamespace(
+        open_strike=96000.0,
+        kalshi_market={"ticker": "KXBTC15M-X", "open_time": ws, "close_time": we, "floor_strike": 97000.0},
+        price_history=[], model_prob={}, swarm={}, btc_price=97000.0, feed_updated_at=0.0, mode="live",
+    )
+    p = build_payload(st)
+    assert p["window_start"] == float(ws) and p["window_end"] == float(we)
+    assert p["strike"] == 97000.0 and p["strike_source"] == "kalshi_floor"
+    assert p["window_status"] == "active" and p["market_ticker"] == "KXBTC15M-X"
+
+
+def test_publisher_marks_pending_when_market_missing():
+    from types import SimpleNamespace
+
+    from btc_edge.dashboard.state_publisher import build_payload
+
+    st = SimpleNamespace(
+        open_strike=97000.0, kalshi_market={}, price_history=[], model_prob={}, swarm={},
+        btc_price=97000.0, feed_updated_at=0.0, mode="live",
+    )
+    p = build_payload(st)
+    assert p["window_status"] == "pending"
+    assert p["market_ticker"] is None
 
