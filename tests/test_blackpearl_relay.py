@@ -577,9 +577,42 @@ def test_kiosk_launcher_scripts_have_required_flags():
         assert flag in ps1 and flag in sh, flag
     for text in (ps1, sh):
         assert "kiosk=1" in text and "--app=" in text
+        assert "--start-maximized" in text and "--window-size=1920,1080" in text
     # Ubuntu script supports an active DISPLAY and a headless Xvfb fallback
     assert "DISPLAY" in sh and "Xvfb" in sh
     # Windows script auto-detects Edge or Chrome
     assert "msedge.exe" in ps1 and "chrome.exe" in ps1
+
+
+def test_kiosk_split_layout_css():
+    """?kiosk=1 must lock the viewport to the exact 2-column, zero-scroll split grid."""
+    css = (_STATIC / "css" / "black-pearl.css").read_text(encoding="utf-8")
+    index = (_STATIC / "index.html").read_text(encoding="utf-8")
+    # transparent wrappers keep normal (non-kiosk) flow byte-for-byte identical
+    assert ".kcol,.kcol-bottom{display:contents}" in css
+    # viewport lock: 100vw x 100vh, no scroll
+    assert 'html[data-kiosk="1"] body{width:100vw;height:100vh;margin:0;padding:0;overflow:hidden}' in css
+    # exact 2-column split: 48fr | 52fr, 8px gap + 8px padding, border-box
+    assert "grid-template-columns:minmax(0,48fr) minmax(0,52fr)" in css
+    assert "gap:8px;padding:8px;box-sizing:border-box" in css
+    # left = 2 rows (44/56), right = 3 rows (46/28/26)
+    assert "grid-template-rows:minmax(0,44fr) minmax(0,56fr)" in css
+    assert "grid-template-rows:minmax(0,46fr) minmax(0,28fr) minmax(0,26fr)" in css
+    # min-*:0 on every grid child so nothing can force a scrollbar / clip
+    assert ".kcol>*{min-width:0;min-height:0}" in css
+    assert ".kcol-bottom>*{min-width:0;min-height:0}" in css
+    # markup carries the split wrappers in order (left before right)
+    assert 'class="kcol kcol-left"' in index and 'class="kcol kcol-right"' in index and 'class="kcol-bottom"' in index
+    assert index.index("kcol kcol-left") < index.index("kcol kcol-right")
+
+
+def test_resize_observers_on_all_canvases():
+    """Candlestick + radar + boat/ship charts all recalculate on resize/fullscreen."""
+    chart = (_STATIC / "js" / "blackPearlChart.js").read_text(encoding="utf-8")
+    radar = (_STATIC / "naval_battle_radar.html").read_text(encoding="utf-8")
+    boat = (_STATIC / "boat.html").read_text(encoding="utf-8")
+    assert "new ResizeObserver" in chart
+    assert "ResizeObserver" in radar
+    assert "new ResizeObserver" in boat
 
 

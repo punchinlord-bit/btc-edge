@@ -658,6 +658,57 @@ telemetry stay public (telemetry redacts the account block for anon).
 ### 4 — Verification
 - `pytest tests/test_blackpearl_relay.py tests/test_naval_edge_audit.py` → **43 passed**
   (+3: kiosk hard-anonymous, anti-throttle engine present, launcher flags).
+
+# Kiosk Single-Window Split-Screen Layout — DONE
+
+Building on `6c1cecf`. `?kiosk=1` now fits every section into ONE fullscreen 16:9 monitor
+(1920x1080 and 2560x1440) with zero scroll — no second browser window needed.
+
+### Layout
+- **DOM:** `index.html` wraps the panels in `.kcol-left` / `.kcol-right` / `.kcol-bottom`
+  (ticker + 6 KPIs + footer moved into the right column). In NORMAL mode these wrappers are
+  `.kcol,.kcol-bottom{display:contents}`, so the original flow is byte-for-byte unchanged
+  (the only `main` selector in the CSS is the kiosk one; no `main >`/sibling selectors exist).
+- **`html[data-kiosk="1"]`** locks the viewport: `body{width:100vw;height:100vh;margin:0;
+  padding:0;overflow:hidden}`, topbar hidden, and `main` becomes a 2-column grid
+  `minmax(0,48fr) minmax(0,52fr)` with `gap:8px;padding:8px;box-sizing:border-box`.
+  LEFT = `grid-template-rows:minmax(0,44fr) minmax(0,56fr)` (ship chart / naval radar);
+  RIGHT = `minmax(0,46fr) minmax(0,28fr) minmax(0,26fr)` (candles / 5 intel cards /
+  command bar + 6 KPIs + footer). Every `.kcol>*` and `.kcol-bottom>*` gets `min-width:0;
+  min-height:0`; panels are flex columns so `.chart-wrap`/`.voyage` fill their cell.
+- **Fluid type** (`clamp()`) on panel titles, card headings, KPI values, data lists, ticker
+  and footer so nothing truncates/wraps at either resolution; `.chart-tools` + the
+  "OPEN FULL SCREEN" links hide on stream to keep headings single-line.
+
+### Resize / fullscreen
+- ResizeObservers verified/attached on all three canvases: candlestick (`blackPearlChart`
+  observes the canvas), naval radar (observes `#stage`), and the boat/ship chart (added an
+  explicit `new ResizeObserver`). The radar is `position:fixed;inset:0` so it always fills
+  its iframe; the boat recomputes `clientWidth/Height/dpr` every frame.
+
+### Launchers
+- `scripts/launch_discord_kiosk.ps1` / `.sh` add `--window-size=1920,1080` (alongside the
+  existing `--start-maximized` + anti-throttle/anti-occlusion flags); `F11` gives borderless
+  fullscreen.
+
+### Privacy + anti-throttle preserved
+- kiosk is still hard-anonymous (no token/initData → `anonStats={}`, DOM scrub) and the
+  AntiThrottle Web Worker drives both columns (radar safe frames + app polling/redraw).
+
+### Verification
+- `pytest tests/test_blackpearl_relay.py tests/test_naval_edge_audit.py` → **45 passed**
+  (+2: kiosk split-layout CSS, ResizeObservers on all canvases; launcher test now asserts
+  `--window-size`).
+- `node --check` on all ESM modules + the inline scripts of index.html / radar / boat → 0;
+  CSS braces balanced (187/187).
+- **Headless render (Edge `--headless=new`)** at 1920x1080 AND 2560x1440 confirms a single
+  full-screen, no-scroll split layout with the radar's top bar + battle canvas + bottom
+  strike controls all fully visible and the `LIVE • HH:MM:SS • age` heartbeat in the corner.
+- Shared asset (`css/black-pearl.css`) synced byte-identical to `src/btc_edge/web/static/`
+  (index.html / boat.html are relay-only).
+
+---
+
 - `node --check` on every ESM module (app / blackPearlChart / dataAdapter / antiThrottle)
   and both inline scripts (index head, radar) → **exit 0**.
 - Live: `/` has `kiosk`+`kioskHeartbeat`+`data-kiosk`; `/static/js/antiThrottle.js`=200;

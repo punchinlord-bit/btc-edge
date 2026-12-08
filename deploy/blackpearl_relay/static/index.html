@@ -101,6 +101,7 @@
     </header>
 
     <main>
+      <div class="kcol kcol-left">
       <section class="chart-panel panel-frame">
         <div class="chart-heading"><div><span class="section-emblem">⚓</span><span class="section-title">BTC 15 MINUTE VOYAGE (BITCOIN ONLY · COINBASE PRICE)</span></div><a class="tool-button" href="/static/boat.html" target="_blank" rel="noopener">OPEN FULL SCREEN</a></div>
         <iframe class="voyage" src="/static/boat.html" title="Pirate ship riding the live Bitcoin price"></iframe>
@@ -109,6 +110,8 @@
         <div class="chart-heading"><div><span class="section-emblem">⚓</span><span class="section-title">BLACK PEARL vs ROYAL NAVY — 15M BTC TACTICAL RADAR</span></div><a class="tool-button" href="/naval" target="_blank" rel="noopener">OPEN FULL SCREEN</a></div>
         <iframe class="voyage" src="/naval?v=2" allow="fullscreen" title="Black Pearl vs Royal Navy tactical radar of live BTC microstructure"></iframe>
       </section>
+      </div>
+      <div class="kcol kcol-right">
       <section class="chart-panel panel-frame">
         <div class="chart-heading">
           <div><span class="section-emblem">☠</span><span class="section-title" id="chartTitle">BTC / USD — 15 MINUTE CANDLESTICKS</span></div>
@@ -185,9 +188,8 @@
           </dl>
         </article>
       </section>
-    </main>
-
-    <div class="ticker-bar panel-frame">
+      <div class="kcol-bottom">
+      <div class="ticker-bar panel-frame">
       <span class="ticker-icon">⚓</span>
       <span class="ticker-title">KALSHI CHARTS &amp; MARKET COMMAND</span>
       <span class="ticker-divider">◆</span><span class="ticker-status" id="connectionHeadline">INITIALIZING FEEDS</span>
@@ -224,6 +226,9 @@
     
 
     <footer class="footer"><span>THE BLACK PEARL TRADING TERMINAL</span><span class="footer-motto">SAIL SMART <b>•</b> TRADE STRONG</span><span id="footerMode">CONNECTING</span></footer>
+      </div><!-- /kcol-bottom -->
+      </div><!-- /kcol-right -->
+    </main>
   </div>
   <div class="kiosk-heartbeat" id="kioskHeartbeat" role="status" aria-live="off">LIVE &bull; --:--:-- &bull; age --</div>
   <script type="module" src="/static/js/app.js"></script>

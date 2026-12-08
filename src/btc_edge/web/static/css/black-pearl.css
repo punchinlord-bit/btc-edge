@@ -120,3 +120,53 @@ html[data-kiosk="1"] .account-block,html[data-kiosk="1"] [data-private]{display:
 
 @media(max-width:720px){.voyage{height:430px}}
 
+/* ---- Layout wrappers: transparent so normal (non-kiosk) flow is unchanged ---- */
+.kcol,.kcol-bottom{display:contents}
+
+/* ==== DISCORD KIOSK SPLIT LAYOUT — single window, zero scroll (100vw x 100vh) ==== */
+/* Active only when ?kiosk=1 sets html[data-kiosk="1"]; normal mode is untouched.   */
+html[data-kiosk="1"]{height:100%;overflow:hidden}
+html[data-kiosk="1"] body{width:100vw;height:100vh;margin:0;padding:0;overflow:hidden}
+html[data-kiosk="1"] .app-shell{width:100vw;max-width:none;height:100vh;margin:0}
+html[data-kiosk="1"] .topbar{display:none}
+/* 2-column grid 48% | 52%, 8px gap + 8px padding, nothing may overflow. */
+html[data-kiosk="1"] main{display:grid;grid-template-columns:minmax(0,48fr) minmax(0,52fr);gap:8px;padding:8px;box-sizing:border-box;width:100vw;height:100vh}
+html[data-kiosk="1"] .kcol{display:grid;gap:8px;min-width:0;min-height:0}
+html[data-kiosk="1"] .kcol-left{grid-template-rows:minmax(0,44fr) minmax(0,56fr)}
+html[data-kiosk="1"] .kcol-right{grid-template-rows:minmax(0,46fr) minmax(0,28fr) minmax(0,26fr)}
+html[data-kiosk="1"] .kcol-bottom{display:grid;grid-template-rows:auto minmax(0,1fr) auto;gap:6px;min-width:0;min-height:0}
+/* every grid/flex child keeps min-*:0 so no panel can force a scrollbar or clip */
+html[data-kiosk="1"] .kcol>*{min-width:0;min-height:0}
+html[data-kiosk="1"] .kcol-bottom>*{min-width:0;min-height:0}
+html[data-kiosk="1"] .chart-panel{display:flex;flex-direction:column;margin:0;padding:6px 8px 4px;overflow:hidden}
+html[data-kiosk="1"] .chart-panel .chart-heading{padding:0 2px 4px}
+html[data-kiosk="1"] .chart-panel .chart-wrap{flex:1 1 auto;height:auto;min-height:0}
+html[data-kiosk="1"] .voyage{flex:1 1 auto;width:100%;height:auto;min-height:0}
+html[data-kiosk="1"] .chart-statusline{padding:2px 2px 0}
+/* de-clutter passive-stream headings so they never wrap */
+html[data-kiosk="1"] .chart-heading .chart-tools{display:none}
+html[data-kiosk="1"] .chart-heading>a.tool-button{display:none}
+/* the 5 intel cards + 6 KPI cards shrink to fit their rows exactly */
+html[data-kiosk="1"] .bottom-grid{grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;min-height:0}
+html[data-kiosk="1"] .intel-card{min-height:0;padding:8px 9px}
+html[data-kiosk="1"] .hero-metrics{grid-template-columns:repeat(6,minmax(0,1fr));gap:6px;margin:0;min-height:0}
+html[data-kiosk="1"] .metric-card{min-height:0;padding:7px 9px 6px 11px}
+html[data-kiosk="1"] .ticker-bar{height:auto;margin:0;padding:5px 12px}
+html[data-kiosk="1"] .footer{padding:3px 4px 0}
+html[data-kiosk="1"] .hero-metrics{margin-bottom:0}
+/* fluid type so nothing truncates at 1920x1080 or 2560x1440 */
+html[data-kiosk="1"] .section-title{font-size:clamp(8px,.7vw,12px)}
+html[data-kiosk="1"] .metric-label,html[data-kiosk="1"] .card-heading{font-size:clamp(7px,.62vw,11px)}
+html[data-kiosk="1"] .metric-value{font-size:clamp(13px,1.05vw,22px)}
+html[data-kiosk="1"] .gold-value{font-size:clamp(14px,1.25vw,26px)}
+html[data-kiosk="1"] .metric-foot,html[data-kiosk="1"] .data-list dt,html[data-kiosk="1"] .data-list dd{font-size:clamp(7px,.6vw,11px)}
+html[data-kiosk="1"] .data-list{gap:4px}
+html[data-kiosk="1"] .card-heading{padding-bottom:5px;margin-bottom:5px}
+html[data-kiosk="1"] .ticker-bar,html[data-kiosk="1"] .footer,html[data-kiosk="1"] .chart-statusline{font-size:clamp(7px,.62vw,11px)}
+html[data-kiosk="1"] .strength-gauge{width:50%;max-height:none;height:auto}
+html[data-kiosk="1"] #gaugePercent{font-size:clamp(14px,1.3vw,26px)}
+html[data-kiosk="1"] .gauge-verdict strong{font-size:clamp(8px,.7vw,12px)}
+html[data-kiosk="1"] .gauge-verdict span{font-size:clamp(7px,.6vw,10px)}
+/* lift the heartbeat clear of the slim footer on stream */
+html[data-kiosk="1"] .kiosk-heartbeat{bottom:26px}
+

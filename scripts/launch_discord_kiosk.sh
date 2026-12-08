@@ -43,6 +43,7 @@ FLAGS=(
   "--disable-features=CalculateNativeWinOcclusion"
   "--autoplay-policy=no-user-gesture-required"
   "--start-maximized"
+  "--window-size=1920,1080"
   "--no-first-run"
   "--no-default-browser-check"
   "--user-data-dir=${HOME}/.blackpearl-kiosk"

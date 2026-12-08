@@ -131,4 +131,7 @@ setInterval(()=>{const now=Date.now(),s=Math.ceil((win()+900000-now)/1000),last=
 async function poll(){if(Date.now()-lastMsg>5000){try{const r=await fetch('https://api.exchange.coinbase.com/products/BTC-USD/ticker',{signal:AbortSignal.timeout(4000)});if(!r.ok)throw new Error('HTTP '+r.status);const j=await r.json();add(Date.parse(j.time),+j.price);polled=Date.now();$('net').textContent='';if(pts.length<5)history()}
  catch(e){$('net').textContent='Cannot get Bitcoin price from Coinbase ('+e.message+'). Open this file in Chrome or Edge, not a file preview. Check VPN, firewall or ad blocker.'}}else $('net').textContent='';setTimeout(poll,3000)}
 history();connect();engine();poll();requestAnimationFrame(draw);
+// ResizeObserver: recompute the backing store the moment the pane resizes or goes
+// fullscreen (the draw loop already reads clientWidth/dpr every frame; belt-and-braces).
+try{new ResizeObserver(function(){var d=devicePixelRatio||1;cv.width=cv.clientWidth*d;cv.height=cv.clientHeight*d}).observe(cv)}catch(e){}
 </script></body></html>
