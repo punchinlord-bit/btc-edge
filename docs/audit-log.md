@@ -1107,6 +1107,68 @@ server, dead webhooks). This pass fixes the whole Discord integration end-to-end
   - Webhook URLs resolve from `data/discord_webhooks.db` (repaired) with a `.env` fallback.
   - New `--mode discord-reset` clears `dest_discord_msg_id` / `media_applied` / `pinned_applied`.
 
+
+## 2026-12-08 - Whale Shark standalone execution engine (paper-only)
+
+### 1. What changed
+New lane modules (`src/btc_edge/lanes/whale_shark/`):
+
+| Module | Purpose |
+| --- | --- |
+| `idempotency.py` | Deterministic `client_order_id`; claim-then-submit via `INSERT OR IGNORE` (one winner under 16-thread race) |
+| `state_machine.py` | Explicit lifecycle `IDLE..CLOSED/RECONCILED` + `REJECTED/HALTED`; illegal transitions raise; SQLite store resumes after restart |
+| `circuit_breakers.py` | stale feed, strike-anchor unverified/mismatch, per-window size cap, exposure, daily drawdown, API backoff, wallet desync, fail-closed HALT |
+| `audit_jsonl.py` | fsynced JSONL receipt per decision (raw-input hash, scan scores, EV net of fee+slippage, gate reasons, idempotency key, order id, fill, delta) |
+| `order_engine.py` | `WhaleSharkOrderEngine.handle_window`, `settle_window`, `recover_orphans` |
+| `reconciliation.py` | ledger vs state store vs wallet delta, to the cent |
+
+Touched: `execution_adapter.py` (`WhaleSharkOrder.client_order_id`, forwarded to `place_order`),
+`ledger.py` (`reconciliation_totals`). `strategy_loop.py` / `runner.py` are unchanged.
+Outside the isolated package: `scripts/whale_shark_wallet_bridge.py`,
+`scripts/run_whale_shark_standalone.py`, `scripts/whale_shark_replay.py`.
+
+### 2. Bugs found and fixed on the way
+- `WhaleSharkGuards.close()` had **no caller anywhere in the lane**, so the per-day position slot
+  was never released after the first fill. `settle_window` now releases it.
+- The drawdown kill-switch was inert: nothing ever called `record_equity`, and `drawdown_breached`
+  returns False while day-start equity is 0. The engine now records equity each cycle.
+- Paper NO-side taker fills read `best_bid`, which was optimistic by 1c; the engine passes the NO
+  contract's own ask. NO is priced as `100 - YES mid`.
+- A timeout is an UNKNOWN outcome: the claim stays `PENDING`, backoff blocks a retry, and
+  `recover_orphans` asks the exchange. A failed lookup stays indeterminate and never resubmits.
+
+### 3. Verification (real output)
+- `pytest tests/lanes/whale_shark`: **137 passed**, including `test_isolation.py` (5 passed).
+- `ruff` on every file I created or touched: **All checks passed**. `ruff` on the whole lane still
+  reports 10 **pre-existing** findings in files I did not author (`config.py`, `lane_status.py`,
+  `paper_fill_simulator.py`, `backtest_harness.py`, `runner.py`, `sizing.py`, `strategy_loop.py`,
+  `telegram.py`, `window_source.py`) and 6 in older lane tests.
+- Full `tests/` run: **not cleanly completed**. In one split run, the files sorted after
+  `test_rough_seas.py` produced only the 2 known `test_whale_e2e_execution` failures. The run
+  covering the earlier files and `tests/lanes` showed no failure through 87% but never printed a
+  summary, and `test_rough_seas.py` hung under the harness. Treat full-repo regression as
+  UNVERIFIED, not clean.
+
+### 4. Out-of-sample replay (`python scripts/whale_shark_replay.py`)
+Chronological 60/40 split, 606 test windows (6.8 days), 19 whale-signal trades:
+**win rate 0.526, net -398c, expectancy -20.95c/trade after fees+slippage, max drawdown 9099c,
+reconciliation ok (wallet delta 0c)**. Verdict printed by the script: **INCONCLUSIVE** (<30 trades).
+The edge is **not demonstrated**.
+
+Leaks removed from the replay: only rows stamped at window open are used, because later in-window
+rows carry a settlement-proximate `market_mid` (97.5% directional agreement with the outcome);
+one venue per window (the table holds every window twice); the win-probability estimate is
+walk-forward over settled windows only.
+Known limits: open-time `market_mid` is a constant 0.50 placeholder, so entry price is assumed;
+no strike data (synthetic LOCKED anchor); fills have no queue or depth model.
+
+### 5. Rollback / pivot
+Additive. Delete the new modules and revert the two small edits to roll back; new DBs
+(`whale_shark_idempotency.db`, `whale_shark_state.db`, `whale_shark_audit.jsonl`) are lane-private.
+**Halt / pivot triggers**: realized slippage above the assumed 1c on 20 consecutive fills;
+rolling-30-trade net expectancy below 0c; any reconciliation mismatch (the runner halts itself);
+more than 5 consecutive API failures (the engine halts itself).
+
 ### 3. Live routing repaired
 
 - **10 of 19 webhooks were dead (404)**, including `DISCORD_WEBHOOK_VIP_KRAKEN` — the reason Kraken

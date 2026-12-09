@@ -42,6 +42,9 @@ class WhaleSharkOrder:
     post_only: bool = True
     edge_name: str = ""
     book_snapshot: dict[str, Any] | None = None
+    #: Deterministic idempotency key (see ``idempotency.client_order_id_for``).
+    #: Empty keeps the legacy behaviour (Kalshi client generates its own id).
+    client_order_id: str = ""
 
 
 class LiveExecutionBlocked(RuntimeError):
@@ -131,6 +134,7 @@ class WhaleSharkExecutionAdapter:
             price=order.limit_price_cents / 100.0,
             order_type="limit",
             post_only=order.post_only,
+            client_order_id=order.client_order_id or None,
             lane="whale_shark",
         )
         acked = (resp.get("order") or resp) if isinstance(resp, dict) else {}

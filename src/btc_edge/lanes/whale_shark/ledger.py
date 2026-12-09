@@ -248,6 +248,30 @@ class WhaleSharkLedger:
             "is_paper": bool(is_paper),
         }
 
+    def reconciliation_totals(self, is_paper: bool = True) -> dict[str, int]:
+        """Fee-inclusive settled PnL + open cost basis, for wallet/ledger reconciliation.
+
+        ``pnl_cents`` stored per fill excludes the fee, so the NET figure here
+        subtracts ``fee_cents`` of every SETTLED (WON/LOST) fill.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT "
+                "COALESCE(SUM(CASE WHEN settlement_status IN ('WON','LOST') "
+                "  THEN COALESCE(pnl_cents,0) - fee_cents ELSE 0 END),0) AS net_pnl, "
+                "COALESCE(SUM(CASE WHEN settlement_status='OPEN' "
+                "  THEN contracts*entry_price_cents + fee_cents ELSE 0 END),0) AS open_cost, "
+                "COALESCE(SUM(CASE WHEN settlement_status='OPEN' THEN 1 ELSE 0 END),0) AS open_n, "
+                "COALESCE(SUM(CASE WHEN settlement_status IN ('WON','LOST') THEN 1 ELSE 0 END),0) "
+                "  AS settled_n "
+                "FROM whale_shark_fills WHERE is_paper=?",
+                (1 if is_paper else 0,),
+            ).fetchone()
+        return {
+            "net_pnl_cents": int(row["net_pnl"]), "open_cost_cents": int(row["open_cost"]),
+            "open_n": int(row["open_n"]), "settled_n": int(row["settled_n"]),
+        }
+
     def paper_stats(self) -> dict[str, Any]:
         """Whale Shark PAPER performance (NEVER mixed into live bot ads)."""
         return self._stats(1)
