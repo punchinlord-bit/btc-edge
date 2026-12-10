@@ -106,9 +106,9 @@ def test_naval_route_serves_radar(monkeypatch):
     r = client.get("/naval")
     assert r.status_code == 200
     assert "ROYAL NAVY" in r.text
-    # The dashboard now embeds the naval radar (rocket section removed).
+    # The dashboard now embeds the naval battle panel (rocket section removed).
     home = client.get("/")
-    assert "/naval?v=2" in home.text
+    assert "/static/naval_battle.html" in home.text
     assert "/rocket" not in home.text
 
 
@@ -514,12 +514,13 @@ def test_healthz_stays_open(monkeypatch):
 
 
 def test_dashboard_fullscreen_links_carry_auth(monkeypatch):
-    """The relay dashboard rewrites full-screen links to forward initData/token."""
+    """The relay dashboard forwards initData/token into the four quadrant iframes."""
     html = (RELAY.parent / "static" / "index.html").read_text(encoding="utf-8")
-    assert "/static/boat.html" in html          # full-screen link points at the served asset
-    assert 'a[href*="boat.html"]' in html       # inject() targets the boat full-screen link
-    assert 'a[href$="/naval"]' in html          # and the naval full-screen link
-    assert "withAuth" in html
+    assert "/static/boat.html" in html          # Ghost Voyage quadrant
+    assert "/terminal/chart" in html            # Dead Reckoning quadrant
+    assert "/static/naval_battle.html" in html  # Battle-for-the-Caribbean quadrant
+    assert "/static/wrath-of-the-kraken/panel.html" in html  # Wrath-of-the-Kraken quadrant
+    assert "withAuth" in html                   # inject() appends auth to each frame
 
 
 # --------------------------------------------------------------------------- #
@@ -541,8 +542,8 @@ def test_kiosk_dashboard_is_hard_anonymous():
     index = (_STATIC / "index.html").read_text(encoding="utf-8")
     app = (_STATIC / "js" / "app.js").read_text(encoding="utf-8")
     adapter = (_STATIC / "js" / "dataAdapter.js").read_text(encoding="utf-8")
-    # kiosk flag parsed + early privacy class + heartbeat element present
-    assert 'get("kiosk")' in index and "data-kiosk" in index and "kioskHeartbeat" in index
+    # kiosk flag parsed, and auth is gated so kiosk never computes initData
+    assert 'get("kiosk")' in index and "KIOSK" in index and "!KIOSK" in index
     # hard-anonymous: the adapter refuses to attach token/initData in kiosk
     assert "KIOSK" in adapter and "delete params.token" in adapter and "delete params.initData" in adapter
     # app.js strips auth from the URL + removes any balance element on stream
@@ -585,25 +586,17 @@ def test_kiosk_launcher_scripts_have_required_flags():
 
 
 def test_kiosk_split_layout_css():
-    """?kiosk=1 must lock the viewport to the exact 2-column, zero-scroll split grid."""
-    css = (_STATIC / "css" / "black-pearl.css").read_text(encoding="utf-8")
+    """The relay default layout is a full-viewport 2x2 grid with zero scroll."""
     index = (_STATIC / "index.html").read_text(encoding="utf-8")
-    # transparent wrappers keep normal (non-kiosk) flow byte-for-byte identical
-    assert ".kcol,.kcol-bottom{display:contents}" in css
-    # viewport lock: 100vw x 100vh, no scroll
-    assert 'html[data-kiosk="1"] body{width:100vw;height:100vh;margin:0;padding:0;overflow:hidden}' in css
-    # exact 2-column split: 48fr | 52fr, 8px gap + 8px padding, border-box
-    assert "grid-template-columns:minmax(0,48fr) minmax(0,52fr)" in css
-    assert "gap:8px;padding:8px;box-sizing:border-box" in css
-    # left = 2 rows (44/56), right = 3 rows (46/28/26)
-    assert "grid-template-rows:minmax(0,44fr) minmax(0,56fr)" in css
-    assert "grid-template-rows:minmax(0,46fr) minmax(0,28fr) minmax(0,26fr)" in css
-    # min-*:0 on every grid child so nothing can force a scrollbar / clip
-    assert ".kcol>*{min-width:0;min-height:0}" in css
-    assert ".kcol-bottom>*{min-width:0;min-height:0}" in css
-    # markup carries the split wrappers in order (left before right)
-    assert 'class="kcol kcol-left"' in index and 'class="kcol kcol-right"' in index and 'class="kcol-bottom"' in index
-    assert index.index("kcol kcol-left") < index.index("kcol kcol-right")
+    # full-viewport 2x2 grid, 4px gap, no scroll (Discord full-screen share)
+    assert "grid-template-columns: 1fr 1fr" in index
+    assert "grid-template-rows: 1fr 1fr" in index
+    assert "gap: 4px" in index
+    assert "100vw" in index and "100vh" in index and "overflow: hidden" in index
+    # all four quadrants are mounted in order (tl, tr, bl, br)
+    assert 'class="quad q-tl"' in index and 'class="quad q-tr"' in index
+    assert 'class="quad q-bl"' in index and 'class="quad q-br"' in index
+    assert index.index("q-tl") < index.index("q-tr") < index.index("q-bl") < index.index("q-br")
 
 
 def test_resize_observers_on_all_canvases():

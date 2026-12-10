@@ -72,6 +72,9 @@ Write-Host "==> Syncing relay files to $VpsIp (auth: $(if ($useKey) {'key'} else
 if ($useKey) {
     & scp -i $KeyPath -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -r `
         (Join-Path $RelayDir "server.py") `
+        (Join-Path $RelayDir "kraken_strikes.py") `
+        (Join-Path $RelayDir "battle_settlement.py") `
+        (Join-Path $RelayDir "dead_reckoning_feed.py") `
         (Join-Path $RelayDir "requirements.txt") `
         (Join-Path $RelayDir "blackpearl-ui.service") `
         (Join-Path $RelayDir "install_vps.sh") `
@@ -81,6 +84,9 @@ if ($useKey) {
 } elseif ($usePutty) {
     & $pscp.Source -batch -hostkey $HostKey -pw $Password -r `
         (Join-Path $RelayDir "server.py") `
+        (Join-Path $RelayDir "kraken_strikes.py") `
+        (Join-Path $RelayDir "battle_settlement.py") `
+        (Join-Path $RelayDir "dead_reckoning_feed.py") `
         (Join-Path $RelayDir "requirements.txt") `
         (Join-Path $RelayDir "blackpearl-ui.service") `
         (Join-Path $RelayDir "install_vps.sh") `
@@ -90,6 +96,9 @@ if ($useKey) {
 } else {
     & scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -r `
         (Join-Path $RelayDir "server.py") `
+        (Join-Path $RelayDir "kraken_strikes.py") `
+        (Join-Path $RelayDir "battle_settlement.py") `
+        (Join-Path $RelayDir "dead_reckoning_feed.py") `
         (Join-Path $RelayDir "requirements.txt") `
         (Join-Path $RelayDir "blackpearl-ui.service") `
         (Join-Path $RelayDir "install_vps.sh") `

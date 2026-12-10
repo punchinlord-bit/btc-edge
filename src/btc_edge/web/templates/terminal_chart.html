@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Black Pearl — Active Kalshi BTC 15M Contract</title>
+  <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600&family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/css/dead-reckoning.css">
+  <style>
+    html, body { height: 100%; overflow: hidden; background: #070B10; }
+    body.dr { background: #070B10; }
+    .cw { position: fixed; inset: 0; display: flex; flex-direction: column; border: 1px solid rgba(128,102,61,.38); }
+    .cw-head { display: flex; align-items: center; gap: 10px 16px; padding: 6px 10px; border-bottom: 1px solid rgba(128,102,61,.18); flex-wrap: wrap; background: #0D151D; }
+    .cw-head > * { flex-shrink: 0; }
+    .cw-title { font: 600 11px var(--serif); letter-spacing: .18em; color: var(--gold); white-space: nowrap; }
+    .cw-tk { font: 500 11px var(--mono); color: var(--text2); }
+    .cw-kv { display: flex; flex-direction: column; line-height: 1.15; white-space: nowrap; }
+    .cw-kv span { font: 600 8.5px var(--mono); letter-spacing: .14em; color: var(--text2); }
+    .cw-kv b { font: 500 17px var(--mono); color: var(--text); font-variant-numeric: tabular-nums; }
+    #strike { color: var(--gold); }
+    #distBox[data-side="above"] b, #distBox[data-side="above"] span { color: var(--teal); }
+    #distBox[data-side="below"] b, #distBox[data-side="below"] span { color: var(--bear); }
+    #cd { color: var(--gold); } #cd[data-u="bright"] { color: #F0D49A; } #cd[data-u="amber"] { color: var(--warn); }
+    #cd[data-u="red"] { color: #E8737A; } #cd[data-u="closed"] { font-size: 13px; }
+    .cw-spacer { flex: 1 1 0; min-width: 0; }
+    /* The timeframe/source toolbar is wide — drop it to its own row so the readout
+       header never wraps into a tall block that crushes the chart height. */
+    .cw-tools { flex-basis: 100%; order: 9; width: 100%; }
+    #badge { font: 600 9.5px var(--mono); letter-spacing: .14em; padding: 4px 8px; border: 1px solid; }
+    #badge[data-state="live"] { color: var(--teal); } #badge[data-state="degraded"] { color: var(--warn); }
+    #badge[data-state="demo"] { color: var(--gold); }
+    #warn { font: 500 10px var(--mono); color: var(--warn); padding: 4px 12px; border-bottom: 1px solid rgba(255,180,84,.3); background: rgba(255,180,84,.06); }
+    .cw .dr-legend { border-bottom: 1px solid rgba(26,39,50,.7); }
+    .cw .dr-chartwrap { flex: 1; height: auto; min-height: 0; }
+    body.bare .cw-tools { display: none; }
+  </style>
+</head>
+<body class="dr">
+  <div class="cw">
+    <div class="cw-head">
+      <div><div class="cw-title">ACTIVE KALSHI BTC 15M CONTRACT</div><div class="cw-tk" id="tk">—</div></div>
+      <div class="cw-kv"><span id="refLbl">BRTI</span><b id="ref">—</b></div>
+      <div class="cw-kv"><span>PRICE TO BEAT</span><b id="strike">—</b></div>
+      <div class="cw-kv" id="distBox"><span id="distLbl">DISTANCE</span><b id="dist">—</b></div>
+      <div class="cw-kv"><span>TIME UNTIL CLOSE</span><b id="cd">--:--</b></div>
+      <div class="cw-spacer"></div>
+      <div class="dr-toolbar cw-tools">
+        <div class="dr-seg" id="tfSeg"><button data-v="5">5S</button><button data-v="15">15S</button><button data-v="30">30S</button><button data-v="60">1M</button><button data-v="300">5M</button><button data-v="900">15M</button></div>
+        <div class="dr-seg" id="srcSeg"><button data-v="auto">AUTO</button><button data-v="BRTI">BRTI</button><button data-v="COINBASE">COINBASE</button></div>
+        <button class="dr-tog" id="entryBtn" type="button" title="Click, then click the chart to mark your entry price (stored in this browser, per contract)">SET ENTRY</button>
+          <button class="dr-tog" id="levelsBtn" type="button" title="Target, entry, support/resistance, surge &amp; flip markers, 1σ range to close">GUIDES</button>
+          <button class="dr-tog" id="alertsBtn" type="button" title="Explosive-move, flip, slippage and settlement cautions">ALERTS</button>
+          <button class="dr-icon" id="resetBtn" title="Reset view">⟲</button>
+        <button class="dr-icon" id="fsBtn" title="Fullscreen">⛶</button>
+      </div>
+      <span id="badge">CONNECTING</span>
+    </div>
+    <div id="warn" hidden>OFFICIAL BENCHMARK UNAVAILABLE — showing Coinbase BTC-USD as a labelled PROXY, not the Kalshi settlement value.</div>
+    <div class="dr-legend" id="legend"></div>
+      <div class="dr-flow" id="flowBar" aria-label="Flow guides"></div>
+    <div class="dr-chartwrap"><div id="priceChart" class="dr-chart"></div><div id="cautions" class="dr-toasts" aria-live="polite"></div><div id="priceOverlay" class="dr-overlay"></div></div>
+  </div>
+  <script src="/static/js/lightweight-charts.js"></script>
+  <script type="module" src="/static/js/dead-reckoning/chart-main.js"></script>
+</body>
+</html>

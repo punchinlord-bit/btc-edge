@@ -79,6 +79,11 @@ NO_STORE = "no-store, no-cache, must-revalidate, max-age=0"
 _latest: dict[str, Any] = {}
 _candles: deque[dict[str, Any]] = deque(maxlen=CANDLE_BUFFER_SIZE)
 _last_push_at: float = 0.0
+#: In-memory cache for the Kraken strike ladder (Coinbase spot + Kalshi strikes).
+#: The feed is fetched fresh on window boundaries / TTL expiry, never served stale.
+_kraken_cache: dict[str, Any] | None = None
+_kraken_cache_ts: float = 0.0
+KRAKEN_CACHE_TTL_S = 10.0
 _connected: set[WebSocket] = set()
 _telem_sockets: set[WebSocket] = set()
 #: Monotonic push counter: telemetry sockets send the moment this changes, so a
@@ -403,6 +408,98 @@ async def api_market_summary() -> JSONResponse:
     return JSONResponse(_latest.get("summary") or {})
 
 
+@app.get("/api/kraken-strikes")
+async def api_kraken_strikes(series: str = "KXBTC15M", force: bool = False) -> JSONResponse:
+    """Live Coinbase spot + active Kalshi strike ladder (public, no account data).
+
+    ``force=1`` bypasses the short cache for the manual "Sync Strikes Now" action.
+    The payload always carries ``stale`` / ``stale_reason`` so the frontend can never
+    mistake a failed fetch or a previous-window strike for the live one.
+    """
+    global _kraken_cache, _kraken_cache_ts
+    now = time.time()
+    if (
+        not force
+        and _kraken_cache is not None
+        and (now - _kraken_cache_ts) < KRAKEN_CACHE_TTL_S
+        and _kraken_cache.get("series_ticker") == series
+    ):
+        return JSONResponse(_kraken_cache)
+    from kraken_strikes import fetch_kraken_strikes_async
+
+    payload = await fetch_kraken_strikes_async(series)
+    _kraken_cache = payload
+    _kraken_cache_ts = now
+    return JSONResponse(payload)
+
+
+#: Official-settlement lookups for the battle panel, cached briefly per ticker
+#: (a final result is cached for the life of the process — it can't change).
+_settle_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+SETTLE_CACHE_TTL_S = 3.0
+
+
+@app.get("/api/kalshi-settlement")
+async def api_kalshi_settlement(ticker: str = "") -> JSONResponse:
+    """Official Kalshi result for one KXBTC15M market (public, read-only, no account data).
+
+    Used by the bottom-left "Battle for the Caribbean" panel so victory animations play
+    only after Kalshi has resolved the contract — never from a Coinbase spot guess.
+    """
+    from battle_settlement import fetch_settlement, valid_ticker
+
+    t = (ticker or "").strip().upper()
+    if not valid_ticker(t):
+        raise HTTPException(status_code=400, detail="invalid ticker")
+    now = time.time()
+    hit = _settle_cache.get(t)
+    if hit and (hit[1].get("official") or (now - hit[0]) < SETTLE_CACHE_TTL_S):
+        return JSONResponse(hit[1])
+    try:
+        payload = await asyncio.to_thread(fetch_settlement, t)
+    except Exception as exc:  # noqa: BLE001 - an upstream failure is reported, never raised
+        payload = {"ticker": t, "official": False, "result": None, "status": "unavailable", "error": type(exc).__name__}
+    _settle_cache[t] = (now, payload)
+    if len(_settle_cache) > 256:
+        for old in sorted(_settle_cache, key=lambda k: _settle_cache[k][0])[:64]:
+            _settle_cache.pop(old, None)
+    return JSONResponse(payload)
+
+
+# --- Read-only Dead Reckoning data (public market data, no account info) ------
+# The relay holds no Kalshi credentials, so BRTI is UNAVAILABLE and Coinbase is a
+# labelled PROXY. Feeds are fetched live from Kalshi + Coinbase on the relay,
+# never from a remote browser's 127.0.0.1:8080.
+_dr_snapshot_cache: dict[str, Any] | None = None
+_dr_snapshot_ts: float = 0.0
+_DR_SNAPSHOT_TTL_S = 4.0
+
+
+@app.get("/api/dead-reckoning/snapshot")
+async def api_dead_reckoning_snapshot(force: bool = False) -> JSONResponse:
+    global _dr_snapshot_cache, _dr_snapshot_ts
+    now = time.time()
+    if not force and _dr_snapshot_cache is not None and (now - _dr_snapshot_ts) < _DR_SNAPSHOT_TTL_S:
+        return JSONResponse(_dr_snapshot_cache)
+    from dead_reckoning_feed import fetch_snapshot
+
+    payload = await asyncio.to_thread(fetch_snapshot)
+    _dr_snapshot_cache = payload
+    _dr_snapshot_ts = now
+    return JSONResponse(payload)
+
+
+@app.get("/api/dead-reckoning/candles")
+async def api_dead_reckoning_candles(
+    source: str = "BRTI", interval: int = 60, since: int | None = None
+) -> JSONResponse:
+    from dead_reckoning_feed import fetch_candles
+
+    payload = await asyncio.to_thread(fetch_candles, source, interval, since)
+    return JSONResponse(payload)
+
+
+
 @app.get("/api/btc-15m/telemetry")
 async def api_telemetry(request: Request) -> JSONResponse:
     """Public market telemetry; account fields (balance/PnL/bets) redacted unless authenticated."""
@@ -410,6 +507,17 @@ async def api_telemetry(request: Request) -> JSONResponse:
 
 
 @app.get("/api/shark/personalities", dependencies=[Depends(_require_auth)])
+@app.get("/terminal/chart")
+async def terminal_chart() -> HTMLResponse:
+    """Serve the Dead Reckoning standard candle chart (embeddable quadrant view)."""
+    html_path = BASE_DIR / "static" / "terminal_chart.html"
+    headers = {"Cache-Control": NO_STORE, "Referrer-Policy": "no-referrer"}
+    if html_path.exists():
+        return HTMLResponse(html_path.read_text(encoding="utf-8"), headers=headers)
+    return HTMLResponse("<h1>Dead Reckoning</h1><p>Chart not deployed.</p>", headers=headers)
+
+
+
 async def api_personalities() -> JSONResponse:
     return JSONResponse(_latest.get("personalities") or {"personalities": [], "scorecard": {}})
 
@@ -432,6 +540,16 @@ async def naval_radar() -> HTMLResponse:
     if html_path.exists():
         return HTMLResponse(html_path.read_text(encoding="utf-8"), headers=headers)
     return HTMLResponse("<h1>Naval Radar</h1><p>Asset not deployed.</p>", headers=headers)
+
+
+@app.get("/kraken")
+async def kraken() -> HTMLResponse:
+    """Serve the Black Pearl vs. the Kraken strike ladder (full-screen view)."""
+    html_path = BASE_DIR / "static" / "kraken.html"
+    headers = {"Cache-Control": NO_STORE, "Referrer-Policy": "no-referrer"}
+    if html_path.exists():
+        return HTMLResponse(html_path.read_text(encoding="utf-8"), headers=headers)
+    return HTMLResponse("<h1>Black Pearl vs. the Kraken</h1><p>Asset not deployed.</p>", headers=headers)
 
 
 def _telemetry_frame() -> dict[str, Any]:

@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Black Pearl vs. the Kraken — panel</title>
+<meta name="claude:search" content="A compact, resizable dashboard panel: a black pirate galleon fights a giant kraken above a price chart of a simulated Bitcoin reference and Coinbase ghost trail against a Kalshi 15-minute strike, with a distance-to-the-line flow strip underneath. Drag the divider to trade scene for chart. Dark navy, gold and crimson pirate styling.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@700&family=Inter:wght@500;600;700;800&display=swap" rel="stylesheet">
+<style>
+/* VOICE: one embeddable instrument panel: the battle on top, the price flow beneath, nothing else.
+   IDEA: a porthole onto the battle above a ship's log chart.
+   PICTURE: the Black Pearl and the Kraken fighting over the strike, the price and distance-to-line flow below.
+   COLOUR and TYPE: ocean black, antique gold, ghost teal, Kraken crimson; Cinzel labels, Inter tabular numbers.
+   LAYOUT: fills whatever box it is given; draggable divider between scene and chart; compact readout inside the scene. */
+:root{color-scheme:dark;--gold:#C5A46D;--gold2:#E9CF8A;--teal:#36D6B5;--crim:#ff8a98;--text:#F1F3F4;--dim:#8796a1;--line:rgba(197,164,109,.28)}
+*{box-sizing:border-box;min-width:0}[hidden]{display:none!important}
+html,body{margin:0;height:100%;background:#050A10;color:var(--text);font:12px/1.35 Inter,system-ui,sans-serif;font-variant-numeric:tabular-nums;overflow:hidden}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style></head><body>
+<style>
+#panel{position:fixed;inset:0;display:grid;grid-template-rows:minmax(70px,var(--split,56%)) 7px auto minmax(90px,1fr);border:1px solid var(--line)}
+#scene{position:relative;overflow:hidden}
+#scene-cv{position:absolute;inset:0;width:100%;height:100%;display:block}
+.hud{position:absolute;left:10px;top:8px;background:rgba(5,10,16,.78);border:1px solid var(--line);padding:6px 9px;pointer-events:none;max-width:calc(100% - 20px)}
+.hud .t{font:700 clamp(12px,1.6vw,16px)/1.1 Cinzel,Georgia,serif;color:var(--gold2);letter-spacing:.04em}
+.hud .r{display:flex;flex-wrap:wrap;gap:2px 12px;margin-top:4px;color:var(--dim);font-size:11.5px;white-space:nowrap}
+.hud b{color:var(--text);font-weight:700}
+.up{color:var(--teal)!important}.dn{color:var(--crim)!important}
+.st{position:absolute;left:50%;transform:translateX(-50%);bottom:8px;font:700 clamp(11px,1.5vw,15px)/1 Cinzel,Georgia,serif;letter-spacing:.1em;text-shadow:0 2px 10px #000,0 0 2px #000;pointer-events:none;white-space:nowrap}
+.st.pearl{color:var(--gold2)}.st.kraken{color:var(--crim)}.st.neutral{color:#BAC9D6}.st.warn{color:#f0c674}
+.chips{position:absolute;right:10px;top:8px;display:flex;gap:6px;pointer-events:none}
+.chip{font:800 10px Inter,sans-serif;letter-spacing:.08em;padding:3px 7px;border:1px solid;background:rgba(5,10,16,.8)}
+.chip.sim{color:#f0c674;border-color:#8a6a2a}.chip.fs{color:#ffd7a0;border-color:#a8742a}.chip.px{color:#9fd8ff;border-color:#3a6a8a}.chip.rp{color:#9fd8ff;border-color:#3a6a8a}
+#split{cursor:row-resize;background:linear-gradient(#0b1520,#070e16);border-block:1px solid var(--line);position:relative;touch-action:none}
+#split::after{content:"";position:absolute;left:50%;top:2px;width:36px;height:2px;margin-left:-18px;background:var(--gold);opacity:.6;border-radius:1px}
+#split:hover::after,#split:focus-visible::after{opacity:1}#split:focus-visible{outline:2px solid var(--gold2)}
+.tools{display:flex;flex-wrap:wrap;gap:4px;align-items:center;padding:4px 6px;background:#060d15;border-bottom:1px solid rgba(197,164,109,.14)}
+.tools button,.tools select{font:600 11px Inter,sans-serif;color:var(--text);background:#0b1520;border:1px solid var(--line);border-radius:2px;min-height:24px;padding:0 7px;cursor:pointer}
+.tools button[aria-pressed=true]{background:#2a2112;border-color:var(--gold);color:var(--gold2)}
+.tools button:focus-visible,.tools select:focus-visible{outline:2px solid var(--gold2)}
+.tools select:disabled{opacity:.45}
+.seg{display:flex}.seg button{border-radius:0;margin-left:-1px}
+.legend{margin-left:auto;display:flex;gap:10px;color:var(--dim);font-size:10.5px;white-space:nowrap}
+.legend i{display:inline-block;width:12px;height:2px;vertical-align:middle;margin-right:4px}
+#plot{position:relative}
+#chart-cv{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:crosshair}
+#xhair{position:absolute;left:0;top:0;width:180px;display:grid;grid-template-columns:auto auto;gap:2px 10px;background:rgba(6,12,19,.94);border:1px solid var(--line);padding:6px 8px;font-size:11px;pointer-events:none}
+#xhair b{grid-column:1/-1;color:var(--gold2)}#xhair span{color:var(--dim)}#xhair i{font-style:normal;text-align:right;font-weight:700}
+@media (max-width:620px){.legend{display:none}.hud .r .opt{display:none}}
+@media (max-width:420px){.tools .wide{display:none}}
+</style>
+<div id="panel">
+ <section id="scene" aria-label="Battle scene">
+  <canvas id="scene-cv" aria-label="The Black Pearl and the Kraken; the battle reflects where the price sits against the strike"></canvas>
+  <div class="hud"><div class="t">Black Pearl vs. the Kraken</div>
+   <div class="r"><span>Ref <b id="h-ref">—</b></span><span class="opt">Line <b id="h-line" style="color:var(--gold2)">—</b></span><span><b id="h-dist">—</b></span><span>⏱ <b id="h-clock">--:--</b></span></div></div>
+  <div class="chips"><span class="chip fs" id="c-fs" hidden>FINAL STAND</span><span class="chip px" id="c-px" hidden>PROXY · COINBASE</span><span class="chip rp" id="c-rp" hidden>REPLAY</span><span class="chip sim" id="c-sim" title="Reference, Coinbase and Kalshi are simulated in this build">SIM</span></div>
+  <div class="st neutral" id="state">THE BEAST AWAKENS</div>
+ </section>
+ <div id="split" role="separator" aria-orientation="horizontal" aria-label="Drag to resize scene and chart" tabindex="0"></div>
+ <div class="tools">
+  <div class="seg"><button id="t-line" aria-pressed="true">Line</button><button id="t-candle" aria-pressed="false">Candles</button></div>
+  <select id="t-iv" aria-label="Candle interval" disabled><option value="5">5s</option><option value="15" selected>15s</option><option value="30">30s</option><option value="60">1m</option><option value="300">5m</option><option value="900">15m</option></select>
+  <div class="seg wide"><button id="t-contract" aria-pressed="true">Contract</button><button id="t-history" aria-pressed="false">History</button></div>
+  <button id="t-cb" aria-pressed="true">Ghost Trail</button><button id="t-flow" aria-pressed="true" class="wide">Flow</button><button id="t-lock" aria-pressed="false" class="wide">Lock</button><button id="t-reset">Reset</button>
+  <div class="legend"><span><i style="background:#F1F3F4"></i>Reference</span><span><i style="background:#96cdff"></i>Coinbase</span><span><i style="background:#C5A46D"></i>Strike</span></div>
+ </div>
+ <div id="plot"><canvas id="chart-cv" aria-label="Price chart against the strike, with distance-to-line flow"></canvas><div id="xhair" hidden></div></div>
+</div>
+<script src="/static/wrath-of-the-kraken/js/data.js"></script>
+<script src="/static/wrath-of-the-kraken/js/battle.js"></script>
+<script src="/static/wrath-of-the-kraken/js/scene.js"></script>
+<script src="/static/wrath-of-the-kraken/js/chart.js"></script>
+<script src="/static/wrath-of-the-kraken/js/panel.js"></script>
+</body></html>

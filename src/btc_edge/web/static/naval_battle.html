@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>The Black Pearl vs. the Royal Navy — Battle for the Caribbean</title>
+<!--
+  BATTLE FOR THE CARIBBEAN — bottom-left quadrant of The Black Pearl · Kalshi Market Command.
+  READ-ONLY visualization of the active Kalshi KXBTC15M contract. It cannot trade.
+
+  URL params
+    ?kiosk=1        public stream mode (HTTP telemetry, no auth, no account data)
+    ?sim=1          DEVELOPMENT SIMULATION (no network; clearly labelled on screen)
+    &speed=10       sim clock multiplier        &simopen=1  start the sim at a window open
+    ?q=LOW|MEDIUM|HIGH|CINEMATIC|AUTO           ?perf=1     show render stats
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700&family=IBM+Plex+Mono:wght@500;600;700&display=swap" rel="stylesheet">
+<style>
+:root{--gold:#e7bd70;--gold2:#b28a4b;--ink:#e9e3d4;--mute:#8d96a0;--teal:#2fc4b2;--red:#d6454b;--bg:#05090e;--line:rgba(178,138,75,.28)}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;overflow:hidden;background:var(--bg);color:var(--ink);font:500 11px/1.2 "IBM Plex Mono",ui-monospace,Menlo,Consolas,monospace;-webkit-font-smoothing:antialiased}
+.nb{position:absolute;inset:0;display:grid;grid-template-rows:auto minmax(0,64fr) minmax(0,36fr) auto;min-width:0;min-height:0}
+/* ---------- header ---------- */
+.hd{display:flex;align-items:center;gap:10px;padding:4px 8px;border-bottom:1px solid var(--line);background:linear-gradient(#0b121a,#070c12);white-space:nowrap;overflow:hidden;min-height:24px}
+.hd .ttl{font:700 11px/1 Cinzel,serif;letter-spacing:.08em;color:var(--gold);flex:0 0 auto}
+.hd .ttl i{font-style:normal;color:#c9ced4;opacity:.9}
+.kv{display:flex;align-items:baseline;gap:4px;flex:0 0 auto}
+.kv b{font-weight:700;font-size:12px;color:#f3efe4}
+.kv small{font-size:8.5px;letter-spacing:.06em;color:var(--mute)}
+.badge{font-size:8px;letter-spacing:.06em;padding:1px 4px;border-radius:3px;border:1px solid currentColor}
+.ok{color:var(--teal)}.bad{color:var(--red)}.mid{color:var(--gold)}
+.pos{color:var(--teal)!important}.neg{color:var(--red)!important}
+.sp{flex:1 1 auto}
+#hClock b{font-size:13px;color:var(--gold)}
+#hClock.crit b{color:#ff6a5a}
+/* ---------- stage ---------- */
+.stage{position:relative;min-height:0;overflow:hidden}
+#scene{position:absolute;inset:0;display:block}
+.ov{position:absolute;left:50%;transform:translateX(-50%);pointer-events:none;text-align:center;white-space:nowrap}
+#banner{top:6px;font:700 12px/1 Cinzel,serif;letter-spacing:.14em;color:#efe6cf;text-shadow:0 1px 6px #000,0 0 14px rgba(0,0,0,.8);padding:4px 10px;border-radius:4px;background:linear-gradient(90deg,transparent,rgba(5,9,14,.55),transparent)}
+#banner small{display:block;margin-top:3px;font:700 10px/1 "IBM Plex Mono",monospace;letter-spacing:.04em}
+#banner.P{color:#8ff2e4}#banner.N{color:#ffb4a8}
+#stand{top:44px;font:700 15px/1 Cinzel,serif;letter-spacing:.3em;color:#ffd38a;text-shadow:0 0 12px rgba(255,140,40,.6),0 1px 4px #000;display:none}
+#settle{top:42%;font:700 20px/1.1 Cinzel,serif;letter-spacing:.2em;color:#f4e3b5;text-shadow:0 0 18px rgba(0,0,0,.9),0 2px 6px #000;display:none;padding:8px 18px;background:radial-gradient(ellipse at center,rgba(4,8,12,.72),rgba(4,8,12,0) 72%)}
+#settle small{display:block;margin-top:6px;font:600 10px/1.3 "IBM Plex Mono",monospace;letter-spacing:.06em;color:#cfc6b0}
+#settle.P{color:#9ef5e7}#settle.N{color:#ffc2b4}
+#warn{bottom:6px;font-size:10px;font-weight:700;letter-spacing:.05em;color:#fff;background:rgba(150,22,30,.86);border:1px solid #d6454b;border-radius:3px;padding:3px 8px;display:none}
+#warn.amber{background:rgba(120,84,20,.88);border-color:var(--gold)}
+#toast{top:6px;left:auto;right:8px;transform:none;font-size:9.5px;letter-spacing:.04em;background:rgba(8,13,19,.88);border:1px solid var(--line);border-radius:4px;padding:4px 8px;display:none;text-align:right}
+#simTag{top:6px;left:8px;transform:none;font-size:9px;font-weight:700;letter-spacing:.1em;color:#120d06;background:var(--gold);border-radius:3px;padding:2px 6px;display:none}
+#perf{bottom:6px;left:8px;transform:none;font-size:9px;color:#9fb;background:rgba(0,0,0,.6);padding:2px 5px;display:none}
+/* ---------- chart ---------- */
+.chartbox{position:relative;min-height:0;border-top:1px solid var(--line)}
+#chart{position:absolute;inset:0;display:block}
+/* ---------- footer ---------- */
+.ft{display:flex;align-items:center;gap:10px;padding:3px 8px;border-top:1px solid var(--line);background:#070c12;white-space:nowrap;overflow:hidden;min-height:21px;font-size:9.5px}
+.ft .kv b{font-size:10.5px}
+.q{display:flex;gap:2px;flex:0 0 auto}
+.q button{font:700 8.5px/1 "IBM Plex Mono",monospace;letter-spacing:.05em;color:var(--mute);background:transparent;border:1px solid rgba(178,138,75,.3);border-radius:3px;padding:3px 5px;cursor:pointer}
+.q button.on{color:#120d06;background:var(--gold);border-color:var(--gold)}
+.q button:focus-visible{outline:1px solid var(--gold);outline-offset:1px}
+@media (max-width:760px){.hide-s{display:none!important}.hd .ttl i{display:none}}
+@media (max-width:560px){.hide-xs{display:none!important}}
+@media (prefers-reduced-motion:reduce){#stand{animation:none}}
+</style>
+</head>
+<body>
+<div class="nb" id="nb">
+  <header class="hd" aria-label="Battle market summary">
+    <span class="ttl">THE BLACK PEARL <i>VS. THE ROYAL NAVY</i></span>
+    <span class="kv" title="Live reference price"><small id="hRefSrc">REF</small><b id="hRef">—</b></span>
+    <span class="kv" title="Official Kalshi strike"><small>STRIKE</small><b id="hStrike">—</b><span class="badge mid" id="hStrikeBadge">…</span></span>
+    <span class="kv" title="Reference price minus strike"><small>Δ</small><b id="hDist">—</b></span>
+    <span class="kv" id="hClock" title="Time to the official Kalshi close"><small>CLOSE</small><b id="hClockV">--:--</b></span>
+    <span class="sp"></span>
+    <span class="kv hide-s" title="Active contract"><small id="hTicker">—</small></span>
+    <span class="badge" id="hFeed">CONNECTING</span>
+  </header>
+  <section class="stage" id="stage">
+    <canvas id="scene" role="img" aria-label="Cinematic boarding battle between the Black Pearl and a Royal Navy warship, driven by the live Kalshi strike relationship"></canvas>
+    <div class="ov" id="banner" aria-live="polite">CONTESTED WATERS</div>
+    <div class="ov" id="stand">FINAL STAND</div>
+    <div class="ov" id="settle" aria-live="polite"></div>
+    <div class="ov" id="toast" aria-live="polite"></div>
+    <div class="ov" id="warn" role="status"></div>
+    <div class="ov" id="simTag">DEVELOPMENT SIMULATION — NOT LIVE DATA</div>
+    <div class="ov" id="perf"></div>
+  </section>
+  <section class="chartbox" id="chartbox">
+    <canvas id="chart" role="img" aria-label="Price relative to the official Kalshi strike for the active 15-minute window"></canvas>
+  </section>
+  <footer class="ft">
+    <span class="kv"><small>YES</small><b id="fYes">—</b><small>NO</small><b id="fNo">—</b></span>
+    <span class="badge" id="fCb">COINBASE —</span>
+    <span class="kv hide-xs"><small>BATTLE</small><b id="fAdv">—</b></span>
+    <span class="kv hide-s" title="Share of deck length held by the Pearl in the animation. Cinematic only — NOT a probability."><small>CINEMATIC TERRITORY</small><b id="fTerr">—</b></span>
+    <span class="kv hide-s" id="fProxyWrap" style="display:none" title="Coinbase proxy of the settlement-minute average. Kalshi settles on CF Benchmarks BRTI, not Coinbase."><small>PROXY 60s AVG</small><b id="fProxy">—</b></span>
+    <span class="sp"></span>
+    <span class="q" role="group" aria-label="Render quality">
+      <button data-q="AUTO">AUTO</button><button data-q="LOW">LOW</button><button data-q="MEDIUM">MED</button><button data-q="HIGH">HIGH</button><button data-q="CINEMATIC">CINE</button>
+    </span>
+  </footer>
+</div>
+<script src="/static/js/naval-battle/market-engine.js?v=1"></script>
+<script src="/static/js/naval-battle/data-feed.js?v=1"></script>
+<script src="/static/js/naval-battle/price-chart.js?v=1"></script>
+<script src="/static/js/naval-battle/battle-art.js?v=1"></script>
+<script src="/static/js/naval-battle/battle-scene.js?v=1"></script>
+<script src="/static/js/naval-battle/main.js?v=1"></script>
+</body>
+</html>

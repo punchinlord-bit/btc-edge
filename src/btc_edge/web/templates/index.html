@@ -57,6 +57,7 @@
           <button class="tf-btn" data-timeframe="4h">4H</button>
           <button class="tf-btn" data-timeframe="1d">1D</button>
         </div>
+        <button id="quadFullscreen" class="tool-button quad-btn" type="button" aria-label="Launch 4-quadrant fullscreen view" title="Launch 4-Quad Fullscreen">⛶ 4-QUAD</button>
         <div class="live-pill"><i class="pulse-dot"></i><b id="liveLabel">CONNECTING</b><span id="utcClock">--:--:-- UTC</span><span class="block-number">BLOCK <b id="blockNumber">—</b></span></div>
       </div>
     </header>
@@ -87,15 +88,23 @@
     </section>
 
     <main>
-      <section class="chart-panel panel-frame">
-        <div class="chart-heading"><div><span class="section-emblem">⚓</span><span class="section-title">BTC 15 MINUTE VOYAGE (BITCOIN ONLY · COINBASE PRICE)</span></div><a class="tool-button" href="./boat.html" target="_blank" rel="noopener">OPEN FULL SCREEN</a></div>
-        <iframe class="voyage" src="/static/boat.html" title="Pirate ship riding the live Bitcoin price"></iframe>
+      <section class="chart-panel panel-frame quad q-tl">
+        <div class="chart-heading"><div><span class="section-emblem">⚓</span><span class="section-title">THE BLACK PEARL — GHOST VOYAGE (BTC 15M · COINBASE PRICE)</span></div><a class="tool-button" href="./boat.html" target="_blank" rel="noopener">OPEN FULL SCREEN</a></div>
+        <iframe class="voyage" src="/static/boat.html" title="The Black Pearl ghost voyage: pirate ship riding the live Bitcoin price"></iframe>
       </section>
-      <section class="chart-panel panel-frame">
-        <div class="chart-heading"><div><span class="section-emblem">⚓</span><span class="section-title">BLACK PEARL vs ROYAL NAVY — 15M BTC TACTICAL RADAR</span></div><a class="tool-button" href="/naval" target="_blank" rel="noopener">OPEN FULL SCREEN</a></div>
-        <iframe class="voyage" src="/naval?v=2" allow="fullscreen" title="Black Pearl vs Royal Navy tactical radar of live BTC microstructure"></iframe>
+      <section class="chart-panel panel-frame quad q-bl">
+        <div class="chart-heading"><div><span class="section-emblem">⚓</span><span class="section-title">BLACK PEARL vs ROYAL NAVY — BATTLE FOR THE CARIBBEAN</span></div><a class="tool-button" href="/static/naval_battle.html" target="_blank" rel="noopener">OPEN FULL SCREEN</a></div>
+        <iframe class="voyage" src="/static/naval_battle.html?v=1" allow="fullscreen" title="Black Pearl vs Royal Navy boarding battle driven by the live Kalshi BTC 15-minute strike"></iframe>
       </section>
-      <section class="chart-panel panel-frame">
+      <section class="chart-panel panel-frame quad q-tr">
+        <div class="chart-heading"><div><span class="section-emblem">🧭</span><span class="section-title">BLACK PEARL — DEAD RECKONING TERMINAL (KALSHI BTC 15M)</span></div><a class="tool-button" href="/terminal/chart" target="_blank" rel="noopener">OPEN FULL SCREEN</a></div>
+        <iframe class="voyage" src="/terminal/chart" title="Black Pearl Dead Reckoning: live Kalshi BTC 15m contract, strike line and 5s-15m candles"></iframe>
+      </section>
+      <section class="chart-panel panel-frame quad q-br">
+        <div class="chart-heading"><div><span class="section-emblem">🐙</span><span class="section-title">WRATH OF THE KRAKEN — LIVE BTC 15M BATTLE</span></div><a class="tool-button" href="/wrath-of-the-kraken" target="_blank" rel="noopener">OPEN FULL SCREEN</a></div>
+        <iframe class="voyage" src="/wrath-of-the-kraken/panel" title="Wrath of the Kraken: the Black Pearl battles the Kraken over the live Kalshi BTC 15-minute strike"></iframe>
+      </section>
+      <section class="chart-panel panel-frame quad-aux">
         <div class="chart-heading">
           <div><span class="section-emblem">☠</span><span class="section-title" id="chartTitle">BTC / USD — 15 MINUTE CANDLESTICKS</span></div>
           <div class="chart-tools">
@@ -121,7 +130,7 @@
         <div class="chart-statusline"><span id="chartStatus">Waiting for candle stream…</span><span id="chartLastUpdated">LAST UPDATE —</span></div>
       </section>
 
-      <section class="bottom-grid" aria-label="Market intelligence">
+      <section class="bottom-grid quad-aux" aria-label="Market intelligence">
         <article class="intel-card panel-frame">
           <div class="card-heading"><span>01</span> MARKET INSIGHTS</div>
           <dl class="data-list">
@@ -211,6 +220,7 @@
 
     <footer class="footer"><span>THE BLACK PEARL TRADING TERMINAL</span><span class="footer-motto">SAIL SMART <b>•</b> TRADE STRONG</span><span id="footerMode">CONNECTING</span></footer>
   </div>
+  <button id="quadExit" class="quad-exit" type="button" hidden aria-label="Exit fullscreen 4-quadrant view">✕ EXIT FULLSCREEN</button>
   <script type="module" src="/static/js/app.js"></script>
   <script>
     // Kraken Mode kill-switch control (authenticated via DASHBOARD_API_KEY).
@@ -348,6 +358,42 @@
 
       btn.addEventListener('click', toggle);
       fetchState();
+    })();
+  </script>
+  <script>
+    // 4-Quadrant Fullscreen launcher (read-only view toggle; never touches trading).
+    (function () {
+      'use strict';
+      var btn = document.getElementById('quadFullscreen');
+      var exit = document.getElementById('quadExit');
+      if (!btn || !exit) return;
+
+      function fullscreenEl() {
+        return document.fullscreenElement || document.webkitFullscreenElement || null;
+      }
+      function enter() {
+        document.documentElement.setAttribute('data-quad', '1');
+        exit.hidden = false;
+        var el = document.documentElement;
+        var rfs = el.requestFullscreen || el.webkitRequestFullscreen || el.mozRequestFullScreen || el.msRequestFullscreen;
+        if (rfs) { try { rfs.call(el); } catch (e) { /* fall back to in-page quad layout */ } }
+      }
+      function leave() {
+        document.documentElement.removeAttribute('data-quad');
+        exit.hidden = true;
+        var ex = document.exitFullscreen || document.webkitExitFullscreen || document.mozCancelFullScreen || document.msExitFullscreen;
+        if (ex && fullscreenEl()) { try { ex.call(document); } catch (e) { /* already left */ } }
+      }
+      function onFsChange() {
+        // Esc (or any native exit) must cleanly restore the normal dashboard.
+        if (!fullscreenEl()) { document.documentElement.removeAttribute('data-quad'); exit.hidden = true; }
+      }
+      btn.addEventListener('click', enter);
+      exit.addEventListener('click', leave);
+      document.addEventListener('fullscreenchange', onFsChange);
+      document.addEventListener('webkitfullscreenchange', onFsChange);
+      // ?quad=1 opens directly into the 4-quadrant layout on load.
+      if (new URLSearchParams(location.search).get('quad') === '1') enter();
     })();
   </script>
 </body>

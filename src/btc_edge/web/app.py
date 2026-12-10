@@ -1196,6 +1196,43 @@ def boat() -> HTMLResponse:
             "Expires": "0",
         },
     )
+@app.get("/wrath-of-the-kraken", response_class=HTMLResponse)
+def wrath_of_the_kraken() -> HTMLResponse:
+    """Wrath of the Kraken — read-only cinematic BTC 15m battle panel (full view).
+
+    The panel reads GET /api/dead-reckoning/* (the Dead Reckoning Terminal spine)
+    and never places, amends or cancels orders. It is a static asset with no
+    backend import, so it can never take the dashboard down.
+    """
+    path = STATIC_DIR / "wrath-of-the-kraken" / "index.html"
+    if not path.exists():
+        return HTMLResponse("<html><body><h1>Wrath of the Kraken</h1><p>Panel missing.</p></body></html>")
+    return HTMLResponse(
+        path.read_text(encoding="utf-8"),
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )
+
+
+@app.get("/wrath-of-the-kraken/panel", response_class=HTMLResponse)
+def wrath_of_the_kraken_panel() -> HTMLResponse:
+    """Wrath of the Kraken — compact embeddable panel (scene + chart only)."""
+    path = STATIC_DIR / "wrath-of-the-kraken" / "panel.html"
+    if not path.exists():
+        return HTMLResponse("<html><body><h1>Wrath of the Kraken</h1><p>Panel missing.</p></body></html>")
+    return HTMLResponse(
+        path.read_text(encoding="utf-8"),
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )
+
+
 
 
 @app.get("/ops", response_class=HTMLResponse)
@@ -1372,3 +1409,29 @@ if _trial_kraken_enabled():
             import logging
             logging.getLogger("trial_kraken").warning("trial kraken store init failed: %s", exc)
 
+
+
+# --- THE BLACK PEARL — Dead Reckoning Terminal (read-only) --------------------
+# Adds GET /terminal, GET /api/dead-reckoning/* and WS /ws/dead-reckoning. The
+# module never places orders and starts its own read-only feeds lazily on first
+# request. Wrapped so an import problem can never take down the dashboard.
+try:
+    from btc_edge.dead_reckoning.routes import create_dead_reckoning_router
+
+    app.include_router(
+        create_dead_reckoning_router(
+            require_auth,
+            lambda: os.getenv("DASHBOARD_API_KEY", "") or _settings.dashboard_api_key,
+        )
+    )
+
+    @app.on_event("shutdown")
+    async def _dead_reckoning_shutdown() -> None:
+        from btc_edge.dead_reckoning.service import _SERVICE
+
+        if _SERVICE is not None:
+            await _SERVICE.stop()
+except Exception as _dr_exc:  # noqa: BLE001 - optional surface
+    import logging
+
+    logging.getLogger("dead_reckoning").warning("Dead Reckoning Terminal disabled: %s", _dr_exc)

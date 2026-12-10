@@ -170,3 +170,53 @@ html[data-kiosk="1"] .gauge-verdict span{font-size:clamp(7px,.6vw,10px)}
 /* lift the heartbeat clear of the slim footer on stream */
 html[data-kiosk="1"] .kiosk-heartbeat{bottom:26px}
 
+/* ---- 4-Quadrant Fullscreen Stage (desktop launcher) --------------------- */
+/* The launcher button is desktop-only and unobtrusive (hidden on narrow screens). */
+.quad-btn{display:none}
+@media (min-width:768px){
+  .quad-btn{display:inline-flex;align-items:center;gap:5px;color:var(--gold-bright);border-color:#8b7048}
+}
+/* Exit control: fixed to the top-right of the stage, shown only in quad mode. */
+.quad-exit{
+  position:fixed;top:12px;right:14px;z-index:200;
+  display:inline-flex;align-items:center;gap:7px;
+  padding:8px 13px;cursor:pointer;
+  color:#f2d28f;background:#241c0c;border:1px solid #8c7048;border-radius:6px;
+  font:600 11px "IBM Plex Mono",monospace;letter-spacing:1px;
+  box-shadow:0 4px 16px #000a;
+}
+.quad-exit:hover{color:#fff0c2;border-color:var(--gold-bright)}
+.quad-exit[hidden]{display:none!important}
+
+/* The stage: only the four quadrants, zero scroll, full viewport. */
+html[data-quad="1"]{height:100%}
+html[data-quad="1"] body{width:100vw;height:100vh;margin:0;padding:0;overflow:hidden}
+html[data-quad="1"] .app-shell{width:100vw;max-width:none;height:100vh;margin:0}
+html[data-quad="1"] .topbar,
+html[data-quad="1"] .kraken-mode-panel,
+html[data-quad="1"] .rough-seas-panel,
+html[data-quad="1"] .ticker-bar,
+html[data-quad="1"] .hero-metrics,
+html[data-quad="1"] .footer,
+html[data-quad="1"] .quad-aux{display:none}
+
+html[data-quad="1"] main{
+  display:grid;
+  grid-template-columns:minmax(0,1fr) minmax(0,1fr);
+  grid-template-rows:minmax(0,1fr) minmax(0,1fr);
+  gap:6px;padding:6px;
+  width:100vw;height:100vh;
+  box-sizing:border-box;margin:0;
+}
+html[data-quad="1"] .chart-panel.quad{
+  display:flex;flex-direction:column;
+  margin:0;padding:6px 8px 4px;
+  min-width:0;min-height:0;overflow:hidden;
+}
+html[data-quad="1"] .q-tl{grid-area:1 / 1}
+html[data-quad="1"] .q-tr{grid-area:1 / 2}
+html[data-quad="1"] .q-bl{grid-area:2 / 1}
+html[data-quad="1"] .q-br{grid-area:2 / 2}
+html[data-quad="1"] .chart-panel.quad .chart-heading{padding:0 2px 4px}
+html[data-quad="1"] .chart-panel.quad .voyage{flex:1 1 auto;width:100%;height:auto;min-height:0}
+

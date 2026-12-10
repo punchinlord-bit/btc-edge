@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#070B10">
+  <title>The Black Pearl — Dead Reckoning Terminal</title>
+  <link rel="icon" href="/static/favicon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@500;600;700&family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/css/dead-reckoning.css">
+</head>
+<body class="dr">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <linearGradient id="brassGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#E2C48E"/><stop offset=".55" stop-color="#C5A46D"/><stop offset="1" stop-color="#80663D"/>
+    </linearGradient>
+    <symbol id="i-fullscreen" viewBox="0 0 16 16"><path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4" fill="none" stroke="currentColor" stroke-width="1.4"/></symbol>
+    <symbol id="i-reset" viewBox="0 0 16 16"><path d="M3 8a5 5 0 1 0 1.5-3.6M3 2.5V5h2.5" fill="none" stroke="currentColor" stroke-width="1.4"/></symbol>
+    <symbol id="i-scale" viewBox="0 0 16 16"><path d="M8 1.5v13M5 4l3-2.5L11 4M5 12l3 2.5 3-2.5" fill="none" stroke="currentColor" stroke-width="1.4"/></symbol>
+    <symbol id="i-sextant" viewBox="0 0 16 16"><path d="M2 13 8 2l6 11M4 9.5h8M8 2v11" fill="none" stroke="currentColor" stroke-width="1.3"/></symbol>
+  </defs>
+</svg>
+
+<div class="dr-shell">
+  <!-- ═══════════════════════════ HEADER ═══════════════════════════ -->
+  <header class="dr-top">
+    <div class="dr-brand">
+      <svg class="dr-emblem" viewBox="0 0 96 96" role="img" aria-label="The Black Pearl emblem">
+        <circle cx="48" cy="48" r="45" fill="#0B121A" stroke="url(#brassGrad)" stroke-width="1.6"/>
+        <circle cx="48" cy="48" r="39" fill="none" stroke="#80663D" stroke-width=".6" stroke-dasharray="1 3.2"/>
+        <g stroke="#80663D" stroke-width=".8">
+          <path d="M48 3v8M48 85v8M3 48h8M85 48h8"/>
+          <path d="M16.2 16.2l5 5M74.8 74.8l5 5M16.2 79.8l5-5M74.8 21.2l5-5" stroke-width=".5"/>
+        </g>
+        <path d="M48 9l2.6 7.4h-5.2z" fill="#C5A46D"/>
+        <!-- ghost ship: hull, three masts, tattered sails -->
+        <g fill="none" stroke="#C5A46D" stroke-linejoin="round" stroke-linecap="round">
+          <path d="M23 58h50l-6 9H30z" fill="#070B10" stroke-width="1.4"/>
+          <path d="M30 58V31M48 58V22M64 58V32" stroke-width="1.1"/>
+          <path d="M31 33c5 1 9 3 11 6-2 3-6 5-11 6M31 46c4 1 7 2 9 4-2 2-5 3-9 4" stroke-width=".9" stroke="#E7E9E8" opacity=".75"/>
+          <path d="M49 24c6 1 11 4 13 8-2 3-6 5-13 6M49 40c5 1 9 3 11 6-2 3-6 4-11 5" stroke-width=".9" stroke="#E7E9E8" opacity=".85"/>
+          <path d="M65 34c4 1 7 3 8 5-1 2-4 4-8 5M65 47c3 1 5 2 6 3-1 2-3 3-6 3" stroke-width=".9" stroke="#E7E9E8" opacity=".7"/>
+          <path d="M48 22l-3-3h6zM30 31l-2-2h4z" fill="#C5A46D" stroke="none"/>
+        </g>
+        <path d="M20 70c7-2 14 2 21 0s14-2 21 0 14 2 21 0" fill="none" stroke="#36D6B5" stroke-width=".8" opacity=".55"/>
+        <!-- small minted-coin detail -->
+        <g transform="translate(48 77)">
+          <circle r="5.2" fill="#0B121A" stroke="#C5A46D" stroke-width=".8"/>
+          <path d="M-1.4-3v6M.9-3v6M-2.4-2.2h3.1c1.2 0 1.8.6 1.8 1.4S1.9.6.7.6h-3.1M-2.4.6h3.4c1.3 0 2 .6 2 1.4s-.7 1.4-2 1.4h-3.4" fill="none" stroke="#C5A46D" stroke-width=".55" transform="scale(.85)"/>
+        </g>
+      </svg>
+      <div class="dr-brand-copy">
+        <div class="dr-name">THE BLACK PEARL</div>
+        <div class="dr-product">DEAD RECKONING TERMINAL</div>
+        <div class="dr-sub">BITCOIN MARKET INTELLIGENCE · KALSHI 15M</div>
+      </div>
+    </div>
+    <svg class="dr-ghostship" viewBox="0 0 520 120" aria-hidden="true">
+      <path d="M0 98c40-6 80 6 120 0s80-6 120 0 80 6 120 0 80-6 160 0" fill="none" stroke="#36D6B5" stroke-opacity=".18"/>
+      <g fill="none" stroke="#C5A46D" stroke-opacity=".16" stroke-width="1.2">
+        <path d="M150 88h220l-26 16H178z"/>
+        <path d="M190 88V30M260 88V14M320 88V34"/>
+        <path d="M192 34c18 3 30 9 36 18-6 8-18 13-36 15M262 18c22 4 38 12 44 24-6 10-22 16-44 18M322 38c14 3 23 8 27 14-4 6-13 10-27 11"/>
+      </g>
+      <g stroke="#80663D" stroke-opacity=".22" stroke-width=".6">
+        <path d="M40 20h120M40 20v80M470 10v90M400 30h110"/>
+      </g>
+    </svg>
+    <div class="dr-top-right">
+      <span id="modeBadge" class="dr-badge">CONNECTING</span>
+      <div class="dr-clock"><span>UTC</span><b id="clkUtc">--:--:--</b></div>
+      <div class="dr-clock"><span id="etLabel">ET</span><b id="clkEt">--:--:--</b></div>
+      <div class="dr-seg" id="tzSeg" role="group" aria-label="Display time zone">
+        <button data-v="ET" type="button">ET</button><button data-v="UTC" type="button">UTC</button>
+      </div>
+    </div>
+  </header>
+
+  <div id="demoBanner" class="dr-banner demo" hidden><b>DEMO MODE</b><span>Synthetic fixture data loaded via DEAD_RECKONING_DEMO_FIXTURE. Nothing on this screen is live market data.</span></div>
+  <div id="benchBanner" class="dr-banner warn" hidden></div>
+  <div id="liveReturn" class="dr-banner hist" hidden><span id="liveReturnText"></span><button id="liveReturnBtn" type="button">RETURN TO LIVE CONTRACT</button></div>
+
+  <!-- ═══════════════════════════ RIBBON ═══════════════════════════ -->
+  <section class="dr-ribbon" aria-label="Key market readings">
+    <div class="dr-cell ref" id="refCell"><div class="lbl" id="refLabel">REFERENCE PRICE</div><div class="val" id="refValue">—</div><div class="sub" id="refSub">connecting…</div></div>
+    <div class="dr-cell strike"><div class="lbl">PRICE TO BEAT</div><div class="val" id="strikeValue">—</div><div class="sub" id="strikeSub">—</div></div>
+    <div class="dr-cell dist" id="distCell"><div class="lbl" id="distLabel">DISTANCE</div><div class="val" id="distValue">—</div><div class="sub" id="distSub">—</div></div>
+    <div class="dr-cell cd" id="cdCell" data-urgency="normal"><div class="lbl" id="cdLabel">TIME UNTIL CLOSE</div><div class="val" id="cdValue">--:--</div><div class="sub" id="cdSub">—</div></div>
+    <div class="dr-cell avg"><div class="lbl" id="avgLabel">BRTI 60s AVG</div><div class="val" id="avgValue">—</div><div class="sub" id="avgSub">—</div></div>
+  </section>
+
+  <!-- ═══════════════════════════ WORKSPACE ═══════════════════════════ -->
+  <main class="dr-grid">
+    <section class="dr-panel dr-chartpanel" id="chartPanel" aria-label="Bitcoin price chart">
+      <div class="dr-panel-head">
+        <div class="dr-title">
+          <h2>ACTIVE KALSHI BTC 15M CONTRACT</h2>
+          <span class="dr-ticker" id="chartTicker">—</span>
+          <span class="dr-phase" id="phaseChip">—</span>
+        </div>
+        <div class="dr-toolbar">
+          <div class="dr-seg" id="tfSeg" role="group" aria-label="Candle interval">
+            <button data-v="5" type="button">5S</button><button data-v="15" type="button">15S</button><button data-v="30" type="button">30S</button>
+            <button data-v="60" type="button">1M</button><button data-v="300" type="button">5M</button><button data-v="900" type="button">15M</button>
+          </div>
+          <div class="dr-seg" id="srcSeg" role="group" aria-label="Price source">
+            <button data-v="auto" type="button" title="BRTI when available, otherwise Coinbase (labelled proxy)">AUTO</button>
+            <button data-v="BRTI" type="button">BRTI</button><button data-v="COINBASE" type="button">COINBASE</button>
+          </div>
+          <div class="dr-seg" id="modeSeg" role="group" aria-label="Display mode">
+            <button data-v="candles" type="button">CANDLES</button><button data-v="line" type="button">LINE</button>
+          </div>
+          <button class="dr-tog" id="overlayBtn" type="button" title="Coinbase BTC-USD overlay (secondary)">CB OVERLAY</button>
+          <button class="dr-tog" id="historyBtn" type="button" title="Previous contract boundaries and strikes">PAST WINDOWS</button>
+          <button class="dr-tog" id="entryBtn" type="button" title="Click, then click the chart to mark your entry price (stored in this browser, per contract)">SET ENTRY</button>
+          <button class="dr-tog" id="levelsBtn" type="button" title="Target, entry, support/resistance, surge &amp; flip markers, 1σ range to close">GUIDES</button>
+          <button class="dr-tog" id="alertsBtn" type="button" title="Explosive-move, flip, slippage and settlement cautions">ALERTS</button>
+          <details class="dr-menu" id="indMenu">
+            <summary><svg width="13" height="13"><use href="#i-sextant"/></svg> INSTRUMENTS</summary>
+            <div class="dr-menu-body">
+              <div class="grp">OVERLAYS</div>
+              <label><input type="checkbox" value="ema9"> EMA 9</label>
+              <label><input type="checkbox" value="ema21"> EMA 21</label>
+              <label><input type="checkbox" value="ema50"> EMA 50</label>
+              <label><input type="checkbox" value="bb"> Bollinger 20, 2σ</label>
+              <label><input type="checkbox" value="vwap" data-needs-volume> VWAP (from contract open)</label>
+              <label><input type="checkbox" value="volume" data-needs-volume> Volume</label>
+              <div class="grp">LOWER PANE</div>
+              <label><input type="radio" name="pane" value=""> None</label>
+              <label><input type="radio" name="pane" value="rsi"> RSI 14</label>
+              <label><input type="radio" name="pane" value="atr"> ATR 14</label>
+              <label><input type="radio" name="pane" value="mom"> Momentum 10</label>
+              <p class="note">Order-book imbalance is shown in the Captain's Compass. Volume-based instruments need trade volume and are disabled on BRTI.</p>
+            </div>
+          </details>
+          <button class="dr-icon" id="resetBtn" type="button" title="Reset view to active contract"><svg width="15" height="15"><use href="#i-reset"/></svg></button>
+          <button class="dr-icon" id="autoBtn" type="button" title="Auto-scale price"><svg width="15" height="15"><use href="#i-scale"/></svg></button>
+          <button class="dr-icon" id="fsBtn" type="button" title="Fullscreen"><svg width="15" height="15"><use href="#i-fullscreen"/></svg></button>
+        </div>
+      </div>
+      <div class="dr-legend" id="legend"></div>
+      <div class="dr-flow" id="flowBar" aria-label="Flow guides"></div>
+      <div class="dr-chartwrap">
+        <div id="priceChart" class="dr-chart"></div>
+        <div id="cautions" class="dr-toasts" aria-live="polite"></div><div id="priceOverlay" class="dr-overlay" aria-hidden="true"></div>
+      </div>
+      <div id="paneWrap" class="dr-pane" hidden><div id="instrPane" class="dr-chart"></div></div>
+      <div class="dr-srcnote" id="srcNote"></div>
+    </section>
+
+    <aside class="dr-panel dr-compass" id="compass" aria-label="Captain's Compass">
+      <div class="dr-panel-head">
+        <h2>CAPTAIN'S COMPASS</h2>
+        <button id="compassToggle" class="dr-collapse" type="button" aria-expanded="false" aria-controls="compassBody">MARKET DETAIL</button>
+      </div>
+      <div class="dr-compass-body" id="compassBody">
+        <div class="dr-dial">
+          <svg viewBox="0 0 200 200" role="img" aria-label="YES contract price dial, 0 to 100 cents">
+            <circle cx="100" cy="100" r="96" fill="#0B121A" stroke="url(#brassGrad)" stroke-width="1.2"/>
+            <circle cx="100" cy="100" r="80" fill="none" stroke="#1A2732" stroke-width="12"/>
+            <path id="dialArc" d="M 43.4 156.6 A 80 80 0 1 1 156.6 156.6" fill="none" stroke="#2A3A46" stroke-width="12"/>
+            <g id="dialTicks" stroke="#80663D" stroke-width="1"></g>
+            <text x="38" y="178" class="dial-lbl">0¢</text><text x="100" y="12" class="dial-lbl" text-anchor="middle">50¢</text><text x="152" y="178" class="dial-lbl">100¢</text>
+            <line id="dialBid" stroke="#36D6B5" stroke-opacity=".55" stroke-width="2" opacity="0"/>
+            <line id="dialAsk" stroke="#36D6B5" stroke-opacity=".55" stroke-width="2" opacity="0"/>
+            <line id="dialLast" stroke="#C5A46D" stroke-width="2" opacity="0"/>
+            <line id="dialMid" stroke="#36D6B5" stroke-width="3.2" stroke-linecap="round" opacity="0"/>
+            <circle cx="100" cy="100" r="44" fill="#070B10" stroke="#80663D" stroke-width=".8"/>
+            <text id="dialValue" x="100" y="104" text-anchor="middle" class="dial-val">—</text>
+            <text id="dialCaption" x="100" y="122" text-anchor="middle" class="dial-cap">YES MID · CONTRACT-IMPLIED</text>
+          </svg>
+          <p class="dr-fine">Contract-implied price from the Kalshi order book. Not a calibrated probability and not a trading signal.</p>
+        </div>
+        <div class="dr-quotes">
+          <div><span>YES BID</span><b id="qYesBid">—</b><em id="qYesBidSz"></em></div>
+          <div><span>YES ASK</span><b id="qYesAsk">—</b><em id="qYesAskSz"></em></div>
+          <div><span>NO BID</span><b id="qNoBid">—</b></div>
+          <div><span>NO ASK</span><b id="qNoAsk">—</b></div>
+          <div><span>LAST</span><b id="qLast">—</b></div>
+          <div><span>SPREAD</span><b id="qSpread">—</b></div>
+          <div><span>VOLUME</span><b id="qVol">—</b></div>
+          <div><span>OPEN INT.</span><b id="qOi">—</b></div>
+        </div>
+        <div class="dr-sec">ORDER BOOK <small>YES bids · YES asks implied from NO bids</small></div>
+        <table class="dr-book"><thead><tr><th>SIZE</th><th>BID</th><th>ASK</th><th>SIZE</th></tr></thead><tbody id="bookBody"></tbody></table>
+        <div class="dr-sec">MARKET PRESSURE <small>visible book, top 5 levels</small></div>
+        <div class="dr-imb"><div class="dr-imb-track"><span class="mid"></span><span id="imbFill"></span></div><div class="dr-imb-lbl"><span>NO</span><span id="imbText">—</span><span>YES</span></div></div>
+        <div class="dr-kv"><span>RECENT ACTIVITY</span><b id="qActivity">—</b></div>
+        <div class="dr-kv"><span>REFERENCE vs STRIKE</span><b id="cDist">—</b></div>
+        <details class="dr-rules"><summary>SETTLEMENT RULE (VERIFIED)</summary><p id="rulesText"></p></details>
+      </div>
+    </aside>
+
+    <section class="dr-panel dr-contract" aria-label="Kalshi contract price chart">
+      <div class="dr-panel-head">
+        <div class="dr-title"><h2>KALSHI CONTRACT PRICE</h2><span class="dr-unit">CENTS · SEPARATE AXIS</span></div>
+        <div class="dr-toolbar">
+          <button class="dr-tog" id="cSpreadBtn" type="button">BID/ASK</button>
+          <button class="dr-tog" id="cNoBtn" type="button">NO MID</button>
+          <button class="dr-tog" id="cVolBtn" type="button">VOLUME</button>
+        </div>
+      </div>
+      <div class="dr-chartwrap small"><div id="contractChart" class="dr-chart"></div></div>
+      <div class="dr-srcnote" id="contractNote"></div>
+    </section>
+
+    <section class="dr-panel dr-intel" aria-label="Reference comparison">
+      <div class="dr-panel-head"><h2>REFERENCE COMPARISON</h2><span class="dr-unit">BRTI · COINBASE · TIMESTAMPS</span></div>
+      <div class="dr-cmp">
+        <div class="c"><span>OFFICIAL · BRTI</span><b id="cmpOfficial">—</b><em id="cmpOfficialTs">—</em></div>
+        <div class="c"><span>COINBASE BTC-USD</span><b id="cmpCb" class="silver">—</b><em id="cmpCbTs">—</em></div>
+        <div class="c"><span>DIFFERENCE (CB − BRTI)</span><b id="cmpDiff">—</b><em><span id="cmpPct">—</span> · <span id="cmpSkew"></span></em></div>
+        <div class="c"><span>DATA AGE</span><b><span id="cmpAgeOff">—</span> / <span id="cmpAgeCb">—</span></b><em>BRTI / COINBASE (since local receipt)</em></div>
+        <div class="c"><span>COINBASE BOOK</span><b id="cmpCbBook" class="small">—</b><em id="cmpVol">—</em></div>
+      </div>
+      <p class="dr-fine">A price difference is not evidence of a timing advantage. BRTI aggregates several exchanges, including Coinbase.</p>
+      <div class="dr-ll">
+        <div class="dr-ll-head"><h3>LEAD / LAG INTELLIGENCE</h3><button class="dr-tog" id="llBtn" type="button">MEASURE</button></div>
+        <div id="llBody" hidden>
+          <div class="dr-ll-grid">
+            <div><div class="dr-sec">EVENT-TIME BASIS <small>source timestamps</small></div><div id="llEvent" class="muted">measuring…</div></div>
+            <div><div class="dr-sec">ARRIVAL-TIME BASIS <small>local receipt, includes network</small></div><div id="llReceipt" class="muted">measuring…</div></div>
+          </div>
+          <p class="dr-fine">Return cross-correlation on a 1 s grid (stale points excluded), Fisher-z 95% intervals. Historical correlation is not a guaranteed predictive edge.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="dr-panel dr-log" aria-label="Captain's Log">
+      <div class="dr-panel-head"><h2>THE CAPTAIN'S LOG</h2><span class="dr-unit">RECENTLY CLOSED 15-MINUTE MARKETS · OFFICIAL KALSHI OUTCOMES</span></div>
+      <div class="dr-tablewrap">
+        <table class="dr-ledger">
+          <thead><tr><th>OPEN</th><th>CLOSE</th><th class="num">STRIKE</th><th class="num">EXPIRATION VALUE</th><th class="num">DIFF</th><th>OUTCOME</th><th>TICKER</th><th>STATUS</th></tr></thead>
+          <tbody id="ledgerBody"><tr><td colspan="8" class="muted">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer class="dr-status" id="statusStrip" aria-live="polite"></footer>
+</div>
+
+<dialog id="keyDialog" class="dr-dialog">
+  <form id="keyForm" method="dialog">
+    <h3>DASHBOARD ACCESS KEY</h3>
+    <p>This terminal uses the same access key as the Black Pearl dashboard. It is stored only in this browser.</p>
+    <input id="keyInput" type="password" autocomplete="current-password" placeholder="DASHBOARD_API_KEY" required>
+    <button type="submit">UNLOCK</button>
+  </form>
+</dialog>
+
+<script src="/static/js/lightweight-charts.js"></script>
+<script>
+  // Dial tick marks (0–100¢ every 10¢) — static geometry, no data.
+  (function () {
+    var g = document.getElementById("dialTicks"), out = "";
+    for (var i = 0; i <= 20; i++) {
+      var a = (-135 + 270 * i / 20 - 90) * Math.PI / 180, r1 = i % 2 ? 88 : 86, r2 = 92;
+      out += '<line x1="' + (100 + r1 * Math.cos(a)) + '" y1="' + (100 + r1 * Math.sin(a)) + '" x2="' + (100 + r2 * Math.cos(a)) + '" y2="' + (100 + r2 * Math.sin(a)) + '"/>';
+    }
+    g.innerHTML = out;
+  })();
+</script>
+<script type="module" src="/static/js/dead-reckoning/main.js"></script>
+</body>
+</html>

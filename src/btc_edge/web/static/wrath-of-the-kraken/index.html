@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The Black Pearl — Wrath of the Kraken</title>
+<meta name="claude:search" content="A cinematic Bitcoin battle chart: a black pirate galleon and its crew fight a giant kraken in a stormy night sea while a professional price chart below tracks a simulated Bitcoin reference and a Coinbase ghost trail against a Kalshi 15-minute strike called the battle line. Includes a battle clock, an advantage gauge, line and candle modes, cinematic, tactical and pure-chart views, a replay chronicle of past battles and optional sound. Dark navy, antique gold and crimson pirate styling.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cinzel+Decorative:wght@700;900&family=Cinzel:wght@500;700&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<style>
+/* VOICE: a premium pirate-game battlefield bolted to a serious trading instrument; the chart is never decoration.
+   IDEA: an antique brass ship's instrument panel, engraved gold on black timber, looking out over the battle.
+   PICTURE: the Black Pearl (left) and a horror Kraken (right) fighting above a cut-away sea, its body lurking below the waterline.
+   COLOUR and TYPE: ocean black, midnight navy, antique gold, ghost teal for the Pearl, Kraken crimson; Cinzel engraved caps, Inter tabular numbers.
+   LAYOUT: header, four instruments, battle scene, chart, advantage gauge, contract strip; tactical and pure modes re-balance the same parts. */
+:root{color-scheme:dark;--ocean:#050A10;--navy:#08131F;--gold:#C5A46D;--gold2:#E9CF8A;--silver:#BAC9D6;--teal:#36D6B5;--crim:#A83246;--purple:#30203F;--text:#F1F3F4;--dim:#8796a1;--line:rgba(197,164,109,.28)}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html,body{margin:0;background:var(--ocean);color:var(--text);font:14px/1.4 Inter,system-ui,sans-serif;font-variant-numeric:tabular-nums}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+button,select,input{font:600 12.5px Inter,system-ui,sans-serif;color:var(--text)}
+button{background:linear-gradient(#142233,#0b1520);border:1px solid var(--line);border-radius:3px;min-height:32px;padding:0 10px;cursor:pointer}
+button:hover{border-color:var(--gold)}button[aria-pressed=true]{background:linear-gradient(#3a2e18,#20180b);border-color:var(--gold);color:var(--gold2)}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--gold2);outline-offset:1px}
+button:disabled{opacity:.45;cursor:not-allowed}
+select{background:#0b1520;border:1px solid var(--line);border-radius:3px;min-height:32px;padding:0 6px}
+.cz{font-family:Cinzel,Georgia,serif;letter-spacing:.06em}
+.goldtxt{background:linear-gradient(180deg,#fff0c2 0%,#e9cf8a 30%,#c5a46d 52%,#7a5a2a 60%,#d9b977 100%);-webkit-background-clip:text;background-clip:text;color:transparent}
+</style></head><body>
+<style>
+#app{height:100vh;height:100dvh;display:grid;grid-template-rows:auto auto var(--scene) minmax(200px,1fr) auto auto;overflow:hidden;background:var(--ocean)}
+#app.mode-cinematic{--scene:minmax(230px,44vh)}#app.mode-tactical{--scene:minmax(130px,19vh)}#app.mode-pure{--scene:0px}
+#app.mode-pure #scene{display:none}
+#app.mode-pure{grid-template-rows:auto auto minmax(200px,1fr) auto auto}
+header.top{display:flex;align-items:center;gap:14px;padding:8px 14px;background:linear-gradient(#0b1623,#070e17);border-bottom:1px solid var(--line);flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:12px;margin-right:auto}
+.brand svg{width:50px;height:50px;flex:none;filter:drop-shadow(0 0 8px rgba(197,164,109,.35))}
+.brand h1{margin:0;font:900 25px/1 "Cinzel Decorative",Georgia,serif;letter-spacing:.03em}
+.brand .sub{font:700 13px/1.2 Cinzel,Georgia,serif;color:var(--gold);letter-spacing:.14em;margin-top:3px}
+.brand .tag{font:500 11.5px/1.3 Inter,sans-serif;color:var(--dim);margin-top:2px}
+.badge{font:800 11px Inter,sans-serif;letter-spacing:.08em;padding:5px 9px;border:1px solid;border-radius:2px}
+.badge.sim{color:#f0c674;border-color:#8a6a2a;background:rgba(240,198,116,.08)}.badge.live{color:#36D6B5;border-color:#2a7a6a;background:rgba(54,214,181,.08)}.badge.replay{color:#9fd8ff;border-color:#3a6a8a;background:rgba(159,216,255,.08)}
+.seg{display:flex}.seg button{border-radius:0;margin-left:-1px}.seg button:first-child{border-radius:3px 0 0 3px}.seg button:last-child{border-radius:0 3px 3px 0}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border-bottom:1px solid var(--line);background:linear-gradient(#08121d,#060d15)}
+#app.mode-tactical .stats{grid-template-columns:repeat(4,minmax(0,1fr)) repeat(5,minmax(0,.62fr))}
+.stat{padding:8px 14px;border-right:1px solid rgba(197,164,109,.14);display:flex;flex-direction:column;justify-content:center;gap:1px}
+.stat label{font:700 10.5px Cinzel,Georgia,serif;letter-spacing:.12em;color:var(--gold)}
+.stat .v{font:800 clamp(18px,2.1vw,27px)/1.15 Inter,sans-serif;white-space:nowrap}
+.stat .s{font:500 11px Inter,sans-serif;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.stat.x{display:none}#app.mode-tactical .stat.x{display:flex}.stat.x .v{font-size:17px}
+.clock{flex-direction:row;align-items:center;gap:10px}
+.clock canvas{width:52px;height:52px;flex:none}
+.up{color:var(--teal)}.dn{color:#e0687c}
+#scene{position:relative;overflow:hidden;border-bottom:1px solid var(--line)}
+#scene canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+.banner{position:absolute;left:50%;top:10px;transform:translateX(-50%);text-align:center;pointer-events:none;width:max-content;max-width:92%}
+.banner .st{font:700 clamp(15px,2vw,24px)/1.1 Cinzel,Georgia,serif;letter-spacing:.1em;text-shadow:0 2px 12px #000,0 0 2px #000}
+.banner .st.pearl{color:var(--gold2)}.banner .st.kraken{color:#ff8a98}.banner .st.neutral{color:var(--silver)}.banner .st.warn{color:#f0c674}
+.chip{display:inline-block;margin-top:6px;font:800 11px Inter,sans-serif;letter-spacing:.1em;padding:4px 10px;border:1px solid}
+#finalstand{color:#ffd7a0;border-color:#a8742a;background:rgba(20,10,4,.75)}
+#proxyflag{color:#9fd8ff;border-color:#3a6a8a;background:rgba(4,14,22,.8)}
+.cap{position:absolute;bottom:10px;font:700 11px Cinzel,Georgia,serif;letter-spacing:.1em;text-shadow:0 1px 6px #000;pointer-events:none}
+.cap b{display:block;font-size:12.5px}.cap span{font:500 11.5px Inter,sans-serif;letter-spacing:0;color:#c9d3da}
+.cap.l{left:14px;color:var(--gold2)}.cap.r{right:14px;text-align:right;color:#ff8a98}
+#toast{position:absolute;right:12px;top:10px;max-width:320px;background:rgba(6,12,19,.92);border:1px solid var(--line);padding:8px 10px;font-size:12px;color:var(--silver)}
+#scene .simnote{position:absolute;left:14px;top:12px;font:600 10.5px Inter,sans-serif;color:#c8a86a;opacity:.8;pointer-events:none}
+</style>
+<div id="app" class="mode-cinematic">
+<header class="top">
+ <div class="brand">
+  <svg viewBox="0 0 100 100" aria-hidden="true"><defs><linearGradient id="gg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff0c2"/><stop offset=".45" stop-color="#c5a46d"/><stop offset=".6" stop-color="#7a5a2a"/><stop offset="1" stop-color="#e2c27e"/></linearGradient></defs>
+   <circle cx="50" cy="50" r="46" fill="#07101a" stroke="url(#gg)" stroke-width="4"/><circle cx="50" cy="50" r="39" fill="none" stroke="#c5a46d" stroke-opacity=".4" stroke-width="1"/>
+   <path d="M22 72 L78 28 M22 28 L78 72" stroke="url(#gg)" stroke-width="4" stroke-linecap="round"/>
+   <path d="M50 24c-12 0-20 8-20 19 0 7 3 11 7 13v7h26v-7c4-2 7-6 7-13 0-11-8-19-20-19z" fill="#e9e2cf"/>
+   <circle cx="42" cy="44" r="5" fill="#07101a"/><circle cx="58" cy="44" r="5" fill="#07101a"/><path d="M47 54h6l-3 5z" fill="#07101a"/>
+   <text x="50" y="91" text-anchor="middle" font-family="Georgia,serif" font-weight="700" font-size="15" fill="url(#gg)">₿</text></svg>
+  <div><h1 class="goldtxt">THE BLACK PEARL</h1><div class="sub">WRATH OF THE KRAKEN · LIVE BITCOIN BATTLEFIELD · KALSHI 15M</div><div class="tag">One Ship. One Beast. Fifteen Minutes.</div></div>
+ </div>
+ <span id="badge" class="badge live" title="Live feed via the Dead Reckoning API (BRTI + Coinbase + Kalshi)">LIVE · DEAD RECKONING</span>
+ <div class="seg" role="group" aria-label="View mode"><button data-mode="cinematic" aria-pressed="true">Cinematic</button><button data-mode="tactical" aria-pressed="false">Tactical</button><button data-mode="pure" aria-pressed="false">Pure chart</button></div>
+ <button id="btn-chron" aria-expanded="false">Battle Chronicle</button>
+ <button id="btn-orders" aria-expanded="false">Captain's Orders</button>
+</header>
+<section class="stats" aria-label="Market instruments">
+ <div class="stat"><label>BTC REFERENCE</label><div class="v" id="s-ref">—</div><div class="s" id="s-ref-sub">CF Benchmarks BRTI via Kalshi</div></div>
+ <div class="stat"><label>BATTLE LINE</label><div class="v" id="s-strike" style="color:var(--gold2)">—</div><div class="s" id="s-strike-sub">—</div></div>
+ <div class="stat"><label>DISTANCE</label><div class="v" id="s-dist">—</div><div class="s" id="s-dist-sub">—</div></div>
+ <div class="stat clock"><canvas id="clock-cv" width="104" height="104" aria-hidden="true"></canvas><div><label>BATTLE CLOCK</label><div class="v" id="s-clock">--:--</div><div class="s" id="s-clock-sub">—</div></div></div>
+ <div class="stat x"><label>σ 60 S</label><div class="v" id="s-sig">—</div><div class="s">recent volatility</div></div>
+ <div class="stat x"><label>MOMENTUM</label><div class="v" id="s-mom">—</div><div class="s">10 s move in σ</div></div>
+ <div class="stat x"><label>DISTANCE σ</label><div class="v" id="s-z">—</div><div class="s">vs 60 s volatility</div></div>
+ <div class="stat x"><label>TRAIL − REF</label><div class="v" id="s-basis">—</div><div class="s">Coinbase minus reference</div></div>
+ <div class="stat x"><label>SCENE FPS</label><div class="v" id="s-fps">—</div><div class="s" id="s-q">quality</div></div>
+</section>
+<section id="scene" aria-label="Cinematic battle">
+ <canvas id="scene-cv" aria-label="The Black Pearl and its crew battling the Kraken; the battle reflects where the price sits against the strike"></canvas>
+ <div class="simnote">Live market · battle reflects price position only</div>
+ <div class="banner"><div class="st neutral" id="banner">THE BEAST AWAKENS</div><div><span class="chip" id="finalstand" hidden>FINAL STAND</span> <span class="chip" id="proxyflag" hidden>PROXY BATTLE · COINBASE, NOT THE SETTLEMENT REFERENCE</span></div></div>
+ <div class="cap l"><b>THE BLACK PEARL</b><span id="cap-pearl">—</span></div>
+ <div class="cap r"><b>THE KRAKEN</b><span id="cap-kraken">—</span></div>
+ <div id="toast" hidden></div>
+</section>
+<style>
+#chartwrap{position:relative;display:grid;grid-template-rows:auto auto minmax(0,1fr);background:#050a10;border-bottom:1px solid var(--line)}
+.tools{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:6px 10px;border-bottom:1px solid rgba(197,164,109,.14);background:#060d15}
+.tools .grp{display:flex;gap:4px;align-items:center;padding-right:8px;border-right:1px solid rgba(197,164,109,.12)}
+.tools .grp:last-child{border:0}
+.tools .ttl{font:700 11px Cinzel,Georgia,serif;letter-spacing:.1em;color:var(--gold);margin-right:4px}
+.tools button{min-height:28px;padding:0 8px;font-size:12px}
+.legend{display:flex;gap:12px;margin-left:auto;font-size:11.5px;color:var(--dim)}
+.legend i{display:inline-block;width:16px;height:2px;vertical-align:middle;margin-right:5px}
+#plot{position:relative;min-height:150px;grid-row:3}.tools{grid-row:1}#replaybar{grid-row:2}
+#chart-cv{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:crosshair}
+#xhair{position:absolute;left:0;top:0;width:180px;display:grid;grid-template-columns:auto auto;gap:2px 10px;background:rgba(6,12,19,.94);border:1px solid var(--line);padding:7px 9px;font-size:11.5px;pointer-events:none}
+#xhair b{grid-column:1/-1;color:var(--gold2);font-weight:700}#xhair span{color:var(--dim)}#xhair i{font-style:normal;text-align:right;font-weight:700}
+.adv{display:grid;grid-template-columns:minmax(120px,1fr) minmax(0,3fr) minmax(120px,1fr);align-items:center;gap:12px;padding:8px 16px;background:linear-gradient(#08121d,#060d15);border-bottom:1px solid var(--line)}
+.adv .side{font:700 12px Cinzel,Georgia,serif;letter-spacing:.1em}.adv .side.l{color:var(--gold2)}.adv .side.r{color:#ff8a98;text-align:right}
+.adv .side small{display:block;font:500 11px Inter,sans-serif;letter-spacing:0;color:var(--dim)}
+.adv .mid{display:flex;flex-direction:column;gap:4px}
+#adv-cv{width:100%;height:34px;display:block}
+.adv .read{display:flex;justify-content:center;gap:14px;align-items:baseline;flex-wrap:wrap}
+#adv-state{font:700 14px Cinzel,Georgia,serif;letter-spacing:.1em}#adv-dist{font:800 15px Inter,sans-serif}
+.adv .note{font-size:11px;color:var(--dim)}
+footer{display:grid;grid-template-columns:repeat(7,minmax(0,auto));gap:0;background:#050b12;font-size:12px}
+footer div{padding:7px 12px;border-right:1px solid rgba(197,164,109,.12);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+footer label{display:block;font:700 9.5px Cinzel,Georgia,serif;letter-spacing:.12em;color:var(--gold)}
+footer b{font-weight:700}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px;vertical-align:middle}
+</style>
+<section id="chartwrap" aria-label="Price chart">
+ <div class="tools">
+  <div class="grp"><span class="ttl">ORDERS</span><div class="seg"><button id="t-line" aria-pressed="true">Line</button><button id="t-candle" aria-pressed="false">Candles</button></div>
+   <select id="t-iv" aria-label="Candle interval" disabled><option value="5">5 s</option><option value="15" selected>15 s</option><option value="30">30 s</option><option value="60">1 min</option><option value="300">5 min</option><option value="900">15 min</option></select></div>
+  <div class="grp"><div class="seg"><button id="t-contract" aria-pressed="true">Active contract</button><button id="t-history" aria-pressed="false">History</button></div><button id="t-live" hidden>Back to live</button></div>
+  <div class="grp"><button id="t-ref" aria-pressed="true">Reference</button><button id="t-cb" aria-pressed="true">Ghost Trail</button><button id="t-vol" disabled title="Volume is not available for the BTC reference in this build">Volume</button></div>
+  <div class="grp"><button id="t-lock" aria-pressed="false">Lock scale</button><button id="t-zin" aria-label="Zoom price in">+</button><button id="t-zout" aria-label="Zoom price out">−</button><button id="t-reset">Reset view</button><button id="t-full">Fullscreen</button></div>
+  <div class="legend"><span><i style="background:#F1F3F4"></i>Reference (sim)</span><span><i style="background:#96cdff"></i>Ghost Trail · Coinbase (sim)</span><span><i style="background:#C5A46D"></i>Battle Line</span></div>
+ </div>
+<div id="replaybar" hidden>
+ <span class="tag">REPLAY</span><b id="rp-tk">—</b>
+ <button id="rp-play">Pause</button>
+ <div class="seg"><button data-rs="1" aria-pressed="true">1×</button><button data-rs="2" aria-pressed="false">2×</button><button data-rs="5" aria-pressed="false">5×</button><button data-rs="10" aria-pressed="false">10×</button></div>
+ <input id="rp-scrub" type="range" min="0" max="1000" value="0" aria-label="Replay position"><span id="rp-time">—</span>
+ <button id="rp-exit">Exit replay</button>
+</div>
+ <div id="plot"><canvas id="chart-cv" aria-label="Price chart: reference and Coinbase ghost trail against the strike"></canvas><div id="xhair" hidden></div></div>
+</section>
+<section class="adv" aria-label="Battle advantage">
+ <div class="side l">BLACK PEARL ADVANTAGE<small>Price above the line</small></div>
+ <div class="mid"><canvas id="adv-cv" aria-hidden="true"></canvas><div class="read"><span id="adv-state">MARKET CONTESTED</span><span id="adv-dist">—</span><span class="note">Price position only, not a forecast or advice</span></div></div>
+ <div class="side r">KRAKEN ADVANTAGE<small>Price below the line</small></div>
+</section>
+<footer aria-label="Contract">
+ <div><label>YES CONTRACT</label><b id="f-yes">—</b></div>
+ <div><label>NO CONTRACT</label><b id="f-no">—</b></div>
+ <div><label>LAST · VOLUME</label><b id="f-last">—</b></div>
+ <div><label>FEED HEALTH</label><span id="f-feed">—</span></div>
+ <div><label>SOURCE</label><span id="f-src">Live · Dead Reckoning API (BRTI + Coinbase + Kalshi)</span></div>
+ <div><label>ACTIVE TICKER</label><b id="f-ticker">—</b></div>
+ <div><label>STATUS</label><span id="f-status">—</span></div>
+</footer>
+</div>
+
+<style>
+.drawer{position:fixed;top:0;right:0;bottom:0;width:min(380px,100%);background:linear-gradient(#0b1623,#060d15);border-left:1px solid var(--gold);box-shadow:-20px 0 40px rgba(0,0,0,.6);padding:16px;overflow:auto;z-index:20}
+.drawer h2{margin:0 0 4px;font:700 18px Cinzel,Georgia,serif;letter-spacing:.08em;color:var(--gold2)}
+.drawer h3{margin:16px 0 6px;font:700 12px Cinzel,Georgia,serif;letter-spacing:.12em;color:var(--gold)}
+.drawer p{margin:4px 0;color:var(--dim);font-size:12.5px}
+.drawer .row{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:6px 0;font-size:13px}
+.drawer input[type=range]{width:150px;accent-color:var(--gold)}
+.drawer .x{position:absolute;top:12px;right:12px}
+.devgrid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.dev{border:1px dashed #8a6a2a;padding:10px;margin-top:8px;background:rgba(240,198,116,.04)}
+.dev h3{margin-top:0;color:#f0c674}
+.chron li{list-style:none;border-bottom:1px solid rgba(197,164,109,.14);padding:8px 0;display:grid;grid-template-columns:1fr auto;gap:2px 8px;font-size:12.5px}
+.chron ul{padding:0;margin:0}.chron .tk{font-weight:700}.chron .meta{color:var(--dim);font-size:11.5px}
+.res{font:800 11px Inter,sans-serif;padding:2px 7px}.res.YES{background:var(--teal);color:#04120e}.res.NO{background:var(--crim);color:#fff}.res.pend{border:1px solid var(--gold);color:var(--gold)}
+#replaybar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:rgba(10,24,36,.95);border-bottom:1px solid #3a6a8a;padding:6px 10px}
+#replaybar button{min-height:28px}
+#replaybar .tag{font:800 11px Inter,sans-serif;letter-spacing:.1em;color:#9fd8ff}
+#rp-scrub{width:220px;accent-color:#9fd8ff}
+@media (max-width:760px){
+ #app{height:auto;grid-template-rows:auto auto var(--scene) 62vh auto auto}
+ #app.mode-cinematic{--scene:260px}#app.mode-tactical{--scene:150px}#app.mode-pure{grid-template-rows:auto auto 70vh auto auto}
+ .stats{grid-template-columns:1fr 1fr}#app.mode-tactical .stats{grid-template-columns:1fr 1fr 1fr}
+ .stat{border-bottom:1px solid rgba(197,164,109,.1)}
+ .brand h1{font-size:20px}.brand .sub{font-size:10.5px;letter-spacing:.08em}.brand svg{width:40px;height:40px}
+ footer{grid-template-columns:1fr 1fr}
+ .adv{grid-template-columns:1fr 1fr;}.adv .mid{grid-column:1/-1;grid-row:2}
+ .legend{display:none}.cap span{display:none}#scene .simnote{display:none}.banner{top:8px}
+}
+</style>
+<aside class="drawer" id="orders" hidden aria-label="Captain's Orders">
+ <button class="x" data-close="orders">Close</button>
+ <h2>Captain's Orders</h2><p>Chart and battle settings. Changing them never touches market data.</p>
+ <h3>SOUND</h3>
+ <div class="row"><span>Sound (off by default)</span><button id="snd" aria-pressed="false">Enable sound</button></div>
+ <div class="row"><label for="v-master">Master</label><input id="v-master" type="range" min="0" max="1" step=".05" value=".7"></div>
+ <div class="row"><label for="v-amb">Ambient sea and storm</label><input id="v-amb" type="range" min="0" max="1" step=".05" value=".5"></div>
+ <div class="row"><label for="v-fx">Battle effects</label><input id="v-fx" type="range" min="0" max="1" step=".05" value=".7"></div>
+ <div class="row"><label for="v-set">Settlement</label><input id="v-set" type="range" min="0" max="1" step=".05" value=".7"></div>
+ <h3>ANIMATION</h3>
+ <div class="row"><label for="q">Quality</label><select id="q"><option value="auto">Auto (adapts to frame rate)</option><option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option></select></div>
+ <h3>BATTLE ENGINE</h3>
+ <div class="row"><label for="band">Neutral band (× 0.6σ)</label><input id="band" type="range" min=".5" max="2" step=".1" value="1"></div>
+ <div class="row"><label for="dom">Dominance threshold (× 2.2σ)</label><input id="dom" type="range" min=".6" max="2" step=".1" value="1"></div>
+ <div class="row"><label for="proxy">Allow proxy battle on Coinbase when the reference is stale</label><input id="proxy" type="checkbox" checked></div>
+ <p>States use distance from the strike divided by 60-second volatility, with hysteresis and a 4-second minimum hold, so a brief crossing updates the chart at once without restarting the battle.</p>
+ <div class="dev"><h3>DEV SIMULATION</h3><p>Development only. Forces simulated market conditions to test battle states. Never touches live data or trading systems.</p>
+  <div class="devgrid"><button data-scn="bull">Bull surge</button><button data-scn="bear">Bear surge</button><button data-scn="chop">Chop at the line</button><button data-scn="reversal">Strong reversal</button><button data-scn="stall">Stall reference feed</button><button data-scn="dropcb">Drop Ghost Trail</button><button data-scn="final">Jump to final 20 s</button>
+   <select id="speed" aria-label="Simulation speed"><option value="1">Real time</option><option value="5">5× speed</option><option value="20">20× speed</option></select></div></div>
+</aside>
+<aside class="drawer chron" id="chron" hidden aria-label="Battle Chronicle">
+ <button class="x" data-close="chron">Close</button>
+ <h2>The Battle Chronicle</h2><p>Past 15-minute battles from stored observations. Replays are labelled REPLAY and are never live.</p>
+ <ul id="chron-list"></ul>
+</aside>
+
+<script src="/static/wrath-of-the-kraken/js/data.js"></script>
+<script src="/static/wrath-of-the-kraken/js/battle.js"></script>
+<script src="/static/wrath-of-the-kraken/js/scene.js"></script>
+<script src="/static/wrath-of-the-kraken/js/chart.js"></script>
+<script src="/static/wrath-of-the-kraken/js/audio.js"></script>
+<script src="/static/wrath-of-the-kraken/js/ui.js"></script>
+</body></html>

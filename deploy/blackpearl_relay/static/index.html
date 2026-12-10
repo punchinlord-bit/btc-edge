@@ -3,45 +3,39 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#080d13">
-  <title>The Black Pearl — Kalshi Market Command</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@500;600;700;800&family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/css/black-pearl.css">
+  <meta name="theme-color" content="#05080d">
+  <title>The Black Pearl — 4-Quadrant Discord Screenshare</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100vw; height: 100vh; overflow: hidden; background: #05080d; }
+    * { box-sizing: border-box; }
+    /* Full-viewport 2x2 grid, zero website chrome — Discord full-screen share. */
+    .quad-grid { display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; gap: 4px; width: 100vw; height: 100vh; padding: 4px; }
+    .quad { position: relative; min-width: 0; min-height: 0; overflow: hidden; background: #070b11; border: 1px solid #1f2730; }
+    .quad iframe { display: block; width: 100%; height: 100%; border: 0; }
+    /* Minimal fullscreen toggle in a corner (F11 / browser fullscreen). */
+    .fs-btn { position: fixed; bottom: 8px; right: 8px; z-index: 100; width: 34px; height: 34px; display: grid; place-items: center; background: rgba(7,11,17,.85); border: 1px solid #8c7048; border-radius: 6px; color: #f0d18c; cursor: pointer; font-size: 16px; line-height: 1; }
+    .fs-btn:hover { border-color: #f0d18c; }
+  </style>
   <script>
     (function () {
       var tg = window.Telegram && window.Telegram.WebApp;
-      // KIOSK/stream mode (?kiosk=1) is HARD-ANONYMOUS: never compute or forward
+      // KIOSK / Discord stream (?kiosk=1) is HARD-ANONYMOUS: never compute or forward
       // token/initData, and propagate ?kiosk=1 into the embedded frames so they are
-      // anonymous too. Private balances can never reach a public Discord stream.
+      // anonymous too. All four quadrants read only public market data.
       var KIOSK = new URLSearchParams(location.search).get("kiosk") === "1";
       var initData = (!KIOSK && tg && tg.initData) || "";
       var token = (!KIOSK && new URLSearchParams(location.search).get("token")) || "";
       var auth = initData ? "initData=" + encodeURIComponent(initData) : token ? "token=" + encodeURIComponent(token) : "";
-      if (KIOSK) document.documentElement.setAttribute("data-kiosk", "1");
-      if (tg) {
-        tg.ready(); tg.expand();
-        try { tg.disableVerticalSwipes(); } catch (e) {}
-        try { tg.setHeaderColor("#080d13"); tg.setBackgroundColor("#080d13"); } catch (e) {}
-      }
-      // The boat + radar live inside <iframe> documents that can't see the parent's
-      // Telegram initData or ?token=. Kiosk passes kiosk=1 (anonymous); otherwise we
-      // inject the auth so their own /api + /ws calls authenticate against the relay.
       function suffix() { return KIOSK ? "kiosk=1" : auth; }
       function withAuth(u) { var s = suffix(); return s ? u + (u.indexOf("?") >= 0 ? "&" : "?") + s : u; }
       function inject() {
-        document.querySelectorAll("iframe.voyage").forEach(function (f) {
-          if (suffix() && f.src.indexOf("kiosk=1") < 0 && f.src.indexOf("token=") < 0 && f.src.indexOf("initData=") < 0) {
-            f.src = withAuth(f.src);
+        var s = suffix();
+        document.querySelectorAll("iframe.quad-frame").forEach(function (f) {
+          var base = f.getAttribute("src") || "";
+          if (s && base && base.indexOf("kiosk=1") < 0 && base.indexOf("token=") < 0 && base.indexOf("initData=") < 0) {
+            f.src = withAuth(base);
           }
-        });
-        // Full-screen links open in a NEW tab that can't see our initData — carry
-        // auth (or kiosk) too, or their own /api + /ws calls would be rejected.
-        document.querySelectorAll('a[href*="boat.html"], a[href$="/naval"], a[href*="/naval?"]').forEach(function (a) {
-          var h = a.getAttribute("href") || "";
-          if (suffix() && h.indexOf("kiosk=1") < 0 && h.indexOf("token=") < 0 && h.indexOf("initData=") < 0) a.setAttribute("href", withAuth(h));
         });
       }
       if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", inject);
@@ -50,187 +44,26 @@
   </script>
 </head>
 <body>
-  <div class="app-shell">
-    <header class="topbar panel-frame">
-      <div class="brand">
-        <div class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 64 64" role="img">
-            <g fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M11 13 53 51M53 13 11 51M7 18l7-7 7 7M43 46l7 7 7-7M7 46l7 7 7-7M43 18l7-7 7 7"/>
-              <path d="M32 7c-12 0-20 8-20 19 0 14 9 26 20 31 11-5 20-17 20-31C52 15 44 7 32 7Z"/>
-              <path d="M20 27c3-5 7-7 12-7s9 2 12 7M21 32h8m6 0h8M25 43c4 3 10 3 14 0"/>
-              <path d="M29 32v7m6-7v7"/>
-            </g>
-            <path d="M22 29c2-3 5-4 10-4s8 1 10 4" fill="none" stroke="#e7bd70" stroke-width="2"/>
-            <circle cx="25" cy="32" r="2.4" fill="#e7bd70"/><circle cx="39" cy="32" r="2.4" fill="#e7bd70"/>
-          </svg>
-        </div>
-        <div class="brand-copy">
-          <span class="brand-kicker">KALSHI MARKET COMMAND</span>
-          <strong>THE BLACK PEARL</strong>
-          <span class="brand-subtitle">SOVEREIGN MARKET INTELLIGENCE</span>
-        </div>
-      </div>
-
-      <div class="ship-vignette" aria-hidden="true">
-        <svg viewBox="0 0 440 90">
-          <defs><linearGradient id="seaGlow" x1="0" x2="0" y1="0" y2="1"><stop stop-color="#b28a4b" stop-opacity=".22"/><stop offset="1" stop-color="#b28a4b" stop-opacity="0"/></linearGradient></defs>
-          <path d="M0 69 Q70 59 130 68 T260 66 T440 64V90H0Z" fill="url(#seaGlow)"/>
-          <circle cx="330" cy="24" r="15" fill="#d9d4c0" opacity=".8"/><circle cx="324" cy="20" r="3" fill="#a9a595"/><path d="M85 66h250l-28 13H112Z" fill="#070a0d" stroke="#8f713f" stroke-width="1"/>
-          <path d="M207 13v53M258 24v42M160 30v36" stroke="#c2a16a" stroke-width="2"/>
-          <path d="M203 17 203 57 169 54Z M211 20 211 58 246 54Z M254 28 254 57 226 55Z M262 30 262 57 288 55Z M156 34 156 58 136 56Z" fill="#17232b" stroke="#b58d51" stroke-width="1"/>
-          <path d="M198 9h18M250 20h17M151 26h12" stroke="#d0b27b" stroke-width="1.5"/>
-          <path d="M100 81q28-5 56 0t56 0t56 0t56 0t56 0" fill="none" stroke="#7c9aa0" stroke-opacity=".35"/>
-        </svg>
-      </div>
-
-      <div class="top-controls">
-        <label class="select-wrap"><span class="sr-only">Market</span>
-          <select id="symbolSelect" aria-label="Market">
-            <option value="BTC">₿ BTC</option><option value="ETH">◆ ETH</option><option value="SOL">◎ SOL</option>
-          </select>
-        </label>
-        <div class="timeframes" role="group" aria-label="Chart timeframe">
-          <button class="tf-btn active" data-timeframe="15m">15m</button>
-          <button class="tf-btn" data-timeframe="1h">1H</button>
-          <button class="tf-btn" data-timeframe="4h">4H</button>
-          <button class="tf-btn" data-timeframe="1d">1D</button>
-        </div>
-        <div class="live-pill"><i class="pulse-dot"></i><b id="liveLabel">CONNECTING</b><span id="utcClock">--:--:-- UTC</span><span class="block-number">BLOCK <b id="blockNumber">—</b></span></div>
-      </div>
-    </header>
-
-    <main>
-      <div class="kcol kcol-left">
-      <section class="chart-panel panel-frame">
-        <div class="chart-heading"><div><span class="section-emblem">⚓</span><span class="section-title">BTC 15 MINUTE VOYAGE (BITCOIN ONLY · COINBASE PRICE)</span></div><a class="tool-button" href="/static/boat.html" target="_blank" rel="noopener">OPEN FULL SCREEN</a></div>
-        <iframe class="voyage" src="/static/boat.html" title="Pirate ship riding the live Bitcoin price"></iframe>
-      </section>
-            <section class="chart-panel panel-frame">
-        <div class="chart-heading"><div><span class="section-emblem">⚓</span><span class="section-title">BLACK PEARL vs ROYAL NAVY — 15M BTC TACTICAL RADAR</span></div><a class="tool-button" href="/naval" target="_blank" rel="noopener">OPEN FULL SCREEN</a></div>
-        <iframe class="voyage" src="/naval?v=2" allow="fullscreen" title="Black Pearl vs Royal Navy tactical radar of live BTC microstructure"></iframe>
-      </section>
-      </div>
-      <div class="kcol kcol-right">
-      <section class="chart-panel panel-frame">
-        <div class="chart-heading">
-          <div><span class="section-emblem">☠</span><span class="section-title" id="chartTitle">BTC / USD — 15 MINUTE CANDLESTICKS</span></div>
-          <div class="chart-tools">
-            <span class="feed-chip" id="candleFeedState">â— CONNECTING</span>
-            <button id="toggleCross" class="tool-button active" aria-pressed="true">CROSSHAIR</button>
-            <button id="zoomIn" class="icon-button" aria-label="Zoom in">+</button>
-            <button id="zoomOut" class="icon-button" aria-label="Zoom out">-</button>
-            <button id="fullscreen" class="tool-button">FULLSCREEN</button>
-            <button id="resetZoom" class="icon-button" title="Latest candles" aria-label="Reset to latest">⟲</button>
-            <button id="toggleForecast" class="tool-button active" aria-pressed="true">FORECAST</button>
-            <button id="toggleVolume" class="tool-button active" aria-pressed="true">VOLUME</button>
-          </div>
-        </div>
-        <div class="chart-wrap" id="chartWrap">
-          <canvas id="priceChart" aria-label="Interactive candlestick chart with moving averages, forecast cone and volume"></canvas>
-          <div class="chart-tooltip" id="chartTooltip" hidden></div>
-          <div class="chart-legend">
-            <span class="legend-ema9">â” EMA 9</span><span class="legend-ema21">â” EMA 21</span><span class="legend-ema50">â” EMA 50</span>
-            <span class="legend-target">┄ TARGET</span><span class="legend-entry">┄ ENTRY</span><span class="legend-support">┄ SUPPORT</span><span id="emaValues"></span>
-          </div>
-          <div class="chart-watermark">THE BLACK PEARL <small>MARKET COMMAND</small></div>
-        </div>
-        <div class="chart-statusline"><span id="chartStatus">Waiting for candle stream…</span><span id="chartLastUpdated">LAST UPDATE —</span></div>
-      </section>
-
-      <section class="bottom-grid" aria-label="Market intelligence">
-        <article class="intel-card panel-frame">
-          <div class="card-heading"><span>01</span> MARKET INSIGHTS</div>
-          <dl class="data-list">
-            <div><dt>Trend</dt><dd id="insightTrend">—</dd></div>
-            <div><dt>Momentum</dt><dd id="insightMomentum">—</dd></div>
-            <div><dt>Volatility</dt><dd id="insightVolatility">—</dd></div>
-            <div><dt>Liquidity</dt><dd id="insightLiquidity">—</dd></div>
-          </dl>
-        </article>
-        <article class="intel-card panel-frame">
-          <div class="card-heading"><span>02</span> KEY LEVELS</div>
-          <dl class="data-list">
-            <div><dt>Resistance</dt><dd id="levelResistance">—</dd></div>
-            <div><dt>Strike</dt><dd id="levelStrike">—</dd></div>
-            <div><dt>Support</dt><dd id="levelSupport">—</dd></div>
-            <div><dt>Entry</dt><dd id="levelEntry">—</dd></div>
-          </dl>
-        </article>
-        <article class="intel-card panel-frame">
-          <div class="card-heading"><span>03</span> PREDICTION RANGE</div>
-          <dl class="data-list">
-            <div><dt>High</dt><dd id="rangeHigh">—</dd></div>
-            <div><dt>Low</dt><dd id="rangeLow">—</dd></div>
-            <div><dt>Model P(up)</dt><dd id="rangeProbability">—</dd></div>
-            <div><dt>Horizon</dt><dd id="rangeHorizon">15m</dd></div>
-          </dl>
-        </article>
-        <article class="intel-card panel-frame strength-card">
-          <div class="card-heading"><span>04</span> SIGNAL STRENGTH</div>
-          <div class="gauge-layout">
-            <svg class="strength-gauge" viewBox="0 0 180 112" aria-label="Signal strength gauge">
-              <path class="gauge-track" d="M18 94 A72 72 0 0 1 162 94" pathLength="100"/>
-              <path class="gauge-value" id="gaugeArc" d="M18 94 A72 72 0 0 1 162 94" pathLength="100"/>
-              <text x="90" y="79" text-anchor="middle" id="gaugePercent">—%</text>
-              <text x="90" y="98" text-anchor="middle" class="gauge-caption">ENGINE CONFIDENCE</text>
-            </svg>
-            <div class="gauge-verdict"><strong id="signalVerdict">AWAITING MODEL</strong><span id="signalDetail">No engine telemetry attached</span></div>
-          </div>
-        </article>
-        <article class="intel-card panel-frame">
-          <div class="card-heading"><span>05</span> FEED STATUS</div>
-          <dl class="data-list feed-list">
-            <div><dt>Spot</dt><dd id="feedSpot"><i class="feed-dot"></i> FALLBACK</dd></div>
-            <div><dt>Kalshi</dt><dd id="feedKalshi"><i class="feed-dot"></i> WAITING</dd></div>
-            <div><dt>Radar</dt><dd id="feedRocket"><i class="feed-dot"></i> WAITING</dd></div>
-            <div><dt>Age</dt><dd id="feedAge">—</dd></div>
-          </dl>
-        </article>
-      </section>
-      <div class="kcol-bottom">
-      <div class="ticker-bar panel-frame">
-      <span class="ticker-icon">⚓</span>
-      <span class="ticker-title">KALSHI CHARTS &amp; MARKET COMMAND</span>
-      <span class="ticker-divider">◆</span><span class="ticker-status" id="connectionHeadline">INITIALIZING FEEDS</span>
-      <span class="ticker-latency" id="latencyValue">PING —</span>
-    </div>
-
-    <section class="hero-metrics" aria-label="Market summary">
-      <article class="metric-card spot-card">
-        <div class="metric-label"><span id="spotName">BTC SPOT</span> <span class="live-mini" id="spotMode">—</span></div>
-        <div class="metric-value gold-value" id="spotPrice">$—</div>
-        <div class="metric-foot positive" id="spotDelta">Waiting for feed</div>
-      </article>
-      <article class="metric-card">
-        <div class="metric-label">24H HIGH</div><div class="metric-value" id="high24">$—</div><div class="metric-foot" id="highFoot">Awaiting statistics</div>
-      </article>
-      <article class="metric-card">
-        <div class="metric-label">24H LOW</div><div class="metric-value" id="low24">$—</div><div class="metric-foot" id="lowFoot">Awaiting statistics</div>
-      </article>
-      <article class="metric-card">
-        <div class="metric-label">24H VOL</div><div class="metric-value" id="volume24">—</div><div class="metric-foot">Underlying spot volume</div>
-      </article>
-      <article class="metric-card sentiment-card">
-        <div class="metric-label">MARKET SENTIMENT <span id="sentimentLabel">NEUTRAL</span></div>
-        <div class="sentiment-track"><span id="sentimentFill"></span></div>
-        <div class="sentiment-scale"><span>BEARISH</span><span id="sentimentValue">—</span><span>BULLISH</span></div>
-        <div class="metric-foot" id="sentimentFoot">Awaiting data</div>
-      </article>
-      <article class="metric-card signal-card">
-        <div class="metric-label">SIGNAL STATUS</div><div class="signal-status"><i class="status-light" id="systemLight"></i><strong id="signalStatus">CONNECTING</strong></div>
-        <div class="metric-foot" id="signalFoot">Checking market services</div>
-      </article>
-    </section>
-
-    
-
-    <footer class="footer"><span>THE BLACK PEARL TRADING TERMINAL</span><span class="footer-motto">SAIL SMART <b>•</b> TRADE STRONG</span><span id="footerMode">CONNECTING</span></footer>
-      </div><!-- /kcol-bottom -->
-      </div><!-- /kcol-right -->
-    </main>
+  <div class="quad-grid">
+    <div class="quad q-tl"><iframe class="quad-frame" src="/static/boat.html" title="Ghost Voyage — pirate ship riding the live Bitcoin price"></iframe></div>
+    <div class="quad q-tr"><iframe class="quad-frame" src="/terminal/chart?tf=60" title="Dead Reckoning — Kalshi BTC 15m candle graph"></iframe></div>
+    <div class="quad q-bl"><iframe class="quad-frame" src="/static/naval_battle.html" allow="fullscreen" title="Battle for the Caribbean"></iframe></div>
+    <div class="quad q-br"><iframe class="quad-frame" src="/static/wrath-of-the-kraken/panel.html" title="Wrath of the Kraken"></iframe></div>
   </div>
-  <div class="kiosk-heartbeat" id="kioskHeartbeat" role="status" aria-live="off">LIVE &bull; --:--:-- &bull; age --</div>
-  <script type="module" src="/static/js/app.js"></script>
+  <button class="fs-btn" id="fsBtn" type="button" aria-label="Toggle fullscreen" title="Fullscreen">⛶</button>
+  <script>
+    (function () {
+      var b = document.getElementById("fsBtn");
+      b.addEventListener("click", function () {
+        if (document.fullscreenElement || document.webkitFullscreenElement) {
+          (document.exitFullscreen || document.webkitExitFullscreen || function () {}).call(document);
+        } else {
+          var el = document.documentElement;
+          var r = el.requestFullscreen || el.webkitRequestFullscreen || el.mozRequestFullScreen || el.msRequestFullscreen;
+          if (r) { try { r.call(el); } catch (e) { /* F11 fallback */ } }
+        }
+      });
+    })();
+  </script>
 </body>
 </html>

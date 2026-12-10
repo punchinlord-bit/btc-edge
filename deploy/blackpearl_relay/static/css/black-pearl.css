@@ -133,8 +133,51 @@ html[data-kiosk="1"] .topbar{display:none}
 html[data-kiosk="1"] main{display:grid;grid-template-columns:minmax(0,48fr) minmax(0,52fr);gap:8px;padding:8px;box-sizing:border-box;width:100vw;height:100vh}
 html[data-kiosk="1"] .kcol{display:grid;gap:8px;min-width:0;min-height:0}
 html[data-kiosk="1"] .kcol-left{grid-template-rows:minmax(0,44fr) minmax(0,56fr)}
-html[data-kiosk="1"] .kcol-right{grid-template-rows:minmax(0,46fr) minmax(0,28fr) minmax(0,26fr)}
+html[data-kiosk="1"] .kcol-right{grid-template-rows:minmax(0,46fr) minmax(0,54fr)}
 html[data-kiosk="1"] .kcol-bottom{display:grid;grid-template-rows:auto minmax(0,1fr) auto;gap:6px;min-width:0;min-height:0}
+/* The bottom-right quadrant is the Kraken strike ladder graph ONLY — the old
+   summary/intel/KPI cards (BTC SPOT / 24H HIGH / SIGNAL STATUS, MARKET INSIGHTS
+   01-05) are removed in EVERY mode (kiosk AND standard). The DOM nodes stay present
+   so app.js keeps updating them without throwing, but they are never rendered. */
+.bottom-grid,
+.kcol-bottom{display:none!important}
+/* ---- Black Pearl vs. the Kraken (bottom-right quadrant) ---------------------
+   Scoped to .kraken-quadrant so it can never override the global body padding /
+   margins / fonts of the other three quadrants. The canvas fills the cell
+   edge-to-edge (no max-width, border-radius or outer padding on the stage). */
+.kraken-quadrant {
+  color-scheme: dark;
+  --kp-foam: #9fe8dc; --kp-gold: #d9a441; --kp-blood: #e75c4c; --kp-ok: #6fe3b2;
+  --kp-ink: #e6f0ee; --kp-muted: #9ab4ba; --kp-line: #1c303a;
+  --kp-display: 'Pirata One', Georgia, serif;
+  --kp-body: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --kp-mono: 'IBM Plex Mono', ui-monospace, Menlo, monospace;
+  position: relative; width: 100%; height: 460px; min-width: 0; min-height: 0; overflow: hidden;
+  background: #06101a; color: var(--kp-ink); font: 15px/1.5 var(--kp-body);
+}
+.kraken-quadrant canvas { display: block; width: 100%; height: 100%; }
+.kraken-quadrant .hud {
+  position: absolute; top: 10px; left: 10px; width: min(330px, calc(100% - 20px));
+  padding: 10px 12px 12px; background: rgba(4, 11, 15, .74);
+  border: 1px solid var(--kp-line); border-radius: 4px;
+  -webkit-backdrop-filter: blur(5px); backdrop-filter: blur(5px);
+}
+.kraken-quadrant .hudtop { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.kraken-quadrant .hud h1 { margin: 0; font: 400 1.3rem/1 var(--kp-display); letter-spacing: .01em; color: var(--kp-ink); }
+.kraken-quadrant .hud p { margin: 8px 0 0; font-size: 12.5px; line-height: 1.5; color: var(--kp-muted); }
+.kraken-quadrant .ok { color: var(--kp-ok); }
+.kraken-quadrant .bad { color: var(--kp-blood); }
+.kraken-quadrant .read { margin-top: 8px; font: 600 12px/1.4 var(--kp-mono); color: var(--kp-foam); font-variant-numeric: tabular-nums; }
+.kraken-quadrant .btns { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.kraken-quadrant .mini {
+  min-height: 30px; padding: 4px 10px; background: transparent; color: var(--kp-gold);
+  border: 1px solid var(--kp-gold); border-radius: 3px; font: 600 12px var(--kp-body); cursor: pointer;
+}
+.kraken-quadrant .mini:hover { background: rgba(217, 164, 65, .16); }
+.kraken-quadrant .mini.hot { background: var(--kp-blood); border-color: var(--kp-blood); color: #fff; }
+.kraken-quadrant .mini.hot:hover { background: #f06a59; }
+/* kiosk: the quadrant fills its 2x2 grid cell exactly (no 460px floor). */
+html[data-kiosk="1"] .kraken-quadrant { height: 100%; min-height: 0; }
 /* every grid/flex child keeps min-*:0 so no panel can force a scrollbar or clip */
 html[data-kiosk="1"] .kcol>*{min-width:0;min-height:0}
 html[data-kiosk="1"] .kcol-bottom>*{min-width:0;min-height:0}
