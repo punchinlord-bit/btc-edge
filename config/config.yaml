@@ -139,7 +139,7 @@ calibration:
   # calibrated edge + chase guard decide alone.
   require_spot_momentum: false
   shadow_rollout_windows: 100   # min shadow windows before auto-promotion eligibility
-  tail_calibrator_enabled: false  # OFF by default — review fit_shark_calibration.py first
+  tail_calibrator_enabled: true   # burn-in: OOS Platt active (shadow mode only)
   tail_calibrator_a: 0.406        # Platt slope (fitted OOS, fit_shark_calibration.py)
   tail_calibrator_b: -0.057       # Platt intercept (fitted OOS)
 
@@ -180,7 +180,7 @@ strategy_guards:
   # Per-strategy run mode (live | shadow | disabled). All resurrected/experimental
   # strategies default to SHADOW so they accumulate paper PnL + Brier telemetry
   # without placing live orders until manually promoted.
-  shark_core: live
+  shark_core: shadow
   cross_venue: shadow
   option_iv: shadow
   crowd_follow: shadow
