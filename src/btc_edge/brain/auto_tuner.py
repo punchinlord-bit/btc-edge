@@ -66,7 +66,7 @@ PARAM_BOUNDS: dict[str, tuple[float, float]] = {
     "min_prob": (0.52, 0.68),
     "early_min_entry_price": (0.15, 0.40),  # "min_entry_price" in operator terms
     "max_entry_price": (0.65, 0.85),
-    "min_edge": (0.03, 0.12),
+    "min_edge": (0.03, 0.06),
     "late_window_sec": (45.0, 180.0),
     "late_min_prob": (0.60, 0.78),
     "max_edge": (0.20, 0.50),
@@ -88,6 +88,13 @@ PARAM_ALIASES: dict[str, str] = {
 MAX_SHIFT_PCT = 0.15
 #: A bucket must carry at least this many rows before it may TIGHTEN a guard.
 MIN_ROWS_FOR_TIGHTENING = 15
+#: An asset must have at least this many settled REAL fills before the auto-tuner
+#: may touch its parameters. A thin asset is NEVER tuned on noise (per-asset
+#: isolation — one thin lane cannot poison another).
+MIN_REAL_FILLS_PER_ASSET = 100
+#: Hard per-asset cap on min_edge. The tuner may never auto-raise the edge floor
+#: above this value — an unfillable floor is a zero-fill death spiral, not a guard.
+MIN_EDGE_HARD_CAP = 0.06
 
 #: The "frozen" (low-earning) band. Above this price the fee-adjusted EV is
 #: usually negative, so the tuner may switch on the guard's frozen-EV block.
@@ -467,12 +474,18 @@ def collect_telemetry() -> Telemetry:
     )
     sources["brain_bot_trades"] = len(fills)
     brain_settled = 0
+    real_by_asset: dict[str, list[float]] = {}  # asset -> [wins, losses, sum_entry]
     for row in fills:
         won = row.get("won")
         entry = _as_float(row.get("entry_cents")) / 100.0
         if won is None or not 0.0 < entry < 1.0:
             continue
         brain_settled += 1
+        asset = str(row.get("venue") or "kalshi").strip().lower()
+        r = real_by_asset.setdefault(asset, [0.0, 0.0, 0.0])
+        r[0] += 1.0 if bool(won) else 0.0
+        r[1] += 0.0 if bool(won) else 1.0
+        r[2] += entry
         _add_sample(
             whale_store,
             f"brain_{_tier_of(entry)}",
@@ -592,6 +605,22 @@ def collect_telemetry() -> Telemetry:
     all_entries = [e for cell in tier_store.values() for e in cell.get("entries") or []]
     avg_entry = (sum(all_entries) / len(all_entries)) if all_entries else 0.0
     total = wins + losses
+    # Real-fill EV: computed STRICTLY from actual settled fills (bot_trades
+    # entry_cents), NEVER from the model-probability proxy. This is what must
+    # drive any auto-tune decision (min_edge / sizing).
+    real_wins = int(sum(r[0] for r in real_by_asset.values()))
+    real_losses = int(sum(r[1] for r in real_by_asset.values()))
+    real_sum_entry = sum(r[2] for r in real_by_asset.values())
+    real_avg_entry = (real_sum_entry / (real_wins + real_losses)) if (real_wins + real_losses) else 0.0
+    real_ev = fee_adjusted_ev(real_wins, real_losses, real_avg_entry)
+    real_fills_by_asset = {
+        a: {
+            "wins": int(r[0]), "losses": int(r[1]), "n": int(r[0] + r[1]),
+            "avg_entry": round(r[2] / (r[0] + r[1]), 4) if (r[0] + r[1]) else 0.0,
+            "ev_per_dollar": round(fee_adjusted_ev(int(r[0]), int(r[1]), r[2] / (r[0] + r[1])), 4) if (r[0] + r[1]) else 0.0,
+        }
+        for a, r in real_by_asset.items()
+    }
     return Telemetry(
         sources=sources,
         entry_tiers=_build_buckets(tier_store, "brain_calibration(price=conviction)"),
@@ -607,9 +636,10 @@ def collect_telemetry() -> Telemetry:
             "losses": losses,
             "win_rate": round(wins / total, 4) if total else 0.0,
             "avg_entry": round(avg_entry, 4),
-            "overall_ev_per_dollar": round(
-                fee_adjusted_ev(wins, losses, avg_entry), 4
-            ),
+            "overall_ev_per_dollar": round(real_ev, 4),
+            "real_fill_ev_per_dollar": round(real_ev, 4),
+            "real_fills": real_wins + real_losses,
+            "real_fills_by_asset": real_fills_by_asset,
             "fee_rate": KALSHI_FEE_RATE,
         },
         generated_at=time.time(),
@@ -1116,25 +1146,34 @@ def deterministic_proposal(
     else:
         keep("early_min_entry_price", "no tier proved profitable at n>=15")
 
-    # --- min_edge from the measured overall expectancy ---------------------
-    overall_ev = _as_float(telemetry.totals.get("overall_ev_per_dollar"))
-    if overall_ev < 0:
-        # A fee-negative book must NOT keep the edge floor at its 0.03 minimum:
-        # the guard would keep admitting trades the settled book shows are losing
-        # money after fees. Raise the floor toward the measured shortfall (still
-        # hard-clamped by PARAM_BOUNDS and throttled by MAX_SHIFT_PCT, so this is
-        # strictly risk-reducing and never a loosening).
-        params["min_edge"] = round(min(0.12, 0.03 + abs(overall_ev) * 0.5), 4)
-        reasoning["min_edge"] = (
-            f"book is fee-negative ({overall_ev:+.3f}/$1): raised the edge floor to "
-            f"{params['min_edge']:.4f} to demand more edge before firing"
+    # --- min_edge: NEVER a death-spiral -------------------------------------
+    # A fee-negative book must NOT raise min_edge to an unfillable number (that
+    # is exactly what strangled BTC via the old 0.03 + abs(ev)*0.5 formula).
+    # Instead: leave min_edge at its current value, hard-capped at
+    # MIN_EDGE_HARD_CAP, and flag sizing/Kelly throttling when REAL fills prove
+    # negative EV. Thin assets (< MIN_REAL_FILLS_PER_ASSET) are left untouched.
+    real_ev = _as_float(telemetry.totals.get("real_fill_ev_per_dollar"))
+    real_fills = _as_int(telemetry.totals.get("real_fills"))
+    current_min_edge = _as_float(current.get("min_edge", 0.03))
+    if real_fills < MIN_REAL_FILLS_PER_ASSET:
+        keep(
+            "min_edge",
+            f"insufficient real fills ({real_fills} < {MIN_REAL_FILLS_PER_ASSET}) — abstain",
         )
     else:
-        params["min_edge"] = round(min(max(0.03, overall_ev * 0.5), 0.12), 4)
-        reasoning["min_edge"] = (
-            f"half of the measured overall expectancy {overall_ev:+.3f}/$1 "
-            "(keeps the floor below the realised edge so trades still fire)"
-        )
+        capped = min(current_min_edge, MIN_EDGE_HARD_CAP)
+        params["min_edge"] = round(capped, 4)
+        if real_ev < 0:
+            reasoning["min_edge"] = (
+                f"real-fill EV {real_ev:+.3f}/$1 over n={real_fills} is fee-negative: "
+                f"kept min_edge at {capped:.4f} (never auto-raised) — throttle "
+                f"position sizing/Kelly instead of raising the edge floor"
+            )
+        else:
+            reasoning["min_edge"] = (
+                f"real-fill EV {real_ev:+.3f}/$1 over n={real_fills}: "
+                f"min_edge {capped:.4f} unchanged"
+            )
 
     # --- late window from the <90s bucket ---------------------------------
     late = _bucket_of(telemetry.time_buckets, "lt_90s")
@@ -1582,6 +1621,9 @@ def write_tuned_params(
             "settled_rows": telemetry.settled_rows,
             "win_rate": telemetry.totals.get("win_rate"),
             "overall_ev_per_dollar": telemetry.totals.get("overall_ev_per_dollar"),
+            "real_fill_ev_per_dollar": telemetry.totals.get("real_fill_ev_per_dollar"),
+            "real_fills": telemetry.totals.get("real_fills"),
+            "real_fills_by_asset": telemetry.totals.get("real_fills_by_asset"),
             "sources": telemetry.sources,
         }
     TUNED_PARAMS_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -1775,7 +1817,10 @@ async def run_pipeline(
     if apply:
         # SNAPSHOT FIRST - the operator can always --rollback to this exact state.
         snapshot = snapshot_current(params=current, note=note or proposal.provider)
-        changes = apply_to_config_yaml(safe)
+        # Do NOT mutate git-tracked config/config.yaml at runtime. Tuned overrides
+        # live ONLY in data/tuned_params.json (hot-reloaded by the guard). This
+        # keeps config.yaml clean and reproducible from git.
+        changes = []
         write_tuned_params(
             safe, provider=proposal.provider, note=note, telemetry=telemetry
         )

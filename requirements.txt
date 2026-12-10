@@ -1,6 +1,9 @@
 # Black Pearl dashboard + engine — Python dependencies
 # Install with:  python -m pip install -r requirements.txt
 fastapi>=0.110
+aiosqlite>=0.19
+argon2-cffi>=23.0
+scikit-learn>=1.4
 uvicorn[standard]>=0.29
 pydantic>=2.6
 pydantic-settings>=2.0

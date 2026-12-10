@@ -367,6 +367,15 @@ class CalibrationConfig(BaseModel):
     confirmation_ticks: int = 2   # consecutive qualifying ticks before firing
     require_spot_momentum: bool = True  # require spot delta to agree with the side
     shadow_rollout_windows: int = 100  # min shadow windows before auto-promotion
+    # Tail-calibration gate: OFF by default. When True, apply the fitted OOS
+    # calibrator (temperature / Platt) to the model probability before edge
+    # gating. Toggle ONLY after reviewing scripts/fit_shark_calibration.py.
+    tail_calibrator_enabled: bool = False
+    # Fitted OOS Platt coefficients (from scripts/fit_shark_calibration.py):
+    # calibrated = sigmoid(a * logit(p) + b). Loaded from config, never hardcoded
+    # at the call site.
+    tail_calibrator_a: float = 0.406
+    tail_calibrator_b: float = -0.057
 
 
 class PerAssetEdgeConfig(BaseModel):
@@ -374,6 +383,7 @@ class PerAssetEdgeConfig(BaseModel):
 
     min_calibrated_edge: float = 0.04
     min_logit_edge: float = 0.20
+    min_edge: float = 0.04  # unshrunk net-edge floor for the unified entry guard (Gate #2)
     longshot_floor: float = 0.10
     max_entry_price: float = 0.85
     max_spread: float = 0.04

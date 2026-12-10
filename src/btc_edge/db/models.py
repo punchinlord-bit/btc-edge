@@ -213,8 +213,12 @@ class Btc15mWindowEvaluation(Base):
     outcome: Mapped[int] = mapped_column(Integer)  # 0 = down, 1 = up
     regime: Mapped[str] = mapped_column(String(8))  # chop | trend | spike
     features_json: Mapped[str] = mapped_column(Text, default="{}")
-    market_ask_up: Mapped[float] = mapped_column(Float, default=0.55)
-    market_ask_down: Mapped[float] = mapped_column(Float, default=0.55)
+    market_ask_up: Mapped[float | None] = mapped_column(Float, nullable=True)
+    market_ask_down: Mapped[float | None] = mapped_column(Float, nullable=True)
+    yes_bid: Mapped[float | None] = mapped_column(Float, nullable=True)
+    no_bid: Mapped[float | None] = mapped_column(Float, nullable=True)
+    spread_cents: Mapped[float | None] = mapped_column(Float, nullable=True)
+    floor_strike: Mapped[float | None] = mapped_column(Float, nullable=True)
     fee_rate: Mapped[float] = mapped_column(Float, default=0.015)
     champion_version_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     champion_prob_up: Mapped[float | None] = mapped_column(Float, nullable=True)

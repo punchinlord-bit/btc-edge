@@ -19,7 +19,7 @@ import logging
 import math
 import time
 from collections import deque
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from btc_edge.backtest import fee_models
 from btc_edge.config import Settings
@@ -68,8 +68,9 @@ from btc_edge.strategies.late_scalp import LateScalpStrategy
 from btc_edge.strategies.market_maker import MarketMakerStrategy
 from btc_edge.strategies.strategy_manager import StrategyManager
 from btc_edge.strategies.strategy_mutator import STRATEGY_SPECS, StrategyMutator
-from btc_edge.web.app import EngineState, get_ops_monitor
-from btc_edge.web.live_feed import LiveMarketFeed
+if TYPE_CHECKING:  # type-hint-only imports — avoid the heavy web.app -> trial_kraken chain
+    from btc_edge.web.app import EngineState
+    from btc_edge.web.live_feed import LiveMarketFeed
 
 logger = logging.getLogger(__name__)
 
@@ -604,8 +605,18 @@ class TradingLoop:
         # Calibrated-edge reject-reason histogram (fed to the Supervisor's
         # Executive Pulse so a quiet bot is immediately explainable).
         self._reject_reasons: dict[str, int] = {}
+        # Structured per-gate reject histogram (Gates #1-#5), keyed gate:reason.
+        # Surfaces the TRUE top blocking gate (not only Gate #5 calibrated-edge).
+        self._gate_rejects: dict[str, int] = {}
+        # Total BUY candidates that entered the gate chain (before any filtering).
+        # Distinguishes "upstream stall (0)" from "gate-filtered abstention (N)".
+        self._candidates_evaluated = 0
         # Live fill counter across the 15m lanes (for the zero-fill watchdog).
         self._live_fills = 0
+        # Synchronous TTL-cached Kalshi top-of-book (fail-closed, no synthetic book).
+        from btc_edge.connectors.kalshi_book_cache import KalshiBookCache
+
+        self._book_cache = KalshiBookCache()
 
     @property
     def ollama_gate(self) -> OllamaGate | None:
@@ -927,9 +938,8 @@ class TradingLoop:
             self.state.open_strike_anchor = anchor.as_payload()
             if not anchor.usable:
                 logger.warning(
-                    "strike anchor unresolved for %s (mode=%s source=%s age=%s)",
+                    "Blocking trade: Kalshi strike not locked yet for %s (mode=%s)",
                     anchor.window_id, anchor.resolution_mode.value,
-                    anchor.source.value if anchor.source else None, anchor.tick_age_sec,
                 )
         except Exception as exc:  # noqa: BLE001 - anchor resolution must never kill the loop
             logger.warning("strike anchor resolution failed: %s", exc)
@@ -1081,9 +1091,10 @@ class TradingLoop:
             }
             # Normalized strike distance: (spot - strike) / (vol_per_sec * sqrt(tte)).
             spot = self._venue_spot(venue)[0]
-            strike = kal.get("floor_strike") or kal.get("cap_strike") or kal.get("open_price")
-            if strike is None:
-                strike = self.state.open_strike
+            # Authoritative Kalshi floor_strike ONLY — no cap_strike/open_price/spot
+            # fallback. A missing strike is skipped below (dist stays 0), never
+            # approximated from a candle open or live spot.
+            strike = kal.get("floor_strike")
             close_ts = kal.get("close_time")
             tte = max(0.0, float(close_ts) - time.time()) if close_ts else 0.0
             dist = 0.0
@@ -1217,6 +1228,8 @@ class TradingLoop:
         regime = classify_3regime(abs_move_pct)
 
         # Record the resolved window to the OOS ledger (the "brain").
+        book_quote = (window or {}).get("book_quote")
+        w_floor_strike = (window or {}).get("floor_strike")
         self.registry.record_window(WindowEvaluation(
             window_start_sec=(int(time.time()) // tf) * tf,
             strike_price=open_price,
@@ -1225,8 +1238,12 @@ class TradingLoop:
             regime=regime,
             market_key=venue,  # venue-scoped OOS sample (kalshi vs polymarket)
             features=normalized,
-            market_ask_up=0.52,
-            market_ask_down=0.52,
+            market_ask_up=(book_quote or {}).get("yes_ask"),
+            market_ask_down=(book_quote or {}).get("no_ask"),
+            yes_bid=(book_quote or {}).get("yes_bid"),
+            no_bid=(book_quote or {}).get("no_bid"),
+            spread_cents=(book_quote or {}).get("spread_cents"),
+            floor_strike=w_floor_strike,
             fee_rate=0.015,
         ))
 
@@ -1717,7 +1734,7 @@ class TradingLoop:
         except Exception as exc:  # noqa: BLE001 - fail-open
             logger.debug("wallet scaler snapshot failed: %s", exc)
 
-    def _build_context(self, tf: int, venue: str, label: str) -> MarketContext | None:
+    async def _build_context(self, tf: int, venue: str, label: str) -> MarketContext | None:
         # EARLY ASSET GATE — skip orderbook/model work when no armed account has
         # this venue's asset enabled (saves Kalshi read tokens). Fails open: an
         # unknown ticker (empty asset) or a store read error never drops a lane.
@@ -1857,18 +1874,49 @@ class TradingLoop:
         if venue == "kalshi":
             prob = self._apply_settlement_lock(prob, time_remaining, open_price)
         w["last_features"] = feats
+        # Tail calibration (Platt) applied ONCE upstream (tail_calibrator_enabled)
+        # so Gate #2 and Gate #5 share the EXACT same calibrated probability.
+        # Gate #5 then skips w_base shrinkage via tail_calibrated=True.
+        w["last_raw_model_prob"] = prob
+        if self.settings.calibration.tail_calibrator_enabled:
+            cal = self.settings.calibration
+            if 0.0 < prob < 1.0:
+                z = math.log(prob / (1.0 - prob))
+                prob = 1.0 / (1.0 + math.exp(-(cal.tail_calibrator_a * z + cal.tail_calibrator_b)))
         # Store the final calibrated up-probability per window so the settlement
         # narrator can grade the AI's directional call (shadow W/L) independently of
         # any real-money position.
         w["last_model_prob"] = prob
         w["altcoin_w_book"] = altcoin_w_book
 
-        # Synthetic 2-cent book around the market mid (no live CLOB stream yet).
-        spread = 0.02
-        bid_price = max(0.01, contract_price - spread / 2.0)
-        ask_price = min(0.99, contract_price + spread / 2.0)
-        bids = [(bid_price, 5.0)]
-        asks = [(ask_price, 5.0)]
+        # LIVE Kalshi top-of-book (fail-closed). A missing/stale/crossed book
+        # yields empty ladders -> best_bid=0.0 / best_ask=1.0 -> the downstream
+        # gate rejects as stale_or_missing_orderbook (never a synthetic 2c spread).
+        book_quote = None
+        floor_strike = None
+        if venue in ("kalshi", "kalshi_eth", "kalshi_sol", "kalshi_gld"):
+            ticker = self._kalshi_ticker(venue)
+            if ticker:
+                # Offload the synchronous Kalshi HTTP fetch off the event loop so a
+                # 183ms-1.5s call can never block BTC/ETH/SOL/XRP tick routing.
+                book_quote = await asyncio.to_thread(self._book_cache.get, ticker)
+            fs = (self._venue_market(venue, label) or {}).get("floor_strike")
+            if fs is not None:
+                with contextlib.suppress(TypeError, ValueError):
+                    floor_strike = float(fs)
+        # Persist the live quote (or None) for the resolved-window recording.
+        w["book_quote"] = book_quote
+        w["floor_strike"] = floor_strike
+        if book_quote is not None:
+            bid_price = book_quote["yes_bid"]
+            ask_price = book_quote["yes_ask"]
+            bids = [(bid_price, book_quote["yes_bid_size"] or 0.0)]
+            asks = [(ask_price, book_quote["yes_ask_size"] or 0.0)]
+        else:
+            bid_price = 0.0
+            ask_price = 1.0
+            bids = []
+            asks = []
 
         # Swarm shadow consensus (the Brain): map live features to the swarm's
         # sub-second feature set (sub-second tape features are absent at a 1s feed,
@@ -3266,6 +3314,10 @@ class TradingLoop:
             )
             self.state.signals = [f"No edge yet — news is {tone}. Waiting for a setup."]
 
+    def _record_gate_reject(self, reason: str) -> None:
+        """Record one rejection at a specific gate/reason for the Supervisor."""
+        self._gate_rejects[reason] = self._gate_rejects.get(reason, 0) + 1
+
     def _filter_entries(self, decisions: list[Any], ctx: MarketContext, tf: int) -> list[Any]:
         """Drop entries that chase an already-moved side or fire too early.
 
@@ -3289,6 +3341,8 @@ class TradingLoop:
         had_buys = any(d.action == "buy" for d in decisions)
         skip_reason: str | None = None
         for d in decisions:
+            if d.action == "buy":
+                self._candidates_evaluated += 1
             # Swarm quorum gate (Phase 4): a BUY entry only fires when the 20-agent
             # swarm has a strong, low-dispersion consensus on that side (>=14/20
             # agents agree and the IQR is tight). This replaces the naive "any
@@ -3300,6 +3354,14 @@ class TradingLoop:
                 dispersion = float(swarm.get("dispersion_iqr", 1.0) or 1.0)
                 if quorum < SWARM_MIN_QUORUM or dispersion > SWARM_MAX_DISPERSION:
                     skip_reason = skip_reason or "swarm consensus too weak"
+                    self._record_gate_reject("swarm_consensus")
+                    continue
+                # Fail-closed book check: a missing/stale/crossed book
+                # (best_bid<=0 / best_ask>=1) rejects BEFORE the unified guard so
+                # the tick terminates strictly as stale_or_missing_orderbook.
+                if ctx.best_bid <= 0.0 or ctx.best_ask >= 1.0:
+                    skip_reason = skip_reason or "stale or missing orderbook"
+                    self._record_gate_reject("stale_or_missing_orderbook")
                     continue
                 # BTC lead-lag confirmation gate (KXETH15M / KXSOL15M): an altcoin
                 # entry only fires when BTC 1m & 5m velocity align with the signal
@@ -3318,16 +3380,24 @@ class TradingLoop:
                         continue
                 if ctx.venue in UNIFIED_GUARD_VENUES:
                     ag = self.settings.altcoin_guard
+                    asset = self._asset_for_venue(ctx.venue)
+                    edge_cfg = self.settings.asset_edge(asset)
                     entry_price = ctx.best_ask if d.side == "up" else (1.0 - ctx.best_bid)
                     prob_for_side = ctx.prob_estimate if d.side == "up" else (1.0 - ctx.prob_estimate)
                     # ``tuned_guard_params`` layers the auto-tuner's LIVE values on
                     # top of config.yaml, so a tuning run applies on THIS entry
                     # instead of after a cold reboot.
+                    guard_kwargs = tuned_guard_params(base=ag)
+                    # Per-asset min_edge decoupling: each asset carries its own
+                    # edge floor (per_asset_edge.<ASSET>.min_edge) so a shared
+                    # altcoin_guard.min_edge can never lock out BTC via altcoins.
+                    if getattr(edge_cfg, "min_edge", None) is not None:
+                        guard_kwargs["min_edge"] = float(edge_cfg.min_edge)
                     ok, reason = altcoin_entry_guard(
                         d.side, entry_price, prob_for_side, remaining,
                         alt_spot=ctx.current_spot,
                         strike_price=ctx.window_open_price,
-                        **tuned_guard_params(base=ag),
+                        **guard_kwargs,
                     )
                     if not ok:
                         self.state.altcoin_blocked["blocked"] += 1
@@ -3336,6 +3406,7 @@ class TradingLoop:
                         if "overconfidence" in reason:
                             self.state.altcoin_blocked["overconfident"] += 1
                         skip_reason = skip_reason or "unified entry guard"
+                        self._record_gate_reject(f"unified_entry_guard:{reason}")
                         logger.info("entry guard block %s %s: %s", ctx.venue, d.side, reason)
                         continue
                 # Deterministic time-decay gate: hard-block the early-window
@@ -3358,24 +3429,32 @@ class TradingLoop:
                         "settlement freeze (late window)" if gate.phase == "freeze"
                         else "volatility / no structural edge"
                     )
+                    self._record_gate_reject(
+                        "settlement_freeze" if gate.phase == "freeze" else "time_decay"
+                    )
                     continue
             if remaining > tf - warmup:
                 skip_reason = skip_reason or "entry warmup"
+                self._record_gate_reject("entry_warmup")
                 continue
             if d.side == "up" and delta > chase:
                 skip_reason = skip_reason or "chasing an already-moved side"
+                self._record_gate_reject("chase_guard")
                 continue
             if d.side == "down" and delta < -chase:
                 skip_reason = skip_reason or "chasing an already-moved side"
+                self._record_gate_reject("chase_guard")
                 continue
             # Longshot guard: never buy the FAR side once BTC has already run hard the
             # other way (e.g. "up" at ~1c when BTC is down $150+ with minutes left) —
             # that's a guaranteed-not-win lottery ticket with no opposing order flow.
             if d.side == "up" and delta < -longshot:
                 skip_reason = skip_reason or "longshot (far side after a big move)"
+                self._record_gate_reject("longshot_guard")
                 continue
             if d.side == "down" and delta > longshot:
                 skip_reason = skip_reason or "longshot (far side after a big move)"
+                self._record_gate_reject("longshot_guard")
                 continue
             kept.append(d)
         # Record the skip so tick() can emit ONE "ROUND SKIPPED" Telegram warning.
@@ -3408,6 +3487,7 @@ class TradingLoop:
             min_logit_edge=edge_cfg.min_logit_edge,
             kelly_multiplier=1.0,
             max_kelly_cap=self.settings.trading.quarter_kelly_cap_pct / 100.0,
+            tail_calibrated=cal_cfg.tail_calibrator_enabled,
         )
 
     def _apply_calibrated_edge_gate(
@@ -3443,6 +3523,7 @@ class TradingLoop:
                 self._reject_reasons[decision.reject_reason] = (
                     self._reject_reasons.get(decision.reject_reason, 0) + 1
                 )
+                self._record_gate_reject(f"calibrated_edge:{decision.reject_reason}")
                 logger.info(
                     "calibrated-edge reject (%s %s %s): %s raw_edge=%+.4f cal_edge=%+.4f ev=%+.4f",
                     venue, asset, d.side, decision.reject_reason,
@@ -3525,6 +3606,7 @@ class TradingLoop:
             min_calibrated_edge=edge_cfg.min_calibrated_edge,
             min_logit_edge=edge_cfg.min_logit_edge,
             max_kelly_cap=self.settings.trading.quarter_kelly_cap_pct / 100.0,
+            tail_calibrated=cal_cfg.tail_calibrator_enabled,
         )
         if not decision.should_trade:
             return
@@ -4018,6 +4100,7 @@ class TradingLoop:
     def _ops_beat(self, name: str, progress: int | None = None) -> None:
         """Send a Command Deck heartbeat (never raises, never blocks)."""
         with contextlib.suppress(Exception):
+            from btc_edge.web.app import get_ops_monitor  # lazy: avoid heavy import at module load
             get_ops_monitor().beat(name, {"progress": progress} if progress is not None else None)
 
     async def tick(self) -> None:
@@ -4040,7 +4123,7 @@ class TradingLoop:
         last_ctx: MarketContext | None = None
         self._current_skip_reason = None
         for tf, venue, label in TRADING_WINDOWS:
-            ctx = self._build_context(tf, venue, label)
+            ctx = await self._build_context(tf, venue, label)
             if ctx is None:
                 continue
             last_ctx = ctx

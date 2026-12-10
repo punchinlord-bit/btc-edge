@@ -338,6 +338,7 @@ def evaluate_calibrated_edge(
     min_logit_edge: float = 0.20,
     kelly_multiplier: float = 1.0,
     max_kelly_cap: float = 0.15,
+    tail_calibrated: bool = False,
 ) -> EdgeDecision:
     """Evaluate a candidate entry with log-odds calibration + hard guards.
 
@@ -369,6 +370,8 @@ def evaluate_calibrated_edge(
     # and a None model_prob as a coinflip (no signal) — never raise TypeError.
     if model_prob is None:
         model_prob = 0.5
+    bid_missing = bid is None or bid <= 0.0
+    ask_missing = ask is None
     if bid is None:
         bid = 0.0
     if ask is None:
@@ -399,8 +402,12 @@ def evaluate_calibrated_edge(
             w_book_used=0.0,
         )
 
-    # Empty/stale book: a zero/negative bid or a too-wide top-of-book.
-    if bid <= 0.0 or (ask - bid) > max_spread:
+    # Missing/stale book: no usable top-of-book -> reject explicitly (never 0.52).
+    if bid_missing or ask_missing:
+        return _reject("stale_or_missing_orderbook", clamp_prob((bid + ask) / 2.0),
+                       clamp_prob(model_prob), clamp_prob(ask))
+    # Too-wide top-of-book.
+    if (ask - bid) > max_spread:
         return _reject("wide_or_empty_book", clamp_prob((bid + ask) / 2.0),
                        clamp_prob(model_prob), clamp_prob(ask))
 
@@ -418,10 +425,17 @@ def evaluate_calibrated_edge(
         return _reject("max_entry_price", book_mid, raw_prob, ask_c)
 
     # --- Dynamic tail-aware logit shrinkage ---------------------------------
-    tail_factor = abs(2.0 * book_mid - 1.0)          # 0 at 50c, ->1 near 0c/100c
-    w_book = w_base + (tail_book_weight - w_base) * (tail_factor ** 2)
-    cal_logit = w_book * logit(book_mid) + (1.0 - w_book) * logit(raw_prob)
-    calibrated_prob = sigmoid(cal_logit)
+    # When the probability was already tail-calibrated upstream (Platt /
+    # temperature scaling via ``tail_calibrator_enabled``), do NOT shrink again —
+    # a second w_base pass would double-shrink the edge toward the book mid.
+    if tail_calibrated:
+        calibrated_prob = raw_prob
+        w_book = 0.0
+    else:
+        tail_factor = abs(2.0 * book_mid - 1.0)      # 0 at 50c, ->1 near 0c/100c
+        w_book = w_base + (tail_book_weight - w_base) * (tail_factor ** 2)
+        cal_logit = w_book * logit(book_mid) + (1.0 - w_book) * logit(raw_prob)
+        calibrated_prob = sigmoid(cal_logit)
 
     raw_edge = raw_prob - ask_c
     calibrated_edge = calibrated_prob - ask_c

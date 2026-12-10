@@ -59,8 +59,12 @@ class WindowEvaluation:
     regime: str  # chop | trend | spike
     market_key: str = "btc_15m"
     features: dict[str, float] = field(default_factory=dict)
-    market_ask_up: float = 0.55
-    market_ask_down: float = 0.55
+    market_ask_up: float | None = None
+    market_ask_down: float | None = None
+    yes_bid: float | None = None
+    no_bid: float | None = None
+    spread_cents: float | None = None
+    floor_strike: float | None = None
     fee_rate: float = 0.015
 
 

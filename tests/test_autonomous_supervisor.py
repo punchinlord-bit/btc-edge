@@ -45,18 +45,24 @@ def test_build_pulse_none_stats_are_n_a():
 
 
 class _FakeLoop:
-    def __init__(self, fills=0, rejects=None, pnl=0.0):
+    def __init__(self, fills=0, rejects=None, pnl=0.0, gate_rejects=None, candidates=0):
         self._live_fills = fills
         self._reject_reasons = rejects or {}
+        self._gate_rejects = gate_rejects or {}
+        self._candidates_evaluated = candidates
         self._total_pnl = pnl
 
 
 def test_zero_fill_alert_fires_when_no_fills():
-    sup = AutonomousSupervisor(loop=_FakeLoop(0, {"negative_fee_adjusted_ev": 700}))
+    sup = AutonomousSupervisor(loop=_FakeLoop(
+        0, {"negative_fee_adjusted_ev": 700},
+        gate_rejects={"calibrated_edge:negative_fee_adjusted_ev": 700},
+        candidates=700,
+    ))
     alert = sup.zero_fill_alert()
     assert alert is not None
     assert "ZERO-FILL" in alert
-    assert "negative_fee_adjusted_ev" in alert
+    assert "calibrated_edge:negative_fee_adjusted_ev" in alert
 
 
 def test_zero_fill_alert_none_when_fills_present():
@@ -64,17 +70,23 @@ def test_zero_fill_alert_none_when_fills_present():
     assert sup.zero_fill_alert() is None
 
 
-def test_zero_fill_alert_none_without_reject_data():
-    # No reject reasons recorded yet -> never send a blank "n/a" alert.
-    sup = AutonomousSupervisor(loop=_FakeLoop(0, {}))
-    assert sup.zero_fill_alert() is None
+def test_zero_fill_alert_upstream_stall_without_candidates():
+    # No candidates reached the gates -> report upstream stall, not a false reject.
+    sup = AutonomousSupervisor(loop=_FakeLoop(0, {}, candidates=0))
+    alert = sup.zero_fill_alert()
+    assert alert is not None
+    assert "UPSTREAM STALL" in alert
 
 
 def test_zero_fill_alert_cooldown_gated():
-    sup = AutonomousSupervisor(loop=_FakeLoop(0, {"negative_fee_adjusted_ev": 700}))
+    sup = AutonomousSupervisor(loop=_FakeLoop(
+        0, {"negative_fee_adjusted_ev": 700},
+        gate_rejects={"calibrated_edge:negative_fee_adjusted_ev": 700},
+        candidates=700,
+    ))
     first = sup.zero_fill_alert()
     assert first is not None
-    assert "negative_fee_adjusted_ev" in first
+    assert "calibrated_edge:negative_fee_adjusted_ev" in first
     assert "n/a" not in first  # never a blank config key
     # Second call within the cooldown is suppressed.
     assert sup.zero_fill_alert() is None

@@ -75,7 +75,7 @@ def test_wide_or_empty_book_rejected(bid, ask):
 def test_empty_book_zero_bid_rejected():
     d = evaluate_calibrated_edge(0.5, 0.0, 1.0)
     assert d.should_trade is False
-    assert d.reject_reason == "wide_or_empty_book"
+    assert d.reject_reason == "stale_or_missing_orderbook"
 
 
 # --- 5. Two-tick confirmation -------------------------------------------------
@@ -280,13 +280,13 @@ def test_health_demotion_blocks_core_buys(tmp_path):
 def test_evaluate_calibrated_edge_none_inputs_clean_reject():
     d = evaluate_calibrated_edge(None, None, None)
     assert d.should_trade is False
-    assert d.reject_reason == "wide_or_empty_book"
+    assert d.reject_reason == "stale_or_missing_orderbook"
 
 
 def test_evaluate_calibrated_edge_none_model_prob():
     d = evaluate_calibrated_edge(None, 0.0, 0.0)
     assert d.should_trade is False
-    assert d.reject_reason in {"wide_or_empty_book", "longshot_floor"}
+    assert d.reject_reason == "stale_or_missing_orderbook"
 
 
 def test_cross_venue_signal_none_mid():

@@ -70,7 +70,8 @@ def build_pulse(
     sq = squid or {}
 
     def _reasons() -> str:
-        top = top_reject_reasons(s.get("reject_reasons"), 3)
+        hist = s.get("gate_rejects") or s.get("reject_reasons")
+        top = top_reject_reasons(hist, 3)
         if not top:
             return "n/a"
         return ", ".join(f"{reason}={n}" for reason, n in top)
@@ -80,6 +81,7 @@ def build_pulse(
         "",
         "🦈 SHARK",
         f"  fills: {s.get('live_fills', 'n/a')} | pnl {_fmt_dollars(s.get('pnl'))}",
+        f"  candidates: {s.get('candidates_evaluated', 'n/a')}",
         f"  top rejects: {_reasons()}",
         f"  shark_core health: {s.get('shark_core_health', 'n/a')}",
         "",
@@ -115,6 +117,12 @@ _REJECT_CONFIG = {
 
 
 def _reject_config_key(reason: str) -> str:
+    """Resolve a gate-reject reason to the config key an operator would tune."""
+    if reason.startswith("calibrated_edge:"):
+        reason = reason[len("calibrated_edge:"):]
+    if reason.startswith("unified_entry_guard:"):
+        inner = reason[len("unified_entry_guard:"):]
+        return f"altcoin_guard.{inner}" if inner else "n/a"
     return _REJECT_CONFIG.get(reason, "n/a")
 
 
@@ -163,6 +171,8 @@ class AutonomousSupervisor:
             "live_fills": int(getattr(loop, "_live_fills", 0)),
             "pnl": pnl,
             "reject_reasons": reject,
+            "gate_rejects": dict(getattr(loop, "_gate_rejects", {}) or {}),
+            "candidates_evaluated": int(getattr(loop, "_candidates_evaluated", 0)),
             "shark_core_health": health,
         }
 
@@ -329,23 +339,32 @@ class AutonomousSupervisor:
             return None
         if int(getattr(loop, "_live_fills", 0)) > 0:
             return None
-        reject = dict(getattr(loop, "_reject_reasons", {}) or {})
-        top = top_reject_reasons(reject, 1)
-        if not top:
-            return None  # no meaningful reject data yet -> never send a blank alert
+        candidates = int(getattr(loop, "_candidates_evaluated", 0))
+        gate_rejects = dict(getattr(loop, "_gate_rejects", {}) or {})
+        top = top_reject_reasons(gate_rejects, 1)
         if time.time() - self._last_zero_fill_alert_ts < ZERO_FILL_COOLDOWN_SEC:
             return None
         self._last_zero_fill_alert_ts = time.time()
-        reason, count = top[0]
-        key = _reject_config_key(reason)
-        if key == "n/a":
-            key = reason
-        return (
-            "🚨 SHARK ZERO-FILL ALERT\n"
-            f"0 live fills over the last {ZERO_FILL_WINDOWS} BTC 15m windows (4h).\n"
-            f"top reject: {reason} (x{count})\n"
-            f"tune: {key}"
-        )
+        lines = [
+            "🚨 SHARK ZERO-FILL ALERT",
+            f"0 live fills over the last {ZERO_FILL_WINDOWS} BTC 15m windows (4h).",
+            f"candidates evaluated: {candidates}",
+        ]
+        if candidates == 0:
+            lines.append(
+                "diagnosis: UPSTREAM STALL — no buy candidates reached the entry "
+                "gates (feed/signal stall, not a gate threshold)."
+            )
+        elif not top:
+            lines.append("diagnosis: no gate rejection recorded (check skip path).")
+        else:
+            reason, count = top[0]
+            key = _reject_config_key(reason)
+            if key == "n/a":
+                key = reason
+            lines.append(f"top blocking gate: {reason} (x{count})")
+            lines.append(f"tune: {key}")
+        return "\n".join(lines)
 
     def check_settlement_advancing(self, max_stall_sec: float = 30 * 60.0) -> str | None:
         """Return a cooldown-gated alert if the brain's last settlement is stale."""

@@ -118,6 +118,10 @@ def save_registry(session: Any, registry: Registry) -> None:
         row.features_json = json.dumps(w.features)
         row.market_ask_up = w.market_ask_up
         row.market_ask_down = w.market_ask_down
+        row.yes_bid = w.yes_bid
+        row.no_bid = w.no_bid
+        row.spread_cents = w.spread_cents
+        row.floor_strike = w.floor_strike
         row.fee_rate = w.fee_rate
     session.commit()
 
@@ -154,6 +158,10 @@ def load_registry(session: Any, registry: Registry | None = None) -> Registry:
             features=json.loads(row.features_json or "{}"),
             market_ask_up=row.market_ask_up,
             market_ask_down=row.market_ask_down,
+            yes_bid=row.yes_bid,
+            no_bid=row.no_bid,
+            spread_cents=row.spread_cents,
+            floor_strike=row.floor_strike,
             fee_rate=row.fee_rate,
         ))
     return registry
