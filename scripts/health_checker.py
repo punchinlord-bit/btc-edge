@@ -248,7 +248,8 @@ def _engine_pids() -> list[int]:
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "Get-CimInstance Win32_Process -Filter \"name='python.exe'\" "
+                "Get-CimInstance Win32_Process -Filter "
+                "\"(name='python.exe' OR name='pythonw.exe')\" "
                 "| ForEach-Object { \"$($_.CommandLine) :: $($_.ProcessId)\" }",
             ],
             capture_output=True,
@@ -264,7 +265,7 @@ def _engine_pids() -> list[int]:
     if not pids:
         try:
             out = subprocess.run(
-                ["wmic", "process", "where", "name='python.exe'", "get", "processid,commandline"],
+                ["wmic", "process", "where", "(name='python.exe' OR name='pythonw.exe')", "get", "processid,commandline"],
                 capture_output=True, text=True, timeout=15,
                 creationflags=_NO_WINDOW,
             )
