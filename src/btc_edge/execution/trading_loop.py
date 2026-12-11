@@ -1253,12 +1253,12 @@ class TradingLoop:
         w_floor_strike = (window or {}).get("floor_strike")
         # P2-1: record Kalshi's quadratic taker fee at the live YES ask (EV
         # consumers recompute it per side); legacy flat 0.015 only without a quote.
-        from btc_edge.backtest.fee_models import kalshi_taker_fee_per_contract
+        from btc_edge.backtest.fee_models import is_kalshi_venue, kalshi_taker_fee_per_contract
 
         _yes_ask = (book_quote or {}).get("yes_ask")
         w_fee_rate = (
             kalshi_taker_fee_per_contract(float(_yes_ask))
-            if self._is_kalshi_venue(venue) and _yes_ask and 0.0 < float(_yes_ask) < 1.0
+            if is_kalshi_venue(venue) and _yes_ask and 0.0 < float(_yes_ask) < 1.0
             else 0.015
         )
         self.registry.record_window(WindowEvaluation(
