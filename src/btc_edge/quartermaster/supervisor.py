@@ -110,6 +110,9 @@ class Quartermaster:
         # wallet. When the whale / shark / kraken lane already opened a position on
         # the same (ticker, side), the Quartermaster must NOT stack a second entry.
         self.position_check = position_check
+        # Wallets whose open/*_EXITING positions were reconciled against the live
+        # exchange since this process started (restart recovery, first cycle).
+        self._reconciled_wallets: set[str] = set()
 
     def _now_ms(self) -> int:
         return int(self.now_ms_fn())
@@ -548,6 +551,10 @@ class Quartermaster:
         cfg = self.config_store.get(wallet_id)
         if not cfg.enabled:
             return []
+        if wallet_id not in self._reconciled_wallets:
+            # First cycle after a (re)start: re-own interrupted exits / drifted qty
+            # from the exchange BEFORE any new exit decision is made.
+            await self.reconcile_after_restart(wallet_id)
         out: list[Decision] = []
         for pos in self.state_store.list_open_positions(wallet_id):
             d = await self._supervise_one(pos, cfg)
@@ -611,6 +618,125 @@ class Quartermaster:
             )
         return None
 
+    async def reconcile_after_restart(self, wallet_id: str) -> int:
+        """Reconcile SQLite open / ``*_EXITING`` positions with the live exchange.
+
+        Run once per wallet on the first supervisor cycle after a restart. For each
+        tracked position with ``filled_qty > 0``:
+
+        * a resting exit order left behind by an interrupted ``*_EXITING`` leg is
+          cancelled (and its record marked ``canceled``) so the exit can be
+          re-issued with a fresh client_order_id instead of stalling on a
+          duplicate-id rejection;
+        * ``filled_qty`` is re-owned from the live position on the exact
+          ``(ticker, side)`` — capped at what the Quartermaster itself opened, so
+          another lane's contracts are never claimed;
+        * zero live contracts -> ``SETTLED``; an interrupted exit with contracts
+          still held -> ``ACTIVE_MANAGED`` so the exit rules run again.
+
+        Fail-safe: if the live positions read fails, nothing is changed and the
+        reconcile is retried on the next cycle. Returns the number of positions
+        whose stored state changed.
+        """
+        from btc_edge.execution.position_ledger import (
+            extract_positions,
+            position_side_and_qty,
+        )
+
+        tracked = [
+            p for p in self.state_store.list_open_positions(wallet_id)
+            if p.state not in (QuartermasterState.SETTLED, QuartermasterState.CANCELED)
+        ]
+        if not tracked:
+            self._reconciled_wallets.add(wallet_id)
+            return 0
+        try:
+            payload = await self.kalshi.get_positions(limit=200)
+        except Exception as exc:  # noqa: BLE001 - retry next cycle, change nothing
+            logger.warning("quartermaster: restart reconcile deferred (%s): %s", wallet_id, exc)
+            return 0
+        live: dict[tuple[str, str], int] = {}
+        for row in extract_positions(payload):
+            side, qty = position_side_and_qty(row)
+            tick = str(row.get("ticker") or "").strip().upper()
+            if side and qty > 0 and tick:
+                live[(tick, side)] = live.get((tick, side), 0) + int(qty)
+
+        exiting = (QuartermasterState.BAILOUT_EXITING, QuartermasterState.PROFIT_EXITING)
+        changed = 0
+        for pos in tracked:
+            before = (pos.state, pos.filled_qty)
+            if pos.state in exiting:
+                await self._cancel_stale_exit(pos)
+            held = live.get((str(pos.ticker).strip().upper(), str(pos.side).strip().lower()), 0)
+            owned = min(int(pos.filled_qty), int(held))
+            if owned <= 0:
+                pos.filled_qty = 0
+                pos.state = QuartermasterState.SETTLED
+            else:
+                pos.filled_qty = owned
+                if pos.state in exiting:
+                    pos.state = QuartermasterState.ACTIVE_MANAGED
+            if (pos.state, pos.filled_qty) != before:
+                changed += 1
+                logger.warning(
+                    "quartermaster: restart reconcile %s %s %s: %s/%d -> %s/%d",
+                    wallet_id, pos.ticker, pos.side, before[0].value, before[1],
+                    pos.state.value, pos.filled_qty,
+                )
+                self.state_store.upsert_position(pos)
+        self._reconciled_wallets.add(wallet_id)
+        return changed
+
+    async def _cancel_stale_exit(self, pos: PositionRecord) -> None:
+        """Cancel a still-resting exit order from an interrupted exit (best effort)."""
+        rec = self.state_store.get_order_by_client_id(self._current_exit_cid(pos))
+        if rec is None or not rec.order_id:
+            return
+        status = str(rec.status or "").lower()
+        try:
+            live = await self.kalshi.get_order(rec.order_id)
+            status = _resp_status(live).lower() or status
+        except Exception as exc:  # noqa: BLE001 - unknown -> attempt the cancel anyway
+            logger.warning("quartermaster: exit order lookup failed (%s): %s", rec.order_id, exc)
+        if status in ("executed", "canceled", "cancelled", "expired", "rejected"):
+            if status != str(rec.status or "").lower():
+                rec.status = status
+                self.state_store.record_order(rec)
+            return
+        try:
+            await self.kalshi.cancel_order(rec.order_id, pos.ticker)
+        except Exception as exc:  # noqa: BLE001 - best effort; next exit uses a new id
+            logger.warning("quartermaster: cancel stale exit failed (%s): %s", rec.order_id, exc)
+        rec.status = "canceled"
+        self.state_store.record_order(rec)
+
+    def _current_exit_cid(self, pos: PositionRecord) -> str:
+        """The most recent exit client_order_id issued for ``pos`` (base if none)."""
+        base = self._client_order_id(pos.wallet_id, pos.signal_id, "exit")
+        cid, i = base, 0
+        while self.state_store.get_order_by_client_id(f"{base}:{i + 1}") is not None:
+            i += 1
+            cid = f"{base}:{i}"
+        return cid
+
+    def _next_exit_cid(self, pos: PositionRecord) -> str:
+        """Exit client_order_id: reuse the current id for an idempotent retry of a
+        leg whose state is unknown, but issue a FRESH id once the previous exit
+        order is terminal (filled/cancelled) — reusing a terminal id is rejected by
+        the exchange as a duplicate and would stall the exit forever."""
+        cur = self._current_exit_cid(pos)
+        rec = self.state_store.get_order_by_client_id(cur)
+        if rec is None:
+            return cur
+        if str(rec.status or "").lower() in (
+            "executed", "canceled", "cancelled", "expired", "rejected"
+        ):
+            base = self._client_order_id(pos.wallet_id, pos.signal_id, "exit")
+            n = 1 if cur == base else int(cur.rsplit(":", 1)[1]) + 1
+            return f"{base}:{n}"
+        return cur
+
     async def _exit_position(
         self, pos: PositionRecord, cfg: WalletQuartermasterConfig,
         bid_cents: int, kind: DecisionKind, exit_state: QuartermasterState, reason: str,
@@ -628,7 +754,7 @@ class Quartermaster:
             except Exception as exc:  # noqa: BLE001 - best-effort cancel
                 logger.warning("quartermaster: cancel entry remainder failed: %s", exc)
 
-        cid = self._client_order_id(pos.wallet_id, pos.signal_id, "exit")
+        cid = self._next_exit_cid(pos)
         qty = pos.filled_qty
         try:
             resp = await self.kalshi.place_order(
