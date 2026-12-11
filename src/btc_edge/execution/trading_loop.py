@@ -286,16 +286,22 @@ def _shark_scale_multiplier() -> float:
 def _recorded_book_quote(window: dict[str, Any] | None) -> dict[str, Any] | None:
     """The executable quote to record for a resolved window.
 
-    Prefers the window's ``last_valid_quote`` snapshot (the final-tick
-    ``book_quote`` is usually None on a decided, one-sided book), but ONLY when
-    the snapshot belongs to this window: its ticker must match the window's
-    stamped ``window_ticker`` and its ``window_ts`` must match the window's, so a
-    skipped/late rollover can never leak a stale quote. Falls back to the
-    final-tick ``book_quote`` (often None -> NULL row, filtered by P1-9).
+    Priority (each only if it belongs to THIS window — its ticker matches the
+    window's stamped ``window_ticker`` and its ``window_ts`` matches, so a
+    skipped/late rollover can never leak a stale quote):
+
+    1. ``decision_quote`` — frozen at the window's first buy decision (the quote
+       the engine could actually have traded at);
+    2. ``mid_window_quote`` — the latest quote with >= 120s left, when no
+       decision ran (not the decided closing book);
+    3. ``last_valid_quote`` — the last real quote seen at all;
+    4. the final-tick ``book_quote`` (usually None -> NULL row, P1-9 filtered).
     """
     w = window or {}
-    snap = w.get("last_valid_quote")
-    if isinstance(snap, dict):
+    for key in ("decision_quote", "mid_window_quote", "last_valid_quote"):
+        snap = w.get(key)
+        if not isinstance(snap, dict):
+            continue
         tick = snap.get("ticker")
         stale = bool(tick) and (
             tick != w.get("window_ticker")
@@ -304,8 +310,8 @@ def _recorded_book_quote(window: dict[str, Any] | None) -> dict[str, Any] | None
         if not stale:
             return snap
         logger.warning(
-            "dropping stale quote snapshot (ticker=%s window_ts=%s) for window %s/%s",
-            tick, snap.get("window_ts"), w.get("window_ticker"), w.get("window_ts"),
+            "dropping stale %s (ticker=%s window_ts=%s) for window %s/%s",
+            key, tick, snap.get("window_ts"), w.get("window_ticker"), w.get("window_ts"),
         )
     return w.get("book_quote")
 
@@ -931,6 +937,8 @@ class TradingLoop:
                 self._settle_window(tf, venue)
                 # The settled window's quote snapshot must never leak into the next.
                 w["last_valid_quote"] = None
+                w["mid_window_quote"] = None
+                w["decision_quote"] = None
                 w["window_ticker"] = None
                 w["window_ts"] = window_ts
                 w["open_price"] = ref
@@ -1992,6 +2000,10 @@ class TradingLoop:
                         "ticker": ticker,
                         "window_ts": _w_ts,
                     }
+                    # Latest quote while the window was still actionable (not the
+                    # decided closing book): the fallback when no decision ran.
+                    if time_remaining >= self.MID_WINDOW_MIN_REMAINING_S:
+                        w["mid_window_quote"] = w["last_valid_quote"]
         if book_quote is not None:
             bid_price = book_quote["yes_bid"]
             ask_price = book_quote["yes_ask"]
@@ -2314,6 +2326,36 @@ class TradingLoop:
             return None
         return (sum(wins) / len(wins)) / (sum(losses) / len(losses))
 
+    #: A quote is "mid-window" (actionable, not a decided closing book) while at
+    #: least this many seconds remain in the window.
+    MID_WINDOW_MIN_REMAINING_S = 120.0
+    #: The decision-time snapshot must come from THIS tick's quote.
+    DECISION_QUOTE_MAX_AGE_S = 5.0
+
+    def _snapshot_decision_quote(self, tf: int, venue: str, d: Any) -> None:
+        """Freeze the executable quote at the window's FIRST buy decision.
+
+        ``btc_15m_window_evaluations`` should record the quote the engine could
+        actually have traded at when it decided, not the decided closing book.
+        Taken from this tick's ``last_valid_quote`` (same ticker / window_ts
+        provenance); never overwritten later in the window.
+        """
+        w = self._windows.get((tf, venue))
+        if not isinstance(w, dict) or w.get("decision_quote"):
+            return
+        lvq = w.get("last_valid_quote")
+        if not isinstance(lvq, dict):
+            return
+        now = time.time()
+        if now - float(lvq.get("ts") or 0.0) > self.DECISION_QUOTE_MAX_AGE_S:
+            return
+        w["decision_quote"] = {
+            **lvq,
+            "decision_ts": now,
+            "decision_side": getattr(d, "side", None),
+            "decision_strategy": getattr(d, "strategy", None),
+        }
+
     async def _route_decisions(self, decisions: list[Any], tf: int, venue: str, label: str) -> None:
         # 🦈 Scorecard: count each BTC 15-minute window evaluation exactly once.
         if tf == 900 and str(venue).lower() == "kalshi":
@@ -2468,6 +2510,8 @@ class TradingLoop:
         regime = str(self.state.regime or "UNKNOWN")
         for d in decisions:
             self.scorecard.record_identified()
+            if d.action == "buy":
+                self._snapshot_decision_quote(tf, venue, d)
             # Venue risk gate: hard price cap + fee-adjusted net EV (BUY entries only).
             # Stops Polymarket buying 85-90c traps and Kalshi churning low-edge noise.
             if d.action == "buy":
@@ -4074,24 +4118,35 @@ class TradingLoop:
         side at the market, which (combined with settlement of the old side) nets
         out to a reversal.
         """
-        direction = "up" if ctx.prob_estimate >= 0.5 else "down"
+        # Two-sided net EV at the EXECUTABLE asks (YES ask / NO ask = 1 - YES bid),
+        # never ``prob >= 0.5``: the "signal direction" is the side with positive
+        # fee-adjusted EV, so a +EV underdog can flip and a -EV favourite cannot.
+        from btc_edge.backtest.fee_models import two_sided_net_ev
+
+        up_ask = ctx.best_ask if ctx.asks else ctx.contract_price
+        down_ask = (1.0 - ctx.best_bid) if ctx.bids else (1.0 - ctx.contract_price)
+        side, net_ev, price, win_prob = two_sided_net_ev(
+            venue, ctx.prob_estimate, up_ask, down_ask
+        )
+        if net_ev <= 0.0:
+            return  # no +EV side: hold the last direction, emit nothing
+        direction = side
         prev = self._last_signal_dir.get(venue)
         self._last_signal_dir[venue] = direction
         if prev is None or prev == direction:
             return
         from btc_edge.strategies.base import StrategyDecision
 
-        price = ctx.contract_price
         decisions.append(StrategyDecision(
             strategy="flip_reversal",
             side=direction,
             action="buy",
-            price=price,
+            price=price,  # the NEW side's own executable ask
             size=5.0,
             order_type="taker",
-            reason=f"signal flipped {prev} -> {direction}",
-            prob_estimate=ctx.prob_estimate,
-            ev_estimate=abs(ctx.prob_estimate - price),
+            reason=f"signal flipped {prev} -> {direction} (net EV {net_ev:+.3f})",
+            prob_estimate=win_prob,  # win prob of THIS side (risk gate contract)
+            ev_estimate=net_ev,
             rule_snapshot={},
         ))
 

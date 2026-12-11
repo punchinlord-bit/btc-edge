@@ -282,8 +282,18 @@ class OpsMonitor:
         return list(self._events)
 
 
-def grade_round(trades: list[dict[str, Any]], up: bool, fee_rate: float = 0.015) -> list[dict[str, Any]]:
-    """Grade one finished round for one venue. ``up`` = settled Up/Yes by that venue's rule."""
+def grade_round(
+    trades: list[dict[str, Any]], up: bool, fee_rate: float | None = None,
+    venue: str = "kalshi",
+) -> list[dict[str, Any]]:
+    """Grade one finished round for one venue. ``up`` = settled Up/Yes by that venue's rule.
+
+    Fees default to the venue's real taker fee (Kalshi quadratic with the per-order
+    cent round-up); ``fee_rate`` keeps the legacy ``rate * c * (1 - c) * q`` model
+    only when a caller passes it explicitly.
+    """
+    from btc_edge.backtest.fee_models import taker_fee
+
     out = []
     for t in trades:
         if t.get("status") == "cancelled":
@@ -291,7 +301,8 @@ def grade_round(trades: list[dict[str, Any]], up: bool, fee_rate: float = 0.015)
         win = (str(t.get("side", "UP")).upper() == "UP") == bool(up)
         q = float(t.get("qty") or 0)
         c = (float(t.get("cents")) if t.get("cents") is not None else 50) / 100.0
-        pnl = (q * (1 - c) if win else -q * c) - fee_rate * c * (1 - c) * q
+        fee = taker_fee(venue, q, c) if fee_rate is None else fee_rate * c * (1 - c) * q
+        pnl = (q * (1 - c) if win else -q * c) - fee
         out.append({"id": t["id"], "result": "WIN" if win else "LOSS", "pnl": pnl})
     return out
 

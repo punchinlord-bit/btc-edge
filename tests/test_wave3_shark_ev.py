@@ -82,3 +82,81 @@ def test_promotion_ev_uses_quadratic_fee_for_kalshi_rows():
     assert entry_fee(k, 0.50) == 0.02
     assert entry_fee(k, 0.95) == 0.01
     assert entry_fee(pm, 0.50) == 0.015
+
+
+# --- Two-sided EV end-to-end: flips, promotion sim, nightly ----------------------
+
+def _ctx(prob_up: float, yes_bid: float, yes_ask: float):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        prob_estimate=prob_up, contract_price=(yes_bid + yes_ask) / 2,
+        bids=[(yes_bid, 10.0)], asks=[(yes_ask, 10.0)], best_bid=yes_bid, best_ask=yes_ask,
+    )
+
+
+def _flip_loop():
+    from types import SimpleNamespace
+
+    return SimpleNamespace(_last_signal_dir={})
+
+
+def test_flip_reversal_uses_two_sided_ev_not_half():
+    from btc_edge.execution.trading_loop import TradingLoop
+
+    loop, decisions = _flip_loop(), []
+    # P(up)=0.60 but YES costs 80c (-EV); NO costs 21c with 40% win (+EV underdog).
+    TradingLoop._flip_reversals(loop, _ctx(0.60, 0.79, 0.80), "kalshi", decisions)
+    assert loop._last_signal_dir["kalshi"] == "down" and decisions == []
+    # Now YES becomes cheap +EV -> a flip to "up" priced at the YES ask.
+    TradingLoop._flip_reversals(loop, _ctx(0.60, 0.44, 0.45), "kalshi", decisions)
+    assert len(decisions) == 1
+    d = decisions[0]
+    assert d.side == "up" and d.price == 0.45
+    assert d.prob_estimate == 0.60 and d.ev_estimate > 0
+
+
+def test_flip_down_is_priced_at_no_ask_with_down_win_prob():
+    from btc_edge.execution.trading_loop import TradingLoop
+
+    loop, decisions = _flip_loop(), []
+    loop._last_signal_dir["kalshi"] = "up"
+    TradingLoop._flip_reversals(loop, _ctx(0.30, 0.50, 0.51), "kalshi", decisions)
+    d = decisions[0]
+    assert d.side == "down"
+    assert abs(d.price - 0.50) < 1e-9           # NO ask = 1 - YES bid
+    assert abs(d.prob_estimate - 0.70) < 1e-9   # win prob of the DOWN side
+
+
+def test_flip_no_positive_ev_side_emits_nothing():
+    from btc_edge.execution.trading_loop import TradingLoop
+
+    loop, decisions = _flip_loop(), []
+    loop._last_signal_dir["kalshi"] = "up"
+    TradingLoop._flip_reversals(loop, _ctx(0.50, 0.50, 0.51), "kalshi", decisions)
+    assert decisions == [] and loop._last_signal_dir["kalshi"] == "up"
+
+
+def test_promotion_simulation_bets_plus_ev_underdog():
+    from btc_edge.ml.promotion_gate import WindowEvaluation, _simulate
+
+    # p_up ~= 0.62 (favourite UP) but UP costs 90c; DOWN at 12c is +EV. DOWN wins.
+    w = WindowEvaluation(
+        window_start_sec=0, strike_price=1.0, close_price=1.0, outcome=0, regime="trend",
+        market_key="kalshi", features={"x1": 0.5},
+        market_ask_up=0.90, market_ask_down=0.12, yes_bid=0.88, no_bid=0.10,
+    )
+    _brier, ev, _wr, _n = _simulate({"bias": 0.0, "x1": 1.0}, [w])
+    assert ev > 0.8  # bought DOWN at 12c and won (old rule bought UP at 90c and lost)
+
+
+def test_fee_sites_use_quadratic_kalshi_fee():
+    from btc_edge.brain.winner_whitelist import net_pnl_for
+    from btc_edge.execution.ops_monitor import grade_round
+    from btc_edge.ml.shadow_brain_store import fee_per_contract, net_pnl_per_contract
+
+    assert fee_per_contract(0.50) == 0.02
+    assert abs(net_pnl_per_contract(True, 0.50) - (1.0 - 0.50 - 0.02)) < 1e-12
+    assert abs(net_pnl_for({"status": "SETTLED", "entry_price": 0.5, "won": True}) - 0.48) < 1e-12
+    out = grade_round([{"id": 1, "side": "UP", "qty": 10, "cents": 50}], up=True)
+    assert abs(out[0]["pnl"] - (10 * 0.5 - 0.18)) < 1e-12  # ceil(17.5c) = 18c

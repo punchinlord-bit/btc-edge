@@ -72,7 +72,13 @@ class BrainStore:
                     entry = float(t.entry_cents or 0) / 100.0
                     payoff = 1.0 if str(t.dir).lower() == str(outcome).lower() else 0.0
                     contracts = float(t.contracts or 0)
-                    pnl = (payoff - entry) * contracts - 0.015 * entry * contracts
+                    from btc_edge.backtest.fee_models import taker_fee
+
+                    # Venue taker fee (Kalshi quadratic w/ cent round-up), not a
+                    # flat 1.5% of notional.
+                    pnl = (payoff - entry) * contracts - taker_fee(
+                        str(t.venue or "kalshi"), contracts, entry
+                    )
                     t.status = "settled"
                     t.settled_pnl_usd = pnl
                     t.won = 1 if pnl > 0 else 0

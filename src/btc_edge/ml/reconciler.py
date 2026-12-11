@@ -22,7 +22,9 @@ from typing import Any, Callable
 
 DEFAULT_BRAIN_DB = Path("data/btc_15m_brain.db")
 
-DEFAULT_FEE_RATE = 0.015  # conservative taker fee when maker status is unknown
+#: Legacy flat fee rate (fraction of notional). Only used when a caller passes
+#: ``fee_rate`` explicitly; the default is the venue's real taker fee.
+DEFAULT_FEE_RATE = 0.015
 
 # venue -> Kalshi 15m series ticker prefix.
 _SERIES = {
@@ -69,7 +71,7 @@ async def reconcile_orphaned_async(
     db_path: Path | str = DEFAULT_BRAIN_DB,
     *,
     client: Any = None,
-    fee_rate: float = DEFAULT_FEE_RATE,
+    fee_rate: float | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Reconcile orphaned fills against Kalshi's official market result.
@@ -116,7 +118,13 @@ async def reconcile_orphaned_async(
             continue
         entry = float(r["entry_cents"] or 0) / 100.0
         contracts = float(r["contracts"] or 0)
-        pnl = (_payoff(r["dir"], result) - entry) * contracts - fee_rate * entry * contracts
+        if fee_rate is None:
+            from btc_edge.backtest.fee_models import taker_fee
+
+            fee = taker_fee(str(r["venue"] or "kalshi"), contracts, entry)
+        else:
+            fee = fee_rate * entry * contracts
+        pnl = (_payoff(r["dir"], result) - entry) * contracts - fee
         won = 1 if pnl > 0 else 0
         summary["settled"] += 1
         summary["wins"] += won

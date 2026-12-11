@@ -153,11 +153,15 @@ def test_strategy_health_insufficient_windows_is_healthy(tmp_path):
 
 # --- Bonus: fee model + cross-venue signal ------------------------------------
 def test_taker_fee_kalshi_parabolic_capped():
-    assert estimate_taker_fee("kalshi", 0.5) == pytest.approx(0.0175, abs=1e-4)
-    # At the tails the parabolic fee is tiny (not the 2c cap).
+    # Shared Kalshi quadratic fee with the per-order cent round-up (one contract):
+    # 0.07 * 0.5 * 0.5 = 1.75c -> 2c.
+    assert estimate_taker_fee("kalshi", 0.5) == pytest.approx(0.02, abs=1e-9)
+    # At the tails the parabolic fee is tiny (a single cent after round-up).
+    assert estimate_taker_fee("kalshi", 0.01) == pytest.approx(0.01, abs=1e-9)
     assert estimate_taker_fee("kalshi", 0.01) < estimate_taker_fee("kalshi", 0.5)
-    # Cap binds near the midpoint: 0.07 * 0.5 * 0.5 = 0.0175 < 0.02, so never 0.02.
+    # Never above 2c on one contract; the alt engines share the same curve.
     assert estimate_taker_fee("kalshi", 0.5) <= 0.02
+    assert estimate_taker_fee("kalshi_eth", 0.5) == estimate_taker_fee("kalshi", 0.5)
 
 
 def test_taker_fee_polymarket_flat_buffer():

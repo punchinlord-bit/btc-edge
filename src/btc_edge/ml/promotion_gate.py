@@ -192,7 +192,11 @@ def _simulate(
         p_up = predict_prob(config, w.features)
         brier_sum += (p_up - w.outcome) ** 2
 
-        if p_up >= 0.5:
+        # Two-sided net EV (never ``p_up >= 0.5``): bet the side whose expected
+        # fee-adjusted edge is larger, so +EV underdogs are simulated as such.
+        ev_up = p_up - w.market_ask_up - entry_fee(w, w.market_ask_up)
+        ev_down = (1.0 - p_up) - w.market_ask_down - entry_fee(w, w.market_ask_down)
+        if ev_up >= ev_down:
             profit = (w.outcome - w.market_ask_up) - entry_fee(w, w.market_ask_up)
         else:
             profit = ((1.0 - w.outcome) - w.market_ask_down) - entry_fee(w, w.market_ask_down)

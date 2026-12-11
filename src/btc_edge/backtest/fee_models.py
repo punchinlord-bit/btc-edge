@@ -43,6 +43,34 @@ def kalshi_taker_fee_per_contract(price: float, contracts: int = 1) -> float:
     return kalshi_taker_fee(c, float(price)) / c
 
 
+def taker_fee_per_contract(venue: str, price: float) -> float:
+    """Per-contract taker fee for ``venue``: Kalshi quadratic (cent round-up on a
+    1-contract ticket), Polymarket ``0.07 * p * (1 - p)``."""
+    if is_kalshi_venue(venue):
+        return kalshi_taker_fee_per_contract(price)
+    return polymarket_taker_fee(1.0, float(price))
+
+
+def two_sided_net_ev(
+    venue: str, prob_up: float, up_ask: float, down_ask: float
+) -> tuple[str, float, float, float]:
+    """Pick the side with the better fee-adjusted net EV (never ``prob >= 0.5``).
+
+    Returns ``(side, net_ev, entry_price, win_prob)`` for the better of
+    ``up`` (YES at ``up_ask``) and ``down`` (NO at ``down_ask``). A +EV underdog
+    beats a -EV favourite.
+    """
+    p = float(prob_up)
+    cands = []
+    for side, win, ask in (("up", p, float(up_ask)), ("down", 1.0 - p, float(down_ask))):
+        if 0.0 < ask < 1.0:
+            cands.append((win - ask - taker_fee_per_contract(venue, ask), side, ask, win))
+    if not cands:
+        return "up", float("-inf"), float(up_ask), p
+    ev, side, ask, win = max(cands)
+    return side, ev, ask, win
+
+
 def is_kalshi_venue(venue: str) -> bool:
     """``kalshi`` plus the ``kalshi_eth`` / ``kalshi_sol`` / ``kalshi_gld`` engines."""
     return str(venue or "").strip().lower().startswith("kalshi")

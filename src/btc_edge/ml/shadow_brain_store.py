@@ -17,7 +17,9 @@ from typing import Any
 
 DEFAULT_SHADOW_DB = "data/btc_15m_brain.db"
 #: Per-contract slippage buffer charged on top of the taker fee curve.
-SLIPPAGE_BUFFER = 0.015
+#: 0 since Wave 3: the shadow entry IS the executable ask (the spread is already
+#: paid), so an extra flat 1.5c double-counted execution cost on every contract.
+SLIPPAGE_BUFFER = 0.0
 #: Minimum decision-time net edge for a "candidate" (near-miss) signal: 1.5c.
 CANDIDATE_MIN_EDGE = 0.015
 #: Tradable band — only entries inside [0.10, 0.72] count as "tradable".
@@ -51,9 +53,11 @@ _SCHEMA = (
 
 
 def fee_per_contract(entry_price: float) -> float:
-    """Kalshi/Polymarket taker fee curve: ``0.07 * p * (1 - p)`` (floored at 1c)."""
+    """Kalshi quadratic taker fee per contract (``ceil(0.07*p*(1-p)*100)/100``)."""
+    from btc_edge.backtest.fee_models import kalshi_taker_fee_per_contract
+
     p = min(0.99, max(0.01, float(entry_price)))
-    return max(0.01, 0.07 * p * (1.0 - p))
+    return kalshi_taker_fee_per_contract(p)
 
 
 def net_pnl_per_contract(won: bool, entry_price: float) -> float:

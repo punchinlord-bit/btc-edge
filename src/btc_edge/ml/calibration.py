@@ -280,7 +280,7 @@ MAX_SPREAD_DEFAULT = 0.04
 
 # Venue fee model defaults.
 KALSHI_FEE_COEFF = 0.07      # taker fee = 0.07 * p * (1 - p)
-KALSHI_FEE_CAP = 0.02        # ... capped at 2c per contract
+KALSHI_FEE_CAP = 0.02        # max of the quadratic fee on one contract (kept for imports)
 POLYMARKET_TAKER_BUFFER = 0.01  # Polymarket taker/slippage buffer (default)
 
 
@@ -310,14 +310,17 @@ class EdgeDecision:
 def estimate_taker_fee(venue: str, price: float) -> float:
     """Taker fee (in price units) for entering a contract at ``price``.
 
-    * ``kalshi``: parabolic ``min(0.07 * p * (1 - p), 0.02)``.
+    * Kalshi venues (incl. ``kalshi_eth``/``kalshi_sol``/``kalshi_gld``): the shared
+      quadratic taker fee ``ceil(0.07 * p * (1 - p) * 100) / 100`` per contract.
     * ``polymarket``: configured taker/slippage buffer (default ``0.01``).
     * anything else: ``0.0`` (fail-open — no fee assumption).
     """
     venue_l = (venue or "").strip().lower()
     p = clamp_prob(price)
-    if venue_l == "kalshi":
-        return min(KALSHI_FEE_COEFF * p * (1.0 - p), KALSHI_FEE_CAP)
+    from btc_edge.backtest.fee_models import is_kalshi_venue, kalshi_taker_fee_per_contract
+
+    if is_kalshi_venue(venue_l):
+        return kalshi_taker_fee_per_contract(p)
     if venue_l == "polymarket":
         return POLYMARKET_TAKER_BUFFER
     return 0.0

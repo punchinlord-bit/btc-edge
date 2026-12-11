@@ -161,14 +161,17 @@ def _score(
         if not has_executable_quote(w):
             continue
 
-        if p_up >= 0.5:
-            fee = entry_fee(w, w.market_ask_up)
-            edge = p_up - w.market_ask_up - fee
-            profit = w.outcome - w.market_ask_up - fee
+        # Two-sided: take the side with the larger fee-adjusted edge.
+        fee_up = entry_fee(w, w.market_ask_up)
+        fee_dn = entry_fee(w, w.market_ask_down)
+        edge_up = p_up - w.market_ask_up - fee_up
+        edge_dn = (1.0 - p_up) - w.market_ask_down - fee_dn
+        if edge_up >= edge_dn:
+            edge = edge_up
+            profit = w.outcome - w.market_ask_up - fee_up
         else:
-            fee = entry_fee(w, w.market_ask_down)
-            edge = (1.0 - p_up) - w.market_ask_down - fee
-            profit = (1.0 - w.outcome) - w.market_ask_down - fee
+            edge = edge_dn
+            profit = (1.0 - w.outcome) - w.market_ask_down - fee_dn
         if edge < min_edge:
             continue
 

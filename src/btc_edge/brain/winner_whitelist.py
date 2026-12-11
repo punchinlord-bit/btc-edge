@@ -126,9 +126,10 @@ def net_pnl_for(trade: dict[str, Any]) -> float | None:
 
         return float(net_pnl_per_contract(won, entry))
     except Exception:
+        from btc_edge.backtest.fee_models import kalshi_taker_fee_per_contract
+
         payout = 1.0 if won else 0.0
-        fee = max(0.01, 0.07 * entry * (1.0 - entry))
-        return payout - entry - fee - 0.015
+        return payout - entry - kalshi_taker_fee_per_contract(entry)
 
 
 @dataclass

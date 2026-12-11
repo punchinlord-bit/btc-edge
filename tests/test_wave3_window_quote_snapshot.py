@@ -82,3 +82,60 @@ def test_record_and_gate_writes_snapshot_quote_and_quadratic_fee():
     assert (r.market_ask_up, r.market_ask_down, r.yes_bid, r.no_bid) == (0.41, 0.60, 0.40, 0.59)
     assert r.spread_cents == 1.0
     assert r.fee_rate == 0.02  # ceil(0.07 * 0.41 * 0.59 * 100) / 100
+
+
+# --- Decision-time / mid-window snapshots (priority) -----------------------------
+
+def _q(ask: float, **kw) -> dict:
+    return {"yes_bid": ask - 0.01, "yes_ask": ask, "no_bid": 1 - ask, "no_ask": 1 - ask + 0.01,
+            "spread_cents": 1.0, "ticker": TICKER, "window_ts": WTS, **kw}
+
+
+def test_decision_quote_beats_mid_window_and_closing():
+    w = {"window_ts": WTS, "window_ticker": TICKER, "book_quote": None,
+         "decision_quote": _q(0.45), "mid_window_quote": _q(0.30), "last_valid_quote": _q(0.03)}
+    assert _recorded_book_quote(w)["yes_ask"] == 0.45
+
+
+def test_mid_window_quote_used_when_no_decision_ran():
+    w = {"window_ts": WTS, "window_ticker": TICKER, "book_quote": None,
+         "decision_quote": None, "mid_window_quote": _q(0.30), "last_valid_quote": _q(0.03)}
+    assert _recorded_book_quote(w)["yes_ask"] == 0.30
+
+
+def test_stale_decision_quote_falls_through_to_valid_mid_window():
+    w = {"window_ts": WTS, "window_ticker": TICKER, "book_quote": None,
+         "decision_quote": _q(0.45, window_ts=WTS - 900), "mid_window_quote": _q(0.30)}
+    assert _recorded_book_quote(w)["yes_ask"] == 0.30
+
+
+def test_snapshot_decision_quote_freezes_first_decision_only():
+    import time as _t
+    from types import SimpleNamespace
+
+    from btc_edge.execution.trading_loop import TradingLoop
+
+    w = {"window_ts": WTS, "window_ticker": TICKER, "last_valid_quote": _q(0.45, ts=_t.time())}
+    loop = SimpleNamespace(
+        _windows={(900, "kalshi"): w},
+        DECISION_QUOTE_MAX_AGE_S=TradingLoop.DECISION_QUOTE_MAX_AGE_S,
+    )
+    d = SimpleNamespace(side="down", strategy="shark_core")
+    TradingLoop._snapshot_decision_quote(loop, 900, "kalshi", d)
+    assert w["decision_quote"]["yes_ask"] == 0.45
+    assert w["decision_quote"]["decision_side"] == "down"
+    # A later decision in the same window never overwrites it.
+    w["last_valid_quote"] = _q(0.05, ts=_t.time())
+    TradingLoop._snapshot_decision_quote(loop, 900, "kalshi", d)
+    assert w["decision_quote"]["yes_ask"] == 0.45
+
+
+def test_snapshot_decision_quote_rejects_old_quote():
+    from types import SimpleNamespace
+
+    from btc_edge.execution.trading_loop import TradingLoop
+
+    w = {"window_ts": WTS, "window_ticker": TICKER, "last_valid_quote": _q(0.45, ts=1.0)}
+    loop = SimpleNamespace(_windows={(900, "kalshi"): w}, DECISION_QUOTE_MAX_AGE_S=5.0)
+    TradingLoop._snapshot_decision_quote(loop, 900, "kalshi", SimpleNamespace(side="up", strategy="x"))
+    assert w.get("decision_quote") is None
