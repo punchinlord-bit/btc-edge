@@ -2346,6 +2346,7 @@ class KalshiClient:
                 {"order": {"order_id": None, "status": "unfilled"}},
                 "", 0, remaining=int(count),
                 status="unfilled",
+                reason=f"cutoff guard: {remain:.0f}s to close (< {cutoff_sec:.0f}s)",
             )
 
         remaining = int(count)
@@ -2392,6 +2393,12 @@ class KalshiClient:
             await asyncio.sleep(base_delay_s + (jitter_ms / 1000.0))
 
         avg_price = round(price_sum / filled_total, 4) if filled_total > 0 else None
+        reason = ""
+        if filled_total <= 0:
+            reason = (
+                f"no fill after {max_attempts} IOC attempts "
+                f"(ceiling {int(max_dynamic_cents)}c)"
+            )
         return self._verified_fill(
             {"order": {"order_id": last_order_id or "", "status": "executed"}},
             last_order_id or "",
@@ -2405,6 +2412,7 @@ class KalshiClient:
                 if filled_total > 0
                 else "unfilled"
             ),
+            reason=reason,
         )
 
     @staticmethod
@@ -2507,6 +2515,7 @@ class KalshiClient:
         remaining: int = 0,
         avg_price: float | None = None,
         status: str | None = None,
+        reason: str = "",
     ) -> dict[str, Any]:
         """Normalize a verified fill so callers read the EXACT traded quantity."""
         order = (resp.get("order") if isinstance(resp, dict) else resp) or {}
@@ -2526,6 +2535,7 @@ class KalshiClient:
             "filled_count": int(filled),
             "remaining_count": max(0, int(remaining)),
             "avg_price": avg_price,
+            "reason": reason,
         }
 
     async def _poll_fill(self, order_id: str, timeout: float, interval: float) -> int:

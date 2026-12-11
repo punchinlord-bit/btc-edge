@@ -33,7 +33,7 @@ def test_whale_slippage_cents_hourly_vs_15m():
     hourly = KingsSignal(ticker="KXBTCD-26NOV3011-T58899.99", side="yes", max_entry_price=0.50)
     m15 = KingsSignal(ticker="KXBTC15M-TEST", side="yes", max_entry_price=0.50)
     assert whale_slippage_cents(hourly) == WHALE_HOURLY_SLIPPAGE_CENTS == 15
-    assert whale_slippage_cents(m15) == WHALE_SLIPPAGE_CENTS == 6
+    assert whale_slippage_cents(m15) == WHALE_SLIPPAGE_CENTS == 15
 
 
 def test_hourly_whale_plan_uses_wider_ceiling():
@@ -45,12 +45,14 @@ def test_hourly_whale_plan_uses_wider_ceiling():
     assert plan["hard_max_price_cents"] == 65, plan
 
 
-def test_15m_whale_keeps_6c_ceiling():
-    # 15m: cap 0.50 + 6c = 0.56 ceiling. A 0.60 ask still exceeds it -> skipped.
+def test_15m_whale_uses_15c_ceiling():
+    # 15m: cap 0.50 + 15c = 0.65 ceiling (bumped from 6c so 15m calls fill like
+    # the hourly lane instead of going "no liquidity within 6 cents" unfilled).
+    # A 0.60 ask is now inside the ceiling -> planned.
     m15 = KingsSignal(ticker="KXBTC15M-TEST", side="yes", max_entry_price=0.50)
     plan = asyncio.run(KalshiExecutor(client=_Client(0.60, 0.59, 10000))._plan_order(m15))
-    assert plan["status"] == "skipped"
-    assert "slippage" in plan["error"]
+    assert plan["status"] == "planned", plan
+    assert plan["hard_max_price_cents"] == 65, plan
 
 
 def test_admin_submit_passes_full_chase_not_default_6():
@@ -83,13 +85,13 @@ def test_admin_fires_taker_first_not_maker_rest():
 
 
 def test_whale_slippage_cents_fails_closed_on_none_and_unknown():
-    # None signal / unknown ticker must fall back to the 6c allowance, never raise.
-    assert whale_slippage_cents(None, None) == WHALE_SLIPPAGE_CENTS == 6
+    # None signal / unknown ticker must fall back to the 15c allowance, never raise.
+    assert whale_slippage_cents(None, None) == WHALE_SLIPPAGE_CENTS == 15
     unknown = KingsSignal(ticker="GARBAGE-TICKER", side="yes", max_entry_price=0.50)
-    assert whale_slippage_cents(unknown, "GARBAGE-TICKER") == 6
-    # An empty/None ticker on an otherwise-normal signal also fails closed to 6c.
+    assert whale_slippage_cents(unknown, "GARBAGE-TICKER") == 15
+    # An empty/None ticker on an otherwise-normal signal also fails closed to 15c.
     no_ticker = KingsSignal(ticker="", side="yes", max_entry_price=0.50)
-    assert whale_slippage_cents(no_ticker, None) == 6
+    assert whale_slippage_cents(no_ticker, None) == 15
 
 
 def test_whale_slippage_cents_recognizes_hourly_variants():

@@ -18,13 +18,14 @@ logger = logging.getLogger(__name__)
 
 KALSHI_BASE_URL = "https://external-api.kalshi.com/trade-api/v2"
 
-#: Slippage allowance above the whale's stated entry cap, in DOLLARS. The 15m
-#: KXBTC15M lane keeps the original 6c; the HOURLY (KXBTCD) lane gets a wider
-#: allowance because its book moves more than 6c during the 25s maker TTL,
-#: producing "no liquidity within 6 cents slippage cap" and skipping every
-#: wallet. The hard ceiling (whale.max_contract_price) still caps the absolute
-#: price, so this only widens the chase room up to it.
-WHALE_SLIPPAGE_CENTS = 6
+#: Slippage allowance above the whale's stated entry cap, in cents. The 15m
+#: KXBTC15M book moves fast near close (its IOC reentry has no 25s maker TTL to
+#: wait it out), so it now matches the HOURLY lane's 15c — a 6c cap produced
+#: "no liquidity within 6 cents slippage cap" and left 15m whale calls unfilled
+#: while the 15c hourly lane filled the SAME call. The hard ceiling
+#: (whale.max_contract_price) still caps the absolute price, so this only widens
+#: the chase room up to it.
+WHALE_SLIPPAGE_CENTS = 15
 WHALE_HOURLY_SLIPPAGE_CENTS = 15
 
 

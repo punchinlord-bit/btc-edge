@@ -1500,6 +1500,9 @@ class DualKalshiExecutor:
             # misleading "placed" that reads as "acknowledged but no wager entered".
             status = str(order.get("status") or "").lower() if isinstance(resp, dict) else ""
             plan["status"] = status or "unfilled"
+            reason = resp.get("reason") if isinstance(resp, dict) else ""
+            if reason:
+                plan["error"] = reason
         # Realized slippage audit (fill_price - reference_price) for the primary
         # wallet so post-fix fills can be measured against the reference ask.
         if filled > 0 and isinstance(resp, dict):
