@@ -90,9 +90,71 @@ def test_live_path_reachable_only_when_live_and_not_paper(tmp_path):
 
     cfg = WhaleSharkConfig(lane_status=LaneStatus.LIVE, paper_mode=False)
     ledger = WhaleSharkLedger(path=tmp_path / "ws_ledger.db")
-    adapter = WhaleSharkExecutionAdapter(cfg, ledger=ledger, kalshi_client=_OkClient())
+    adapter = WhaleSharkExecutionAdapter(
+        cfg, ledger=ledger, kalshi_client=_OkClient(), lease_path=tmp_path / "locks.db"
+    )
     res = asyncio.run(adapter.submit(_order()))
     assert res["is_paper"] is False
     assert res["mode"] == "live"
     assert calls.get("lane") == "whale_shark"
     assert adapter.ledger.live_stats()["n"] == 1
+
+
+# --- Shared cross-lane directional lease on the LIVE submit path ------------------
+
+class _CountingClient:
+    def __init__(self, filled: int = 3) -> None:
+        self.calls = 0
+        self.filled = filled
+
+    async def place_order(self, **kwargs):  # noqa: ANN003
+        self.calls += 1
+        return {"order": {"order_id": f"o-{self.calls}", "status": "executed",
+                          "fill_count_fp": f"{self.filled}.00"}}
+
+
+def _live_adapter(tmp_path, client):
+    cfg = WhaleSharkConfig(lane_status=LaneStatus.LIVE, paper_mode=False)
+    ledger = WhaleSharkLedger(path=tmp_path / "ws_ledger.db")
+    return WhaleSharkExecutionAdapter(
+        cfg, ledger=ledger, kalshi_client=client, lease_path=tmp_path / "locks.db"
+    )
+
+
+def test_live_submit_blocked_by_opposite_side_lease_of_other_lane(tmp_path):
+    from btc_edge.execution.exposure_lock import LANE_KINGS, acquire_directional_lease
+
+    owner, _ = acquire_directional_lease(
+        "ADMIN", "KXBTC15M-TEST", "no", LANE_KINGS, path=tmp_path / "locks.db"
+    )
+    assert owner
+    client = _CountingClient()
+    res = asyncio.run(_live_adapter(tmp_path, client).submit(_order()))  # side=yes
+    assert res["status"] == "skipped"
+    assert res["skip_reason"].startswith("SKIP:")
+    assert client.calls == 0
+
+
+def test_live_fill_holds_lease_and_records_fp_fill(tmp_path):
+    from btc_edge.execution.exposure_lock import directional_leases
+
+    client = _CountingClient(filled=3)
+    res = asyncio.run(_live_adapter(tmp_path, client).submit(_order()))
+    assert res["mode"] == "live" and res["filled_contracts"] == 3
+    rows = directional_leases("ADMIN", "KXBTC15M-TEST", path=tmp_path / "locks.db")
+    assert len(rows) == 1 and rows[0]["owner_lane"] == "whale_shark"
+
+
+def test_paper_submit_never_touches_lease_store(tmp_path):
+    from btc_edge.execution.exposure_lock import LANE_KINGS, acquire_directional_lease
+
+    acquire_directional_lease(
+        "ADMIN", "KXBTC15M-TEST", "no", LANE_KINGS, path=tmp_path / "locks.db"
+    )
+    cfg = WhaleSharkConfig(lane_status=LaneStatus.LIVE, paper_mode=True)
+    adapter = WhaleSharkExecutionAdapter(
+        cfg, ledger=WhaleSharkLedger(path=tmp_path / "l.db"),
+        kalshi_client=_ExplodingKalshiClient(), lease_path=tmp_path / "locks.db",
+    )
+    res = asyncio.run(adapter.submit(_order()))
+    assert res["is_paper"] is True  # paper path: no lease check, no live call

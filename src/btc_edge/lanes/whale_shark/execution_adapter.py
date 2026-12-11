@@ -60,8 +60,14 @@ class WhaleSharkExecutionAdapter:
         *,
         ledger: WhaleSharkLedger | None = None,
         kalshi_client: Any | None = None,
+        wallet_id: str = "ADMIN",
+        lease_path: Any = None,
     ) -> None:
         self.config = config
+        # Wallet the bound kalshi_client trades: keys the SHARED cross-lane
+        # directional lease (Shark / Kings / Kraken / Whale Shark on one wallet).
+        self.wallet_id = wallet_id
+        self._lease_path = lease_path
         self.ledger = ledger or WhaleSharkLedger()
         # May be None while paper_mode=True — live submit fails closed if so.
         self.kalshi_client = kalshi_client
@@ -126,20 +132,58 @@ class WhaleSharkExecutionAdapter:
             raise LiveExecutionBlocked(
                 "Whale Shark live submit blocked: no kalshi_client bound"
             )
-        resp = await self.kalshi_client.place_order(
-            ticker=order.ticker,
-            side=order.side,
-            action="buy",
-            count=int(order.contracts),
-            price=order.limit_price_cents / 100.0,
-            order_type="limit",
-            post_only=order.post_only,
-            client_order_id=order.client_order_id or None,
-            lane="whale_shark",
+        # Shared cross-lane DIRECTIONAL lease (LIVE path only — the paper path
+        # never reaches here, so paper fills can't block or be blocked by live
+        # wallets). Whale Shark may never take the opposite side of another lane's
+        # live leg on this wallet, nor stack on another lane's same-side leg.
+        from btc_edge.execution.exposure_lock import (
+            LANE_WHALE_SHARK,
+            acquire_directional_lease,
+            release_directional_lease_if_unfilled,
+        )
+
+        owner, skip_reason = acquire_directional_lease(
+            self.wallet_id, order.ticker, order.side, LANE_WHALE_SHARK,
+            path=self._lease_path,
+        )
+        if owner is None:
+            logger.info(
+                "%s LIVE submit skipped: %s (%s %s)",
+                log_prefix(self.config.lane_status, self.config.paper_mode),
+                skip_reason, order.ticker, order.side,
+            )
+            return {
+                "mode": "live", "is_paper": False, "status": "skipped",
+                "skip_reason": skip_reason, "filled_contracts": 0,
+                "order_id": "", "ledger_id": -1,
+            }
+        try:
+            resp = await self.kalshi_client.place_order(
+                ticker=order.ticker,
+                side=order.side,
+                action="buy",
+                count=int(order.contracts),
+                price=order.limit_price_cents / 100.0,
+                order_type="limit",
+                post_only=order.post_only,
+                client_order_id=order.client_order_id or None,
+                lane="whale_shark",
+            )
+        except Exception as exc:
+            # Only an explicit 4xx rejection proves nothing was placed.
+            release_directional_lease_if_unfilled(
+                self.wallet_id, order.ticker, owner, exc=exc, path=self._lease_path
+            )
+            raise
+        # Held after any fill / resting order; dropped only on a CONFIRMED zero fill.
+        release_directional_lease_if_unfilled(
+            self.wallet_id, order.ticker, owner, resp=resp, path=self._lease_path
         )
         acked = (resp.get("order") or resp) if isinstance(resp, dict) else {}
         order_id = str(acked.get("order_id") or "")
-        filled = int(acked.get("filled_count") or acked.get("filled_contracts") or 0)
+        from btc_edge.connectors.kalshi_client import _order_count
+
+        filled = _order_count(acked) or int(acked.get("filled_contracts") or 0)
         fill_id = -1
         if filled > 0:
             fill_id = self.ledger.record_fill(
