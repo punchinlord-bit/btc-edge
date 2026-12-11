@@ -45,10 +45,50 @@ def _hard_test_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     # --- Redirect known production DB defaults to tmp_path. -------------------
     _redirect_db_defaults(monkeypatch, tmp_path)
 
+    # --- HARD GUARD: no writable SQLite connection reaches the repo's data/ dir.
+    # A leaked test lease / ledger row is acted on by the LIVE engine.
+    _guard_production_sqlite(monkeypatch, tmp_path)
+
     # --- Reset process-wide singletons so they rebuild against tmp_path. ------
     _reset_singletons()
 
     yield
+
+
+_PROD_DATA_DIR = (Path(__file__).resolve().parents[1] / "data").resolve()
+
+
+def _guard_production_sqlite(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Route any WRITABLE SQLite open of the repo's ``data/`` dir into tmp_path.
+
+    Many stores bake ``"data/<name>.db"`` into a default argument at import time,
+    which no attribute monkeypatch can reach. Redirecting at ``sqlite3.connect``
+    is the one choke point that guarantees a test can never write a row the
+    live engine will act on. Read-only URIs (``mode=ro``) pass through.
+    """
+    import sqlite3
+
+    real_connect = sqlite3.connect
+    sandbox = tmp_path / "_prod_sqlite_redirect"
+
+    def _guarded(database, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003
+        if isinstance(database, (str, Path)):
+            raw = str(database)
+            read_only = bool(kwargs.get("uri")) and "mode=ro" in raw
+            path_part = raw[5:].split("?", 1)[0] if raw.startswith("file:") else raw
+            if path_part and path_part != ":memory:" and not read_only:
+                resolved = Path(path_part).resolve()
+                if resolved == _PROD_DATA_DIR or _PROD_DATA_DIR in resolved.parents:
+                    target = sandbox / resolved.relative_to(_PROD_DATA_DIR)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if raw.startswith("file:"):
+                        query = raw.split("?", 1)[1] if "?" in raw else ""
+                        database = f"file:{target.as_posix()}" + (f"?{query}" if query else "")
+                    else:
+                        database = str(target)
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", _guarded)
 
 
 def _redirect_db_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
