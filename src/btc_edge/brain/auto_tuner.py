@@ -275,6 +275,19 @@ def _connect(name: str) -> sqlite3.Connection | None:
         return None
 
 
+#: Non-entry ``kings_signals`` outcomes that must never feed whale statistics.
+KINGS_NON_ENTRY_OUTCOMES: tuple[str, ...] = ("claimed", "unparseable", "exit", "shadow")
+
+KINGS_ENTRY_SIGNALS_SQL = (
+    "select ts, asset, contract_type, side, max_entry_price, outcome, filled "
+    "from kings_signals "
+    "where lower(trim(coalesce(side, ''))) in ('yes', 'no', 'up', 'down') "
+    "and lower(coalesce(outcome, '')) not in ("
+    + ", ".join(f"'{o}'" for o in KINGS_NON_ENTRY_OUTCOMES)
+    + ") and lower(coalesce(error, '')) <> 'unparseable'"
+)
+
+
 def _rows(name: str, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
     """Run one read-only query, returning plain dicts (``[]`` on any failure)."""
     con = _connect(name)
@@ -572,15 +585,20 @@ def collect_telemetry() -> Telemetry:
             window = int(math.floor(_as_float(row.get("window_start_ts")) / 900.0) * 900)
             brain_by_window[window] = (truth, prob_up)
 
+    # ONLY valid directional ENTRY calls. Bridge ``claimed`` placeholders,
+    # ``unparseable`` chat, ``exit`` instructions and ``shadow`` watch-only rows
+    # are not whale directions. ``error='unparseable'`` also excludes the legacy
+    # rows written before the fix as ``outcome='skipped'`` with a defaulted
+    # ``side='yes'`` (history is never rewritten, so it is filtered here).
     signals = _rows(
         "kings_picks_audit.db",
-        "select ts, asset, contract_type, side, max_entry_price, outcome, filled "
-        "from kings_signals",
+        KINGS_ENTRY_SIGNALS_SQL,
     )
     sources["whale_kings_signals"] = len(signals)
     confluence_matched = 0
     for row in signals:
         side = str(row.get("side") or "").strip().lower()
+        side = {"up": "yes", "down": "no"}.get(side, side)
         ts = _as_float(row.get("ts"), 0.0)
         if side not in ("yes", "no") or ts <= 0:
             continue

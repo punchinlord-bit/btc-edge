@@ -45,8 +45,32 @@ _TIER_MAP: dict[str, str] = {
 _CONVICTION_LABEL_RE = re.compile(
     r"conviction\s*[:=]?\s*(bronze|silver|gold|platinum)\b", re.IGNORECASE
 )
-# Bare tier word fallback for the emoji/markdown forms (``🥇 Gold`` / ``💎 Platinum``).
-_BARE_TIER_RE = re.compile(r"\b(bronze|silver|gold|platinum)\b", re.IGNORECASE)
+# NO bare-word fallback. A bare tier word is NOT conviction framing: asset lists
+# ("ETH/GOLD/SOL/BTC"), "Trading gold 15m" and chat ("he plays SOL/GOLD good",
+# audit row 4746) all contain the word GOLD. Only these explicit framings count:
+#
+# * ``**Gold** conviction`` — the tier word immediately followed by "conviction".
+_TIER_THEN_LABEL_RE = re.compile(
+    r"\b(bronze|silver|gold|platinum)\s+conviction\b", re.IGNORECASE
+)
+# * A tier-badge emoji IMMEDIATELY before the tier (``🥇 Gold`` / ``💎 Platinum``).
+#   Optional variation selector (U+FE0F) / ZWJ sequences are tolerated.
+_TIER_BADGE_EMOJI = "🥉🥈🥇💎🪙⚔💰🏆👑🏴"
+_EMOJI_TIER_RE = re.compile(
+    r"[" + _TIER_BADGE_EMOJI + r"][️‍☠]*\s*(bronze|silver|gold|platinum)\b",
+    re.IGNORECASE,
+)
+# * Our OWN pirate badge phrases (round-trip of :data:`CONVICTION_BADGE` text).
+_BADGE_PHRASE_RE = re.compile(
+    r"\b(copper skirmish|silver cutlass|captain's gold|black pearl plunder)\b",
+    re.IGNORECASE,
+)
+_BADGE_PHRASE_MAP: dict[str, str] = {
+    "copper skirmish": CONVICTION_BRONZE,
+    "silver cutlass": CONVICTION_SILVER,
+    "captain's gold": CONVICTION_GOLD,
+    "black pearl plunder": CONVICTION_PLATINUM,
+}
 
 # Pirate-talk notification mapping: tier -> (badge, wager-importance line).
 CONVICTION_BADGE: dict[str, tuple[str, str]] = {
@@ -87,9 +111,12 @@ SKIP_BRONZE_DEFAULT = False
 def parse_conviction(text_or_payload) -> Optional[str]:
     """Return the canonical tier (``BRONZE``/``SILVER``/``GOLD``/``PLATINUM``) or ``None``.
 
-    Case-insensitive and tolerant of ``Conviction: BRONZE``, ``Conviction: **Gold**``,
-    ``💎 Platinum``, ``🥇 Gold`` and bare inline ``Silver``. Returns ``None`` for
-    missing / malformed labels (or a dict payload with no tier text).
+    Requires EXPLICIT conviction framing: ``Conviction: BRONZE``,
+    ``Conviction: **Gold**``, ``**Gold** conviction``, a tier-badge emoji
+    (``💎 Platinum`` / ``🥇 Gold``), our own badge phrase (``Silver Cutlass``), or
+    a value that is exactly a canonical tier (a structured column/embed field,
+    e.g. ``"GOLD"``). A bare tier word inside prose or an asset list
+    (``"ETH/GOLD/SOL/BTC"``, ``"Trading gold 15m"``) returns ``None``.
     """
     if text_or_payload is None:
         return None
@@ -100,12 +127,17 @@ def parse_conviction(text_or_payload) -> Optional[str]:
     if not text.strip():
         return None
     plain = text.replace("**", "").replace("__", "").replace("`", "")
-    m = _CONVICTION_LABEL_RE.search(plain)
+    # Structured value: the whole field IS the tier (audit column / embed value).
+    whole = plain.strip().lower()
+    if whole in _TIER_MAP:
+        return _TIER_MAP[whole]
+    for regex in (_CONVICTION_LABEL_RE, _TIER_THEN_LABEL_RE, _EMOJI_TIER_RE):
+        m = regex.search(plain)
+        if m:
+            return _TIER_MAP[m.group(1).lower()]
+    m = _BADGE_PHRASE_RE.search(plain)
     if m:
-        return _TIER_MAP[m.group(1).lower()]
-    m = _BARE_TIER_RE.search(plain)
-    if m:
-        return _TIER_MAP[m.group(1).lower()]
+        return _BADGE_PHRASE_MAP[m.group(1).lower()]
     return None
 
 

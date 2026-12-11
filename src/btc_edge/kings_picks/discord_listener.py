@@ -1151,9 +1151,22 @@ class DiscordKingsListener:
         text = self._extract_text(msg)
         if not text:
             return
+        # The bridge already CLAIMED this id in ``kings_signals``; every audit
+        # write below carries it so the claim row is filled in place (P1-5).
+        mid = str(msg.get("id") or "").strip() or None
         signal = parse_kings_signal(text)
         if signal is None:
-            self.logger.log_signal(KingsSignal(raw_text=text), "skipped", error="unparseable")
+            # NEVER default an unparseable chat message to BTC/15m/YES (the
+            # ``KingsSignal`` dataclass defaults). It is recorded with an EMPTY
+            # asset/contract/side and an explicit ``unparseable`` outcome, and it
+            # UPDATES the bridge claim row in place (same ``discord_message_id``)
+            # instead of inserting a second, orphan-producing row.
+            self.logger.log_signal(
+                KingsSignal(asset="", contract_type="", side="", raw_text=text),
+                "unparseable",
+                error="unparseable",
+                discord_message_id=mid,
+            )
             return
 
         # 🔔 EXIT/CLOSE: "Partly closed" / "Closed" / "Exit 75-80¢" / "cash out" /
@@ -1379,6 +1392,7 @@ class DiscordKingsListener:
                 signal, outcome.get("status"),
                 order_id=outcome.get("order_id"), filled=outcome.get("filled", 0),
                 error=outcome.get("error"), call_tier=call_tier,
+                discord_message_id=mid,
             )
             wager = outcome.get("wager_usd", 0.0)
             contracts = outcome.get("contracts", 0)
@@ -1424,7 +1438,8 @@ class DiscordKingsListener:
             # balance read, no order, and NO baseline preemption. The call is logged
             # for the audit trail but deliberately not graded or escalated.
             self.logger.log_signal(
-                signal, "skipped", error="hourly_whale_disabled", call_tier=call_tier
+                signal, "skipped", error="hourly_whale_disabled", call_tier=call_tier,
+                discord_message_id=mid,
             )
             # 🔔 The GROUP still hears about every hourly call even while the 1H
             # lane is OFF. This used to be a bare "⏸️ Skipped …" one-liner with
@@ -1469,10 +1484,14 @@ class DiscordKingsListener:
         elif ambiguous_held:
             # Part 2: the selector card was already composed above. No order fires.
             self.logger.log_signal(
-                signal, "held", error="ambiguous_strike", call_tier=call_tier
+                signal, "held", error="ambiguous_strike", call_tier=call_tier,
+                discord_message_id=mid,
             )
         else:
-            self.logger.log_signal(signal, "shadow", error="watch_only", call_tier=call_tier)
+            self.logger.log_signal(
+                signal, "shadow", error="watch_only", call_tier=call_tier,
+                discord_message_id=mid,
+            )
             self.grader.record(signal, display_ticker, outcome="shadow")
             if is_experimental:
                 entry_cents = int(round((signal.max_entry_price or 0.22) * 100))
