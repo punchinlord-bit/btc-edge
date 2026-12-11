@@ -12,6 +12,8 @@ import re
 import time
 from dataclasses import dataclass, field
 
+from btc_edge.kings_picks.conviction import parse_conviction
+
 _YES_WORDS = ("yes", "up", "long", "above", "over", "call", ">", "bull", "bullish")
 _NO_WORDS = ("no", "down", "short", "below", "under", "put", "<", "bear", "bearish")
 
@@ -393,6 +395,7 @@ class KingsSignal:
     exit_price_lo: float | None = None  # 0..1 lower bound of the exit band
     exit_price_hi: float | None = None  # 0..1 upper bound of the exit band
     caller: str | None = None  # the @Handle that posted the call (e.g. "@Knight")
+    conviction: str | None = None  # King's tier: BRONZE/SILVER/GOLD/PLATINUM (None = none)
 
 
 def _header_direction(raw: str) -> str | None:
@@ -604,6 +607,7 @@ def parse_kings_signal(text: str) -> KingsSignal | None:
         exit_price_lo=exit_price_lo,
         exit_price_hi=exit_price_hi,
         caller=_caller_handle(raw),
+        conviction=parse_conviction(raw),
     )
 
 

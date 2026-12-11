@@ -61,6 +61,9 @@ class WhaleAlphaLogger:
         # bridge: a signal that arrived while the engine was rebooting is accepted
         # once (180s window) and can never execute twice, even across restarts.
         _add_column_if_missing(self._conn, "kings_signals", "discord_message_id", "TEXT")
+        # King's conviction tier (BRONZE/SILVER/GOLD/PLATINUM) — tracked so the
+        # actual winrate & PnL per tier can be measured. NULL = legacy / no label.
+        _add_column_if_missing(self._conn, "kings_signals", "conviction", "TEXT")
         self._conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_kings_signals_discord_mid "
             "ON kings_signals(discord_message_id) WHERE discord_message_id IS NOT NULL"
@@ -93,6 +96,7 @@ class WhaleAlphaLogger:
             int(bool(extra.get("filled", 0))),
             extra.get("error"),
             extra.get("call_tier", getattr(signal, "call_tier", "STANDARD") or "STANDARD"),
+            extra.get("conviction", getattr(signal, "conviction", None)),
             mid,
         )
         with self._lock:
@@ -108,7 +112,7 @@ class WhaleAlphaLogger:
                             ts = ?, source = ?, asset = ?, contract_type = ?,
                             side = ?, strike_price = ?, max_entry_price = ?,
                             raw_text = ?, outcome = ?, order_id = ?, filled = ?,
-                            error = ?, call_tier = ?, discord_message_id = ?
+                            error = ?, call_tier = ?, conviction = ?, discord_message_id = ?
                         WHERE id = ?
                         """,
                         (*values, int(row[0])),
@@ -120,8 +124,8 @@ class WhaleAlphaLogger:
                 INSERT INTO kings_signals
                     (ts, source, asset, contract_type, side, strike_price,
                      max_entry_price, raw_text, outcome, order_id, filled, error,
-                     call_tier, discord_message_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     call_tier, conviction, discord_message_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 values,
             )

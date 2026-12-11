@@ -906,6 +906,7 @@ class DualKalshiExecutor:
             # (``whale_1h_alloc_pct``), never the 15m tier band, so a burst of
             # back-to-back hourly calls can't compound the 15m % across them.
             hourly=_is_hourly_whale_call(signal, plan.get("ticker")),
+            conviction=getattr(signal, "conviction", None),
         )
         # 1-contract minimum floor: never silently round a valid call to zero when
         # the account can still afford one contract above its locked vault floor.

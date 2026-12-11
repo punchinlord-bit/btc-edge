@@ -1126,6 +1126,7 @@ class WalletConfigStore:
         cash_cents: Any = None,
         ask_price_cents: Any = None,
         hourly: bool = False,
+        conviction: str | None = None,
     ) -> SizingPlan:
         """Locked-bankroll sizing for ONE call on ONE account.
 
@@ -1201,6 +1202,13 @@ class WalletConfigStore:
                 if canonical == TIER_LONGSHOT
                 else one_hour_dial
             )
+        # King's conviction tier (BRONZE/SILVER/GOLD/PLATINUM). Applied BEFORE the
+        # family cap (min(sized_stake, hard_cap)): the multiplier may only LOWER the
+        # band (BRONZE) or leave it unchanged (GOLD/PLATINUM are clamped back to the
+        # family ceiling), so a PLATINUM longshot can never exceed the 15% cap.
+        from btc_edge.kings_picks.conviction import apply_conviction_alloc
+
+        tier_alloc = apply_conviction_alloc(tier_alloc, conviction)
         clamped_scale = _clamp(scale, 0.0, 1.0)
         wager = int(round(tradable * cfg.base_unit_pct * tier_alloc * clamped_scale))
 

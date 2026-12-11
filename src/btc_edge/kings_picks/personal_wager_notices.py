@@ -139,6 +139,7 @@ def format_personal_notice(
     side: Any,
     ticker: Any,
     price: Any,
+    conviction: Any = None,
 ) -> str:
     """The pirate-ship, layman's-terms DM for ONE wallet's entry result."""
     label = _wallet_label(account_key)
@@ -182,22 +183,28 @@ def format_personal_notice(
     oid = short_order_id(order_id)
     oid_line = f"\n🧾 Order: {oid}" if oid else ""
 
-    return "\n".join(
-        [
-            BRAND_HEADER,
-            HRULE,
-            f"⚓ Ahoy {label}! A wager was just run for your wallet.",
-            "",
-            f"📜 The call: BTC {side_upper} · {ticker}",
-            f"💰 Entry: {price_cents}¢",
-            "",
-            f"{emoji} <b>{headline}</b> — {explain}",
-            assurance,
-            oid_line,
-            HRULE,
-            FOOTER,
-        ]
-    )
+    from btc_edge.kings_picks.conviction import conviction_badge_line
+
+    badge = conviction_badge_line(conviction)
+    badge_line = f"🎖️ Conviction: {badge}" if badge else ""
+
+    lines = [
+        BRAND_HEADER,
+        HRULE,
+        f"⚓ Ahoy {label}! A wager was just run for your wallet.",
+        "",
+        f"📜 The call: BTC {side_upper} · {ticker}",
+        f"💰 Entry: {price_cents}¢",
+    ]
+    if badge_line:
+        lines.append(badge_line)
+    lines.append("")
+    lines.append(f"{emoji} <b>{headline}</b> — {explain}")
+    lines.append(assurance)
+    lines.append(oid_line)
+    lines.append(HRULE)
+    lines.append(FOOTER)
+    return "\n".join(lines)
 
 
 def format_admin_report(
