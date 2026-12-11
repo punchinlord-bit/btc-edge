@@ -860,6 +860,11 @@ class KalshiClient:
         # How long a cached figure may be used as a 429 fail-open fallback.
         # 600s (10 min) so a transient 429 burst can never force a false $0 read.
         self._balance_stale_fallback_s: float = 600.0
+        # P2-5: NEW ENTRIES (the buy-side exposure firewall) may only size against
+        # a cached figure this fresh during a 429 storm; older -> fail closed. The
+        # 600s window above remains for display/general reads, and reduce-only
+        # exits never depend on the balance at all.
+        self._balance_entry_fallback_s: float = 60.0
         # Persist the last-known-good balance so a cold start + 429 storm still
         # sizes against the real figure instead of reading $0.
         # Per-account disk cache: the primary/partner/shipmate clients must never
@@ -1054,7 +1059,9 @@ class KalshiClient:
             return self._balance_cache
         return None
 
-    def _stale_fallback_balance(self, now: float) -> dict[str, Any] | None:
+    def _stale_fallback_balance(
+        self, now: float, max_age_s: float | None = None
+    ) -> dict[str, Any] | None:
         """Last-known-good payload for a 429 fail-open, or None when too old.
 
         A 429 on /portfolio/balance must NEVER block a live Whale Call. Inside the
@@ -1066,7 +1073,8 @@ class KalshiClient:
         if self._cached_balance_cents is None:
             return None
         age = now - self._cached_balance_ts
-        if age >= self._balance_stale_fallback_s:
+        limit = self._balance_stale_fallback_s if max_age_s is None else float(max_age_s)
+        if age >= limit:
             return None
         net_cents = max(
             0, int(self._cached_balance_cents) - int(self._in_flight_order_cents)
@@ -1128,7 +1136,7 @@ class KalshiClient:
             logger.debug("kalshi balance disk-cache save failed")
 
     async def get_balance(
-        self, force: bool = False, strict: bool = False
+        self, force: bool = False, strict: bool = False, max_stale_s: float | None = None
     ) -> dict[str, Any]:
         """Get portfolio balance, rate-limited to <= 1 req/sec.
 
@@ -1144,7 +1152,8 @@ class KalshiClient:
         fail the firewall closed for no reason.
 
         429 handling: one 350ms retry, then the last-known-good cached figure when
-        it is under 60s old. Only a cold start with no cached figure can raise.
+        it is younger than ``max_stale_s`` (default: the 600s general window; the
+        entry firewall passes 60s). Older/absent -> raise (fail closed).
         """
         now = time.monotonic()
         # 2.0s fast path: absorbs the order + retry + verify burst in one second.
@@ -1171,7 +1180,9 @@ class KalshiClient:
                 try:
                     data = await self._request("GET", "/portfolio/balance")
                 except Exception as retry_exc:
-                    fallback = self._stale_fallback_balance(time.monotonic())
+                    fallback = self._stale_fallback_balance(
+                        time.monotonic(), max_age_s=max_stale_s
+                    )
                     if fallback is not None:
                         logger.warning(
                             "Kalshi 429 persisted (%s) — using last-known-good "
@@ -1187,7 +1198,9 @@ class KalshiClient:
             else:
                 # Non-429 transient failure: same last-known-good contract, but only
                 # when the caller did not demand strict freshness.
-                fallback = self._stale_fallback_balance(time.monotonic())
+                fallback = self._stale_fallback_balance(
+                    time.monotonic(), max_age_s=max_stale_s
+                )
                 if not strict and fallback is not None:
                     return fallback
                 raise
@@ -1579,7 +1592,9 @@ class KalshiClient:
         """
         # ``force`` bypasses the 30s TTL cache and ``strict`` refuses the stale
         # fallback: the firewall must size against LIVE cash or fail closed.
-        balance = await self.get_balance(force=True, strict=True)
+        balance = await self.get_balance(
+            force=True, strict=True, max_stale_s=self._balance_entry_fallback_s
+        )
         if not isinstance(balance, dict):
             raise RuntimeError("balance payload unavailable")
 
@@ -1680,10 +1695,19 @@ class KalshiClient:
 
         Sell orders reduce exposure and are never capped.
         """
-        snap = await self._account_exposure()
         if str(action).lower() != "buy":
+            # Sells / reduce-only exits are NEVER capped and must NEVER be blocked
+            # by a balance outage (429 storm, stale cache): the snapshot is
+            # best-effort telemetry only.
+            try:
+                snap = await self._account_exposure()
+            except Exception as exc:  # noqa: BLE001 - exits must not fail closed
+                logger.warning("exit exposure snapshot unavailable (%s); not blocking", exc)
+                snap = {"balance_unavailable": True}
             snap["allowed_count"] = int(count)
             return count, snap
+
+        snap = await self._account_exposure()
 
         price_cents = max(0, int(round(float(price) * 100)))
         if price_cents <= 0:
@@ -2964,6 +2988,10 @@ def parse_orderbook(payload: dict[str, Any], ticker: str) -> KalshiOrderBook:
     """
     book = payload.get("orderbook_fp") or payload.get("orderbook") or payload
 
+    # Units come from the payload SHAPE, never from the price values alone: the
+    # v2 ``*_dollars`` keys are always dollars; legacy keys are integer cents.
+    yes_is_dollars = bool(book.get("yes_dollars"))
+    no_is_dollars = bool(book.get("no_dollars"))
     yes_levels = (
         book.get("yes_dollars") or book.get("yes_bid") or book.get("yes") or []
     )
@@ -2991,18 +3019,28 @@ def parse_orderbook(payload: dict[str, Any], ticker: str) -> KalshiOrderBook:
             out.append((price, size))
         return out
 
-    def _normalize(raw: list[tuple[float, float]]) -> list[OrderBookLevel]:
+    def _normalize(
+        raw: list[tuple[float, float]], dollars: bool = False
+    ) -> list[OrderBookLevel]:
         """Normalize a ladder to DOLLARS (0..1).
 
-        The v2 ``*_dollars`` feed never exceeds 1.00. A LEGACY payload quotes
-        integer CENTS (1..99), so any ladder containing a value above 1.0 is
-        scaled down by 100. Without this the legacy shape parsed as an empty book
-        (every cent price failed the 0..1 range check) — the exact bug that
-        produced "orderbook has no quotes".
+        ``dollars=True`` (the v2 ``*_dollars`` feed) is never rescaled. A LEGACY
+        ladder quotes integer CENTS (1..99): it is scaled down by 100 whenever
+        every price is integer-valued or any price exceeds 1.0. The old
+        "any price > 1.0" heuristic alone misparsed a cents ladder whose prices
+        were all <= 1 (a lone 1c bid) as $1.00 (P2-4). Only a legacy ladder with
+        fractional sub-dollar prices (e.g. ``0.45``) is treated as dollars.
         """
         if not raw:
             return []
-        scale = 0.01 if any(price > 1.0 for price, _ in raw) else 1.0
+        if dollars:
+            scale = 1.0
+        elif any(price > 1.0 for price, _ in raw) or all(
+            float(price).is_integer() for price, _ in raw
+        ):
+            scale = 0.01
+        else:
+            scale = 1.0
         out: list[OrderBookLevel] = []
         for price, size in raw:
             price *= scale
@@ -3010,8 +3048,8 @@ def parse_orderbook(payload: dict[str, Any], ticker: str) -> KalshiOrderBook:
                 out.append(OrderBookLevel(price=price, size=size))
         return out
 
-    yes_bids = _normalize(_raw(yes_levels))
-    no_bids = _normalize(_raw(no_levels))
+    yes_bids = _normalize(_raw(yes_levels), dollars=yes_is_dollars)
+    no_bids = _normalize(_raw(no_levels), dollars=no_is_dollars)
     explicit_asks = _normalize(_raw(ask_levels))
 
     # YES bids: best (highest) price first.
