@@ -91,21 +91,15 @@ def build_payload(state: Any) -> dict[str, Any]:
     now = time.time()
     kalshi = getattr(state, "kalshi_market", None) or {}
 
-    # Strike: prefer Kalshi's own window-open BRTI reference (``floor_strike``,
-    # how the series actually settles), else the engine's LOCKED, t0-exact anchor
-    # (``open_strike_anchor``), else the legacy ``open_strike`` value. The anchor is
-    # locked per window, so this value can no longer drift on a late tick, a
-    # reconnect or a restart.
+    # Strike: Kalshi's own window-open BRTI reference (``floor_strike``) is the ONLY
+    # authoritative source — how the series actually settles. The engine's locked
+    # anchor (``open_strike_anchor``) is retained purely as provenance below and is
+    # NEVER used as a strike fallback: a missing ``floor_strike`` leaves the window
+    # PENDING (blocked), never spot/candle-open approximated.
     anchor_raw = getattr(state, "open_strike_anchor", None)
     anchor = anchor_raw if isinstance(anchor_raw, dict) else None
     floor = kalshi.get("floor_strike")
-    anchor_price = (anchor or {}).get("anchor_price")
-    anchor_usable = bool((anchor or {}).get("usable")) and anchor_price is not None
-    strike = floor or (anchor_price if anchor_usable else None)
-    if strike is None:
-        strike = getattr(state, "open_strike", None)
-    if strike is None:
-        strike = kalshi.get("strike")
+    strike = floor
 
     # Authoritative 15m window: prefer Kalshi's own ``[open_time, close_time)`` so
     # the countdown/strike lock to the ACTIVE contract rather than a local-clock
@@ -130,14 +124,7 @@ def build_payload(state: Any) -> dict[str, Any]:
     strike_ok = strike is not None and float(strike) > 0
     window_status = "active" if (in_window and strike_ok) else "pending"
     market_ticker = kalshi.get("ticker")
-    if floor:
-        strike_source = "kalshi_floor"
-    elif anchor_usable:
-        strike_source = "engine_anchor"        # locked, t0-exact (new)
-    elif strike_ok:
-        strike_source = "engine_twap"          # legacy: no locked anchor available
-    else:
-        strike_source = "none"
+    strike_source = "kalshi_floor" if strike_ok else "none"
 
     model_prob = getattr(state, "model_prob", None) or {}
     p_up = model_prob.get("kalshi") if isinstance(model_prob, dict) else None

@@ -72,11 +72,10 @@ __all__ = [
 class AnchorSource(StrEnum):
     """Where the anchored price came from (ordered by trust, most trusted first)."""
 
-    KALSHI_FLOOR = "kalshi_floor"   # venue's own BRTI-at-open reference
-    EXACT_TICK = "exact_tick"       # a tick printed at t_0
-    PRIOR_TICK = "prior_tick"       # last tick at/just-before t_0 (gap tolerance)
-    NEAREST_TICK = "nearest_tick"   # a tick a few seconds after t_0
-    SPOT_FALLBACK = "spot_fallback"  # live spot, no usable tick history
+    KALSHI_FLOOR = "kalshi_floor"   # venue's own BRTI-at-open reference (authoritative)
+    EXACT_TICK = "exact_tick"       # diagnostic: a tick printed at t_0 (price_at_t0 only)
+    PRIOR_TICK = "prior_tick"       # diagnostic: last tick at/just-before t_0
+    NEAREST_TICK = "nearest_tick"   # diagnostic: a tick a few seconds after t_0
 
 
 class ResolutionMode(StrEnum):
@@ -262,16 +261,15 @@ class StrikeAnchorStore:
 class StrikeAnchorResolver:
     """Resolve a window's strike anchor exactly once, then lock it forever.
 
-    Precedence (most authoritative first):
+    ZERO-FALLBACK contract — the ONLY source is Kalshi's authoritative
+    ``floor_strike`` (BRTI at open, how the series settles):
 
     1. **existing lock** for this ``window_id`` (memory, then durable store) —
        makes restarts/duplicates/replays idempotent;
-    2. **venue reference** ``kalshi_floor`` (BRTI at open, how the series settles);
-    3. the tick printed **at ``t_0``**;
-    4. the last tick at/just before ``t_0`` (clock skew / short gap);
-    5. the first tick just after ``t_0`` (late tick);
-    6. live ``spot`` if it is fresh;
-    7. otherwise ``PENDING``/``STALE`` — explicitly **not** usable as a strike.
+    2. **venue reference** ``kalshi_floor`` — locks ``AUTHORITATIVE``;
+    3. otherwise ``PENDING`` (unusable) — the strike is NEVER approximated from a
+       tick, a candle open, or live ``spot`` (those inputs are accepted for
+       backward-compatible call sites but deliberately ignored).
 
     Invariants: the returned ``window_id`` always equals the requested one (no
     cross-window carryover), and a locked window can never change value.
@@ -346,38 +344,16 @@ class StrikeAnchorResolver:
                 tick_age_sec=0.0, sample_count=0, is_locked=True,
             ))
 
-        # 3-5) the actual print at t0 — never a boundary-straddling average.
-        price, ts, source, samples, mode = price_at_t0(
-            ticks, float(t0), exact_eps=self.exact_eps,
-            prior_lookback=self.prior_lookback, nearest_tol=self.nearest_tol,
-        )
-        if price is not None and mode is ResolutionMode.LOCKED:
-            return self._lock(StrikeAnchor(
-                window_id=wid, t0=float(t0), anchor_price=float(price), anchor_ts=ts,
-                source=source, resolution_mode=ResolutionMode.LOCKED, resolved_at=now_ts,
-                tick_age_sec=round(float(t0) - float(ts if ts is not None else t0), 3),
-                sample_count=samples, is_locked=True,
-            ))
-
-        # 6) fresh live spot as a last resort — meaningful ONLY close to t0, otherwise
-        #    it is not an open print at all and must not be presented as the strike.
-        near_open = abs(now_ts - float(t0)) <= self.stale_after
-        if _is_pos(spot) and near_open and (
-            spot_ts is None or (now_ts - float(spot_ts)) <= self.stale_after
-        ):
-            return self._lock(StrikeAnchor(
-                window_id=wid, t0=float(t0), anchor_price=float(spot), anchor_ts=now_ts,
-                source=AnchorSource.SPOT_FALLBACK, resolution_mode=ResolutionMode.LOCKED,
-                resolved_at=now_ts, tick_age_sec=round(now_ts - float(t0), 3),
-                sample_count=samples, is_locked=True,
-            ))
-
-        # 7) unusable — report why, but do NOT lock (a later tick may resolve it).
+        # 3) ZERO FALLBACK: without a valid Kalshi ``floor_strike`` the strike is
+        #    PENDING (unusable, not locked). It is NEVER approximated from a tick or
+        #    live spot — ``price_at_t0`` remains exported purely as a diagnostic
+        #    "what printed at t0" helper, but the resolver no longer uses it (or
+        #    ``spot``) as a strike source. ``ticks``/``spot`` are accepted for
+        #    backward-compatible call sites but deliberately ignored for the strike.
         return StrikeAnchor(
-            window_id=wid, t0=float(t0), anchor_price=price, anchor_ts=ts, source=source,
-            resolution_mode=mode, resolved_at=now_ts,
-            tick_age_sec=(round(float(t0) - float(ts), 3) if ts is not None else None),
-            sample_count=samples, is_locked=False,
+            window_id=wid, t0=float(t0), anchor_price=None, anchor_ts=None, source=None,
+            resolution_mode=ResolutionMode.PENDING, resolved_at=now_ts,
+            tick_age_sec=None, sample_count=0, is_locked=False,
         )
 
     def stats(self) -> dict[str, Any]:

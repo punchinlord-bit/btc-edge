@@ -167,31 +167,33 @@ def test_window_id_is_stable_and_series_scoped():
     assert window_id_for("KXETH15M", T0) != window_id_for("KXBTC15M", T0)
 
 
-def test_resolver_anchors_at_t0_with_provenance():
+def test_resolver_requires_floor_strike_without_fallback():
+    """Without floor_strike the resolver returns PENDING — never a tick/spot anchor."""
     r = _resolver()
-    anchor = r.resolve(t0=T0, ticks=_ticks(T0 - 70, T0 + 90), now=T0 + 90)
-    assert anchor.anchor_price == TRUE_START
-    assert anchor.anchor_ts == T0
-    assert anchor.source is AnchorSource.EXACT_TICK
-    assert anchor.resolution_mode is ResolutionMode.LOCKED
-    assert anchor.is_locked is True
-    assert anchor.usable is True
+    anchor = r.resolve(t0=T0, ticks=_ticks(T0 - 70, T0 + 90), spot=REPORTED_ANCHOR,
+                       now=T0 + 90)
+    assert anchor.anchor_price is None
+    assert anchor.resolution_mode is ResolutionMode.PENDING
+    assert anchor.is_locked is False
+    assert anchor.usable is False
     assert anchor.window_id == "KXBTC15M:1800000000"
     payload = anchor.as_payload()
     for key in ("window_id", "anchor_price", "anchor_ts", "source",
                 "resolution_mode", "locked", "usable", "t0"):
         assert key in payload
-    assert payload["anchor_price"] == TRUE_START
+    assert payload["anchor_price"] is None
+    assert payload["usable"] is False
 
 
 def test_lock_is_immutable_against_late_ticks():
-    """Once locked, a later (drifting) tick can never move the strike."""
+    """Once locked by floor_strike, a later (drifting) tick can never move the strike."""
     r = _resolver()
-    first = r.resolve(t0=T0, ticks=_ticks(T0 - 5, T0), now=T0)
+    first = r.resolve(t0=T0, kalshi_floor=TRUE_START, now=T0)
     assert first.anchor_price == TRUE_START
 
-    # 90s later the price has run to 47592.13 — re-resolving must NOT change it.
-    later = r.resolve(t0=T0, ticks=_ticks(T0 - 70, T0 + 90), now=T0 + 90)
+    # 90s later a different floor arrives with drifted ticks — re-resolving must NOT change it.
+    later = r.resolve(t0=T0, kalshi_floor=REPORTED_ANCHOR, ticks=_ticks(T0 - 70, T0 + 90),
+                      now=T0 + 90)
     assert later.anchor_price == TRUE_START
     assert later is first or later.anchor_price == first.anchor_price
     assert later.anchor_ts == T0
@@ -200,10 +202,9 @@ def test_lock_is_immutable_against_late_ticks():
 def test_duplicate_and_replay_events_are_idempotent():
     store = StrikeAnchorStore(":memory:")
     r = _resolver(store=store)
-    ticks = _ticks(T0 - 5, T0 + 5)
-    a = r.resolve(t0=T0, ticks=ticks, now=T0 + 5)
-    b = r.resolve(t0=T0, ticks=ticks, now=T0 + 5)   # exact replay
-    c = r.resolve(t0=T0, ticks=ticks, now=T0 + 5)   # duplicate delivery
+    a = r.resolve(t0=T0, kalshi_floor=TRUE_START, now=T0 + 5)
+    b = r.resolve(t0=T0, kalshi_floor=TRUE_START, now=T0 + 5)   # exact replay
+    c = r.resolve(t0=T0, kalshi_floor=TRUE_START, now=T0 + 5)   # duplicate delivery
     assert a.anchor_price == b.anchor_price == c.anchor_price == TRUE_START
     assert store.count() == 1                        # one row per window
     store.close()
@@ -214,16 +215,15 @@ def test_restart_mid_window_reuses_persisted_lock(tmp_path):
     path = str(tmp_path / "anchors.db")
     store1 = StrikeAnchorStore(path)
     r1 = _resolver(store=store1)
-    original = r1.resolve(t0=T0, ticks=_ticks(T0 - 5, T0), now=T0)
+    original = r1.resolve(t0=T0, kalshi_floor=TRUE_START, now=T0)
     assert original.anchor_price == TRUE_START
     store1.close()
 
     # ---- process restart: fresh resolver, empty in-memory history ----
     store2 = StrikeAnchorStore(path)
     r2 = _resolver(store=store2, now=T0 + 600)
-    # mid-window restart: no tick history at all, spot is ~16 points higher
-    recovered = r2.resolve(t0=T0, ticks=[], spot=REPORTED_ANCHOR, spot_ts=T0 + 600,
-                           now=T0 + 600)
+    # mid-window restart: a different floor arrives, the persisted lock must win.
+    recovered = r2.resolve(t0=T0, kalshi_floor=REPORTED_ANCHOR, now=T0 + 600)
     assert recovered.anchor_price == TRUE_START      # persisted lock wins
     assert recovered.anchor_ts == T0
     assert recovered.is_locked is True
@@ -242,15 +242,16 @@ def test_no_cross_window_carryover():
     assert pending.is_locked is False
 
 
-def test_pending_is_not_locked_and_resolves_when_a_tick_arrives():
+def test_pending_never_resolves_from_a_tick_or_spot():
+    """A missing floor_strike stays PENDING even when ticks/spot arrive later."""
     r = _resolver()
     pending = r.resolve(t0=T0, ticks=[], spot=None, now=T0)
     assert pending.usable is False and pending.is_locked is False
 
-    resolved = r.resolve(t0=T0, ticks=[(T0 + 0.4, TRUE_START)], now=T0 + 1)
-    assert resolved.usable is True
-    assert resolved.anchor_price == TRUE_START
-    assert resolved.is_locked is True
+    still_pending = r.resolve(t0=T0, ticks=[(T0 + 0.4, TRUE_START)], now=T0 + 1)
+    assert still_pending.usable is False
+    assert still_pending.anchor_price is None
+    assert still_pending.is_locked is False
 
 
 def test_kalshi_floor_is_authoritative_and_wins():
@@ -262,22 +263,22 @@ def test_kalshi_floor_is_authoritative_and_wins():
     assert anchor.usable is True
 
 
-def test_spot_fallback_only_near_the_open():
-    """Near t0 spot is an acceptable last resort; mid-window it is NOT the open."""
+def test_spot_is_never_a_strike_fallback():
+    """Live spot (near or far from the open) is NEVER used as the strike."""
     near = _resolver(now=T0 + 2).resolve(t0=T0, ticks=[], spot=47580.0, spot_ts=T0 + 2)
-    assert near.usable is True
-    assert near.source is AnchorSource.SPOT_FALLBACK
+    assert near.usable is False
+    assert near.resolution_mode is ResolutionMode.PENDING
 
     far = _resolver(now=T0 + 600).resolve(t0=T0, ticks=[], spot=REPORTED_ANCHOR,
-                                         spot_ts=T0 + 600)
-    assert far.usable is False          # 10 minutes in, spot is not the open print
+                                          spot_ts=T0 + 600)
+    assert far.usable is False
     assert far.is_locked is False
 
 
 def test_store_is_insert_or_ignore_immutable():
     store = StrikeAnchorStore(":memory:")
     r = _resolver(store=store)
-    first = r.resolve(t0=T0, ticks=[(T0, TRUE_START)], now=T0)
+    first = r.resolve(t0=T0, kalshi_floor=TRUE_START, now=T0)
     assert store.put(first) is False            # already present -> not overwritten
     row = store.get(first.window_id)
     assert row is not None and row.anchor_price == TRUE_START
@@ -286,8 +287,8 @@ def test_store_is_insert_or_ignore_immutable():
 
 def test_resolver_stats_track_lock_reuse():
     r = _resolver()
-    r.resolve(t0=T0, ticks=[(T0, TRUE_START)], now=T0)
-    r.resolve(t0=T0, ticks=[], now=T0 + 5)
+    r.resolve(t0=T0, kalshi_floor=TRUE_START, now=T0)
+    r.resolve(t0=T0, kalshi_floor=TRUE_START, now=T0 + 5)
     stats = r.stats()
     assert stats["resolutions"] == 1        # only the first call did work
     assert stats["lock_hits"] == 1
@@ -311,6 +312,11 @@ def _state(**kw):
 
 
 def test_publisher_emits_locked_anchor_and_provenance():
+    """The anchor is emitted with full provenance but is NEVER used as the strike.
+
+    Zero-fallback contract: without a Kalshi ``floor_strike`` the window is PENDING,
+    even though a tick-derived anchor exists. The anchor is diagnostic provenance only.
+    """
     from btc_edge.dashboard.state_publisher import build_payload
 
     r = _resolver()
@@ -322,11 +328,12 @@ def test_publisher_emits_locked_anchor_and_provenance():
         btc_price=REPORTED_ANCHOR,
         price_history=_ticks(T0 - 5, T0 + 20),
     ))
-    assert payload["strike"] == TRUE_START          # NOT the drifted spot
-    assert payload["strike_source"] == "engine_anchor"
+    assert payload["strike"] is None                # no floor -> never the tick/spot anchor
+    assert payload["strike_source"] == "none"
+    assert payload["window_status"] == "pending"
     assert payload["strike_anchor"]["window_id"] == anchor.window_id
-    assert payload["strike_anchor"]["locked"] is True
-    assert payload["strike_anchor"]["anchor_price"] == TRUE_START
+    assert payload["strike_anchor"]["locked"] is False
+    assert payload["strike_anchor"]["anchor_price"] is None
 
 
 def test_publisher_prefers_kalshi_floor_over_engine_anchor():
@@ -361,7 +368,7 @@ def test_publisher_forecast_origin_is_labelled_and_not_the_strike():
     assert fan["anchor_kind"] == "forecast_origin"
     assert fan["origin_price"] == payload["candles"][-1]["p"]
     # the two anchors are now distinguishable and are NOT the same number
-    assert payload["strike"] == TRUE_START
+    assert payload["strike"] is None  # no floor -> no strike (never the tick anchor)
     assert fan["origin_price"] != payload["strike"]
 
 
@@ -403,17 +410,16 @@ def _loop_stub(now: float):
     return _Stub()
 
 
-def test_loop_hook_publishes_locked_anchor_and_provenance():
+def test_loop_hook_clears_strike_without_floor_strike():
+    """No floor_strike -> open_strike is None even when ticks/spot are present."""
     stub = _loop_stub(now=T0 + 5)
     stub._anchor_window_open(T0, _ticks(T0 - 5, T0 + 5), 47575.74, T0 + 5)
 
-    assert stub.state.open_strike == TRUE_START
+    assert stub.state.open_strike is None
     meta = stub.state.open_strike_anchor
     assert meta["window_id"] == "KXBTC15M:1800000000"
-    assert meta["anchor_ts"] == T0
-    assert meta["source"] == "exact_tick"
-    assert meta["resolution_mode"] == "locked"
-    assert meta["locked"] is True and meta["usable"] is True
+    assert meta["resolution_mode"] == "pending"
+    assert meta["locked"] is False and meta["usable"] is False
 
 
 def test_loop_hook_clears_strike_when_unresolvable():
