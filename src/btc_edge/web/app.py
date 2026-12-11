@@ -487,6 +487,36 @@ async def ollama_switch(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "model": model, "status": "switching"})
 
 
+#: Process start (≈ engine boot): the tunnel gets this long to come up at boot.
+_HEALTH_BOOT_TS = __import__("time").time()
+#: Boot / reconnect grace before a down tunnel degrades /api/health.
+TUNNEL_DEGRADED_GRACE_S = 60.0
+
+
+def overall_health_status(
+    tunnel: dict | None, *, now: float, boot_ts: float,
+    grace_s: float = TUNNEL_DEGRADED_GRACE_S,
+) -> tuple[str, list[str]]:
+    """``("ok", [])`` or ``("degraded", reasons)`` for /api/health.
+
+    A configured tunnel that is DOWN beyond the grace window — measured from its
+    own ``down_for_s`` after a drop, or from process boot when it never came up —
+    degrades the status instead of hiding behind ``"ok"``. A tunnel that is not
+    configured (``up is None``) never degrades.
+    """
+    if not isinstance(tunnel, dict) or tunnel.get("up") is not False:
+        return "ok", []
+    try:
+        down_for = float(tunnel.get("down_for_s") or 0.0)
+    except (TypeError, ValueError):
+        down_for = 0.0
+    if down_for <= 0.0:
+        down_for = max(0.0, float(now) - float(boot_ts))  # never up since boot
+    if down_for > grace_s:
+        return "degraded", [f"tunnel_down_{int(down_for)}s"]
+    return "ok", []
+
+
 @app.get("/api/health")
 def health() -> JSONResponse:
     """Liveness/readiness probe + reverse-SSH tunnel state (public, minimal)."""
@@ -509,8 +539,14 @@ def health() -> JSONResponse:
     # ``kraken_db`` is the user-facing key; ``squid_db`` is retained for
     # backward-compatibility with any existing dashboard consumers. ``discord`` is
     # additive: breaker state, 429/fallback counters and DLQ backlog for the cockpit.
+    import time as _time
+
+    status, reasons = overall_health_status(
+        tunnel, now=_time.time(), boot_ts=_HEALTH_BOOT_TS
+    )
     return JSONResponse({
-        "status": "ok",
+        "status": status,
+        "degraded_reasons": reasons,
         "tunnel": tunnel,
         "kraken_db": kraken_db,
         "squid_db": kraken_db,
