@@ -52,7 +52,13 @@ from btc_edge.strategies.altcoin_gate import (
 )
 from btc_edge.execution.exposure_lock import (
     DEFAULT_TICKER_LOCK_TTL_SEC,
+    LANE_SHARK,
     PRIMARY_ACCOUNT_ID,
+    acquire_directional_lease,
+    is_confirmed_rejection,
+    order_confirmed_unfilled,
+    release_directional_lease,
+    release_directional_lease_if_unfilled,
     release_ticker_lock,
     try_acquire_ticker_lock,
 )
@@ -73,6 +79,12 @@ if TYPE_CHECKING:  # type-hint-only imports — avoid the heavy web.app -> trial
     from btc_edge.web.live_feed import LiveMarketFeed
 
 logger = logging.getLogger(__name__)
+
+#: The PHYSICAL wallet the baseline Shark engine trades (``wallet_store``'s
+#: ``ADMIN_ACCOUNT_KEY``). The shared directional lease is keyed by the physical
+#: wallet — NOT the per-engine ticker-lease id — so Shark and the Kings whale
+#: lane (which also trades ADMIN) see each other's open side.
+SHARK_WALLET_ID = "ADMIN"
 
 # (timeframe_seconds, venue, countdown_label). The bot actively trades every
 # window: 5m on Polymarket, 15m on BOTH Polymarket and Kalshi. Each
@@ -1983,10 +1995,40 @@ class TradingLoop:
                 ticker,
             )
             return {"mode": "maker_ttl_canceled", "price": d.price, "order_id": ""}
+        # Shared cross-lane DIRECTIONAL lease (P1-8): Shark may never take the
+        # opposite side of a Kings/Kraken leg on ADMIN, nor stack on another
+        # lane's same-side leg. Held after a fill; dropped only on a CONFIRMED
+        # zero fill (``confirmed_unfilled``), never on an ambiguous outcome.
+        dir_owner, dir_reason = acquire_directional_lease(
+            SHARK_WALLET_ID, ticker, d.side, LANE_SHARK
+        )
+        if dir_owner is None:
+            release_ticker_lock(PRIMARY_ACCOUNT_ID, ticker, owner)
+            logger.info("maker entry skipped: %s (%s %s)", dir_reason, venue, ticker)
+            return {
+                "mode": "maker_ttl_canceled",
+                "price": d.price,
+                "order_id": "",
+                "skip_reason": dir_reason,
+            }
         try:
-            return await self._place_maker_entry_unlocked(venue, d, size)
+            result = await self._place_maker_entry_unlocked(venue, d, size)
         finally:
             release_ticker_lock(PRIMARY_ACCOUNT_ID, ticker, owner)
+        if result.get("confirmed_unfilled"):
+            release_directional_lease(SHARK_WALLET_ID, ticker, dir_owner)
+        return result
+
+    @staticmethod
+    async def _maker_cancel_confirmed_unfilled(client: Any, order_id: str) -> bool:
+        """After a cancel, re-read the order: True only for a terminal ZERO fill."""
+        if not order_id:
+            return False
+        try:
+            o = await client.get_order(order_id)
+        except Exception:  # noqa: BLE001 - unknown state -> keep the lease
+            return False
+        return order_confirmed_unfilled(o)
 
     async def _place_maker_entry_unlocked(
         self, venue: str, d: Any, size: float
@@ -2006,7 +2048,10 @@ class TradingLoop:
         client = self.router.kalshi_client
         ticker = self._kalshi_ticker(venue)
         if client is None or not ticker:
-            return {"mode": "maker_ttl_canceled", "price": d.price, "order_id": ""}
+            return {
+                "mode": "maker_ttl_canceled", "price": d.price, "order_id": "",
+                "confirmed_unfilled": True,  # nothing transmitted
+            }
         
         side = "yes" if d.side == "up" else "no"
         
@@ -2032,7 +2077,10 @@ class TradingLoop:
 
         if not spot_is_fresh(self.state):
             logger.info("maker entry blocked: stale spot feed (%s)", venue)
-            return {"mode": "maker_spot_aborted", "price": maker_price, "order_id": ""}
+            return {
+                "mode": "maker_spot_aborted", "price": maker_price, "order_id": "",
+                "confirmed_unfilled": True,  # nothing transmitted
+            }
 
         # Idempotent client_order_id so a timeout + retry never double-fills.
         from btc_edge.connectors.kalshi_client import idempotent_client_order_id
@@ -2051,7 +2099,12 @@ class TradingLoop:
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("maker entry place failed (%s): %s", venue, exc)
-            return {"mode": "maker_ttl_canceled", "price": maker_price, "order_id": ""}
+            # Only an explicit 4xx rejection proves no order exists; a timeout or
+            # 5xx may have placed it, so the directional lease is kept.
+            return {
+                "mode": "maker_ttl_canceled", "price": maker_price, "order_id": "",
+                "confirmed_unfilled": is_confirmed_rejection(exc),
+            }
 
         order = (resp.get("order") or resp) if isinstance(resp, dict) else {}
         order_id = str(order.get("order_id") or "")
@@ -2080,7 +2133,12 @@ class TradingLoop:
                     with contextlib.suppress(Exception):
                         await client.cancel_order(order_id)
                     self._disarm_anti_snipe()
-                    return {"mode": "maker_spot_aborted", "price": maker_price, "order_id": order_id}
+                    return {
+                        "mode": "maker_spot_aborted", "price": maker_price, "order_id": order_id,
+                        "confirmed_unfilled": await self._maker_cancel_confirmed_unfilled(
+                            client, order_id
+                        ),
+                    }
             # Poll the resting order's status.
             try:
                 o = await client.get_order(order_id)
@@ -2114,14 +2172,20 @@ class TradingLoop:
                 return {"mode": "maker_filled", "price": fill_price, "order_id": order_id}
             if status in ("canceled", "rejected", "expired"):
                 self._disarm_anti_snipe()
-                return {"mode": "maker_ttl_canceled", "price": maker_price, "order_id": order_id}
+                return {
+                    "mode": "maker_ttl_canceled", "price": maker_price, "order_id": order_id,
+                    "confirmed_unfilled": order_confirmed_unfilled(o),
+                }
             await asyncio.sleep(0.2)
 
         # TTL expired unfilled — cancel, never leave a stale bid on the book.
         with contextlib.suppress(Exception):
             await client.cancel_order(order_id)
         self._disarm_anti_snipe()
-        return {"mode": "maker_ttl_canceled", "price": maker_price, "order_id": order_id}
+        return {
+            "mode": "maker_ttl_canceled", "price": maker_price, "order_id": order_id,
+            "confirmed_unfilled": await self._maker_cancel_confirmed_unfilled(client, order_id),
+        }
 
     def _record_entry_mode(self, mode: str) -> None:
         if mode in self._entry_modes:
@@ -2458,6 +2522,11 @@ class TradingLoop:
                 and self.settings.trading.maker_entries
             ):
                 result = await self._place_maker_entry(venue, d, size)
+                if result.get("skip_reason"):
+                    # Cross-lane directional lock refused this entry: no taker
+                    # fallback either (it would hit the same lock).
+                    self.state.bot_status[venue] = f"SKIP: {result['skip_reason']}"
+                    continue
                 entry_mode = result["mode"]
                 self._record_entry_mode(entry_mode)
                 self._capture_calibration_tick(venue, d, entry_mode, result["price"])
@@ -2491,6 +2560,7 @@ class TradingLoop:
                 # lease is taken immediately before submission and always released
                 # in ``finally`` — no branch may leak a lock.
                 lease_owner: str | None = None
+                dir_owner: str | None = None
                 if self._is_kalshi_venue(venue) and ticker:
                     lease_owner = try_acquire_ticker_lock(
                         PRIMARY_ACCOUNT_ID, ticker, ttl_sec=DEFAULT_TICKER_LOCK_TTL_SEC
@@ -2503,6 +2573,19 @@ class TradingLoop:
                             ticker,
                         )
                         continue
+                    if d.action == "buy":
+                        # Shared cross-lane DIRECTIONAL lease (P1-8). Opening buys
+                        # only: a sell-to-close reduces exposure and is never locked.
+                        dir_owner, dir_reason = acquire_directional_lease(
+                            SHARK_WALLET_ID, ticker, d.side, LANE_SHARK
+                        )
+                        if dir_owner is None:
+                            release_ticker_lock(PRIMARY_ACCOUNT_ID, ticker, lease_owner)
+                            logger.info(
+                                "taker entry skipped: %s (%s %s)", dir_reason, venue, ticker
+                            )
+                            self.state.bot_status[venue] = f"SKIP: {dir_reason}"
+                            continue
                 try:
                     order_resp = await self.router.place_order_async(
                         venue, d, d.price, size, is_maker,
@@ -2510,13 +2593,21 @@ class TradingLoop:
                         kalshi_ticker=ticker if self._is_kalshi_venue(venue) else None,
                     )
                 except KalshiUnfilledError as exc:
-                    # Accepted but never filled within the slippage cap (canceled).
+                    # Accepted but never filled within the slippage cap (canceled):
+                    # a CONFIRMED zero fill, so the directional lease is dropped.
+                    release_directional_lease_if_unfilled(
+                        SHARK_WALLET_ID, ticker, dir_owner, never_sent=True
+                    )
                     logger.warning("kalshi order unfilled/canceled: %s", exc)
                     self._maybe_alert_order_unfilled(venue, ticker)
                     continue  # do not record failed placements
                 except Exception as exc:  # noqa: BLE001 - never crash the loop
                     detail = getattr(getattr(exc, "response", None), "text", "") or str(exc)
                     code = getattr(getattr(exc, "response", None), "status_code", None)
+                    # Explicit 4xx only; a timeout / 5xx keeps the lease (may have filled).
+                    release_directional_lease_if_unfilled(
+                        SHARK_WALLET_ID, ticker, dir_owner, exc=exc
+                    )
                     logger.warning("live order placement error (%s): %s", venue, detail)
                     self.scorecard.record_failure(reason="placement_error")
                     self._maybe_alert_order_rejected(venue, code, detail)
@@ -2528,6 +2619,10 @@ class TradingLoop:
                 # an order_id AND filled_count > 0. An unfilled/rejected order must never
                 # create a ghost position or fire a 🎯/win/loss alert.
                 verified_order_id = self._extract_verified_fill(order_resp)
+                if verified_order_id is None:
+                    release_directional_lease_if_unfilled(
+                        SHARK_WALLET_ID, ticker, dir_owner, resp=order_resp
+                    )
                 if self._is_kalshi_venue(venue) and verified_order_id is None:
                     logger.warning("kalshi order NOT verified filled — skipping position track")
                     self._maybe_alert_order_unfilled(venue, ticker)

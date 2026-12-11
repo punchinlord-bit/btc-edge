@@ -14,9 +14,13 @@ from typing import Any
 from btc_edge.execution.exposure_lock import (
     DEFAULT_TICKER_LOCK_TTL_SEC,
     PARTNER_ACCOUNT_ID,
+    LANE_KINGS,
+    acquire_directional_lease,
+    release_directional_lease_if_unfilled,
     release_ticker_lock,
     try_acquire_ticker_lock,
 )
+from btc_edge.kings_picks.account_guards import kings_flip_active
 from btc_edge.kings_picks.links import kalshi_market_link
 from btc_edge.kings_picks.wallet_store import (
     PARTNER_ACCOUNT_KEY,
@@ -361,6 +365,28 @@ class PartnerExecutor:
                     "ticker": ticker,
                     "tier": tier,
                 }
+        # Shared cross-lane DIRECTIONAL lease (P1-8): this wallet may never hold
+        # the OPPOSITE side of another lane (Shark / Kraken) on the same ticker.
+        # Kept after a fill until the window closes; released only on a
+        # CONFIRMED zero fill (never on an ambiguous timeout / 5xx).
+        dir_owner: str | None = None
+        if ticker:
+            dir_owner, dir_reason = acquire_directional_lease(
+                PARTNER_ACCOUNT_KEY, ticker, plan.get("side"), LANE_KINGS, flip=kings_flip_active()
+            )
+            if dir_owner is None:
+                if lease_owner is not None:
+                    release_ticker_lock(PARTNER_ACCOUNT_ID, ticker, lease_owner)
+                logger.info(
+                    "partner submit skipped: %s on %s %s", dir_reason, PARTNER_ACCOUNT_KEY, ticker
+                )
+                return {
+                    "status": "skipped",
+                    "reason": dir_reason,
+                    "error": dir_reason,
+                    "ticker": ticker,
+                    "tier": tier,
+                }
         try:
             # ZERO-CONTRACT GUARD: never transmit a 0-contract order. A zero-size
             # plan is a SKIP with the dollar-accurate reason, not an exchange
@@ -386,6 +412,10 @@ class PartnerExecutor:
                     ticker,
                     available,
                     price_cents,
+                )
+                # Nothing was transmitted: the directional lease is safe to drop.
+                release_directional_lease_if_unfilled(
+                    PARTNER_ACCOUNT_KEY, ticker, dir_owner, never_sent=True
                 )
                 return {
                     "status": "skipped",
@@ -449,6 +479,9 @@ class PartnerExecutor:
                     bypass_exposure_cap=True,
                 )
         except Exception as exc:  # noqa: BLE001 - fault isolation
+            # Keep the directional lease unless this is an explicit 4xx rejection:
+            # a timeout / 5xx may still have filled on Kalshi.
+            release_directional_lease_if_unfilled(PARTNER_ACCOUNT_KEY, ticker, dir_owner, exc=exc)
             # NEVER swallow the real reason: type + message + HTTP status + raw
             # Kalshi body all travel with the outcome so "unknown error" is gone.
             try:
@@ -469,6 +502,9 @@ class PartnerExecutor:
         finally:
             if lease_owner is not None:
                 release_ticker_lock(PARTNER_ACCOUNT_ID, ticker, lease_owner)
+
+        # Release the directional lease ONLY on a confirmed zero fill.
+        release_directional_lease_if_unfilled(PARTNER_ACCOUNT_KEY, ticker, dir_owner, resp=resp)
 
         filled = 0
         order_id = None

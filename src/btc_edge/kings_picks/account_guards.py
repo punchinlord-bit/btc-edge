@@ -249,3 +249,22 @@ def fanout_plan_for_asset(
             cfg, asset=asset, price_cents=price_cents, equity_usd=equity, cash_usd=cash
         )
     return verdicts
+
+
+def kings_flip_active() -> bool:
+    """True while ``DualKalshiExecutor.execute_whale_flip`` places its opposite leg.
+
+    ``execute_whale_flip`` arms the task-local ``_FLIP_WAGER_CAP`` contextvar ONLY
+    after verifying the exit actually sold, so every Kings wallet executor can
+    pass ``flip=True`` to the shared directional lease (replacing the Kings
+    lane's OWN pre-flip leg) without threading a new argument through the
+    planner. Any import/lookup failure returns False (no flip -> stricter lock).
+    """
+    try:
+        from btc_edge.kings_picks.dual_executor import _FLIP_WAGER_CAP
+    except Exception:  # noqa: BLE001 - an import failure must never loosen the lock
+        return False
+    try:
+        return _FLIP_WAGER_CAP.get() is not None
+    except LookupError:
+        return False

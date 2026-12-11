@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import os
 import sys
@@ -1612,11 +1613,21 @@ def main() -> int:
 
             async def _kraken_submit(account, ticker, side, count, price, signal_id=""):
                 """Route ONE Kraken copy to the right wallet's OWN client (fault-isolated)."""
+                from btc_edge.execution.exposure_lock import (
+                    LANE_KRAKEN,
+                    acquire_directional_lease,
+                    release_directional_lease_if_unfilled,
+                )
+
                 key = str(account or "").strip().upper()
                 if key.startswith("USER_"):
                     from btc_edge.execution.tenant_fanout import tenant_submit
 
-                    return await tenant_submit(account, ticker, side, count, price, signal_id=signal_id)
+                    # tenant_submit applies the shared directional lease itself.
+                    return await tenant_submit(
+                        account, ticker, side, count, price,
+                        signal_id=signal_id, owner_lane=LANE_KRAKEN,
+                    )
 
                 client = None
                 if key == "PARTNER":
@@ -1634,6 +1645,16 @@ def main() -> int:
                 if client is None:
                     return {"status": "skipped", "reason": "no_client", "account": account}
 
+                # Shared cross-lane DIRECTIONAL lease (P1-8) on the static wallet:
+                # Kraken never takes the opposite side of a Kings leg on this
+                # wallet+ticker, nor stacks on another lane's same-side leg. A
+                # refusal is a clean "skipped" row in the Kraken fan-out summary.
+                dir_owner, dir_reason = acquire_directional_lease(
+                    key, str(ticker), side, LANE_KRAKEN
+                )
+                if dir_owner is None:
+                    return {"status": "skipped", "reason": dir_reason, "account": account}
+
                 try:
                     resp = await client.submit_guaranteed_order(
                         ticker=str(ticker),
@@ -1647,8 +1668,12 @@ def main() -> int:
                         bypass_exposure_cap=True,
                     )
                 except Exception as exc:  # noqa: BLE001 - fault isolation per wallet
+                    # Explicit 4xx only; a timeout / 5xx keeps the lease.
+                    release_directional_lease_if_unfilled(key, str(ticker), dir_owner, exc=exc)
                     return {"status": "error", "reason": str(exc)[:160], "account": account}
 
+                # Release the directional lease ONLY on a confirmed zero fill.
+                release_directional_lease_if_unfilled(key, str(ticker), dir_owner, resp=resp)
                 order = (resp.get("order") or resp) if isinstance(resp, dict) else {}
                 status = str(order.get("status") or "").lower()
                 filled = 0
@@ -1689,7 +1714,12 @@ def main() -> int:
                         play,
                         store=get_wallet_config_store(),
                         exit_fn=tenant_exit,
-                        open_fn=tenant_submit,
+                        # Kraken lane + verified flip (Step A flattened first), so
+                        # the shared directional lease replaces Kraken's OWN
+                        # pre-flip leg but still refuses another lane's opposite leg.
+                        open_fn=functools.partial(
+                            tenant_submit, owner_lane="kraken", flip=True
+                        ),
                         get_position=tenant_position,
                         get_balance=_kraken_balance,
                         seconds_to_settlement=lambda: None,

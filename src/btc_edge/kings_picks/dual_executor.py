@@ -1326,6 +1326,33 @@ class DualKalshiExecutor:
                     "reason": "ticker_lease_held",
                     "ticker": ticker,
                 }
+            # Shared cross-lane DIRECTIONAL lease on the PHYSICAL ADMIN wallet
+            # (P1-8). Shark trades the same wallet under a different ticker-lease
+            # id, so only this shared lease stops a whale NO landing on top of a
+            # Shark YES (self-hedge, double fees). Fail-closed; held for the
+            # market window (a whale call already preempts Shark on this ticker).
+            from btc_edge.execution.exposure_lock import (
+                LANE_KINGS,
+                acquire_directional_lease,
+            )
+            from btc_edge.kings_picks.account_guards import kings_flip_active
+
+            dir_owner, dir_reason = acquire_directional_lease(
+                ADMIN_ACCOUNT_KEY, ticker, plan.get("side"), LANE_KINGS,
+                flip=kings_flip_active(),
+            )
+            if dir_owner is None:
+                if lease_owner is not None:
+                    release_ticker_lock(WHALE_PRIMARY_ACCOUNT_ID, ticker, lease_owner)
+                logger.info(
+                    "primary submit skipped: %s on ADMIN %s", dir_reason, ticker
+                )
+                return {
+                    "status": "skipped",
+                    "reason": dir_reason,
+                    "error": dir_reason,
+                    "ticker": ticker,
+                }
         try:
             # WHALE LANE: 100% REBUILD MODE. The Official Whale Calls lane is the
             # ONLY lane allowed to compound the full available cash, so it opts in

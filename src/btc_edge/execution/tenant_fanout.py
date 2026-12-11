@@ -297,13 +297,26 @@ async def tenant_submit(
     signal_id: str = "",
     p_win: float | None = None,
     min_edge: float = 0.0,
+    owner_lane: str = "shark",
+    flip: bool = False,
 ) -> dict[str, Any]:
-    """Route ONE Shark order to a tenant's OWN client (fully fault-isolated).
+    """Route ONE Shark/Kraken BUY to a tenant's OWN client (fully fault-isolated).
 
     Never raises: a missing tenant, missing keys, a disabled wallet, or a network
     error all return a structured ``{status, reason}`` dict instead of aborting the
     fanout. ``SHARK_TEST_MODE=1`` is applied upstream in ``risk_gate`` (1 contract).
+
+    ``owner_lane`` (``"shark"`` default, ``"kraken"`` from the Kraken copy-bot)
+    keys the shared cross-lane DIRECTIONAL lease on this tenant's wallet, so a
+    paying tenant can never be self-hedged by two lanes on one ticker. A refusal
+    returns ``{"status": "skipped", "reason": "SKIP:..."}``. ``flip=True`` is
+    only for a verified sell-and-flip (replaces this lane's own pre-flip leg).
     """
+    from btc_edge.execution.exposure_lock import (
+        acquire_directional_lease,
+        release_directional_lease_if_unfilled,
+    )
+
     account = str(account_key or "").strip().upper()
     user_id = tenant_user_id(account)
     if user_id is None:
@@ -312,6 +325,18 @@ async def tenant_submit(
     client, reason = tenant_client(user_id)
     if client is None:
         return {"status": "skipped", "reason": reason, "account": account, "tenant_id": user_id}
+
+    dir_owner, dir_reason = acquire_directional_lease(
+        account, str(ticker), side, owner_lane, flip=flip
+    )
+    if dir_owner is None:
+        logger.info("tenant submit skipped: %s on %s %s (%s)", dir_reason, account, ticker, owner_lane)
+        return {
+            "status": "skipped",
+            "reason": dir_reason,
+            "account": account,
+            "tenant_id": user_id,
+        }
 
     try:
         resp = await client.submit_guaranteed_order(
@@ -328,8 +353,12 @@ async def tenant_submit(
             bypass_exposure_cap=False,
         )
     except Exception as exc:  # noqa: BLE001 - fault isolation per tenant
+        # Explicit 4xx only; a timeout / 5xx keeps the lease (may have filled).
+        release_directional_lease_if_unfilled(account, str(ticker), dir_owner, exc=exc)
         return {"status": "error", "reason": str(exc)[:160], "account": account, "tenant_id": user_id}
 
+    # Release the directional lease ONLY on a confirmed zero fill.
+    release_directional_lease_if_unfilled(account, str(ticker), dir_owner, resp=resp)
     order = (resp.get("order") or resp) if isinstance(resp, dict) else {}
     order_id = order.get("order_id")
     status = str(order.get("status") or "").lower()

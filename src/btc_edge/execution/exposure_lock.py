@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import math
 import os
 import sqlite3
@@ -17,6 +18,8 @@ import uuid
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 _EVENT_PREFIX_SEP = "-T"
 
@@ -75,6 +78,117 @@ LEASE_REGIMES: frozenset[str] = frozenset(
 # summed leg allocation may never exceed 40% of bankroll.
 MAX_SWEEP_LEGS = 4
 SWEEP_FIREWALL_PCT = 0.40
+
+# --- Shared per-(wallet, ticker) DIRECTIONAL lease (cross-lane, P1-8) --------
+#
+# The ticker leases above are per-ENGINE submission mutexes (Shark uses
+# ``kalshi-primary``, Kings uses ``kalshi-whale-primary``), so two lanes on the
+# SAME physical wallet never see each other: Shark could hold YES while a Kings
+# call bought NO on the same contract — a self-hedge that pays fees twice and can
+# only lose. The directional lease is keyed by the PHYSICAL wallet (``ADMIN``,
+# ``PARTNER``, ``USER_<id>``…) and ticker, records ``side`` + ``owner_lane``, and
+# is shared by every lane (Shark, Kraken, Kings), so preemption works in both
+# directions.
+#
+# Unlike a ticker lease it represents a (possible) POSITION, not a submission:
+# it lives until the market window closes, is NOT reclaimed when its owner
+# process dies (the exchange position outlives the process), and is released
+# early ONLY on a confirmed zero fill.
+LANE_SHARK = "shark"
+LANE_KRAKEN = "kraken"
+LANE_KINGS = "kings"
+LANE_WHALE_SHARK = "whale_shark"
+
+SKIP_OPPOSITE_SIDE_LOCK = "SKIP:opposite_side_lock"
+SKIP_SAME_SIDE_OTHER_LANE = "SKIP:same_side_lock_other_lane"
+SKIP_DIRECTIONAL_LOCK_UNAVAILABLE = "SKIP:directional_lock_unavailable"
+SKIP_DIRECTIONAL_BAD_SIDE = "SKIP:directional_lock_bad_side"
+
+#: Lanes allowed to ADD to a same-side position ANOTHER lane already holds. The
+#: whale call is the higher-conviction signal (KINGS_PREEMPTION already stands
+#: Shark down); its own exposure caps still bound the stack. Shark and Kraken are
+#: refused with ``SKIP:same_side_lock_other_lane``.
+SAME_SIDE_STACK_LANES: frozenset[str] = frozenset({LANE_KINGS})
+
+#: Token handed to PAPER callers. Paper never touches the store, so a paper
+#: Whale-Shark trade can never block a live wallet.
+PAPER_LEASE_TOKEN = "paper:no-lock"
+
+#: Lease lifetime: one 15m window for 15-minute series, else one hour.
+DIRECTIONAL_TTL_15M_SEC = 900.0
+DIRECTIONAL_TTL_DEFAULT_SEC = 3600.0
+
+#: Terminal order statuses that prove NOTHING filled and nothing rests.
+_TERMINAL_UNFILLED_STATUSES: frozenset[str] = frozenset(
+    {"unfilled", "canceled", "cancelled", "expired", "rejected"}
+)
+#: 4xx codes that do NOT prove the order was refused before placement: a
+#: timeout (408), a duplicate/conflict (409 — an order with this id may exist),
+#: too-early (425) and rate limiting (429) stay ambiguous.
+_AMBIGUOUS_4XX: frozenset[int] = frozenset({408, 409, 425, 429})
+
+
+def normalize_lease_side(side: Any) -> str | None:
+    """``yes``/``up``/``long`` -> ``yes``; ``no``/``down``/``short`` -> ``no``."""
+    s = str(side or "").strip().lower()
+    if s in ("yes", "up", "long", "above"):
+        return "yes"
+    if s in ("no", "down", "short", "below"):
+        return "no"
+    return None
+
+
+def directional_ttl_for(ticker: str) -> float:
+    """Lease lifetime covering the market window of ``ticker``."""
+    series = str(ticker or "").strip().upper().split("-", 1)[0]
+    return DIRECTIONAL_TTL_15M_SEC if series.endswith("15M") else DIRECTIONAL_TTL_DEFAULT_SEC
+
+
+def order_fill_count(resp: Any) -> int:
+    """Largest fill count any Kalshi envelope field reports (0 when unknown)."""
+    if not isinstance(resp, dict):
+        return 0
+    order = resp.get("order") if isinstance(resp.get("order"), dict) else resp
+    best = 0
+    for src in (order, resp):
+        for key in ("filled_count", "filled_contracts", "yes_fill_count", "no_fill_count"):
+            try:
+                best = max(best, int(src.get(key) or 0))
+            except (TypeError, ValueError):
+                continue
+    return best
+
+
+def order_confirmed_unfilled(resp: Any) -> bool:
+    """True ONLY when ``resp`` proves a zero fill with nothing left resting.
+
+    Requires a dict envelope, every fill-count field at 0, and a terminal
+    no-fill status (``unfilled``/``canceled``/``expired``/``rejected``). A
+    resting/open/unknown status is NOT proof — the order may still fill.
+    """
+    if not isinstance(resp, dict) or order_fill_count(resp) > 0:
+        return False
+    order = resp.get("order") if isinstance(resp.get("order"), dict) else resp
+    status = str(order.get("status") or resp.get("status") or "").strip().lower()
+    return status in _TERMINAL_UNFILLED_STATUSES
+
+
+def is_confirmed_rejection(exc: BaseException | None) -> bool:
+    """True when ``exc`` is an explicit non-retryable 4xx rejection.
+
+    A network error, timeout or 5xx is AMBIGUOUS (Kalshi may have filled the
+    order), so it returns False and the directional lease is kept.
+    """
+    if exc is None:
+        return False
+    code = getattr(getattr(exc, "response", None), "status_code", None)
+    if code is None:
+        code = getattr(exc, "status_code", None)
+    try:
+        code = int(code)
+    except (TypeError, ValueError):
+        return False
+    return 400 <= code < 500 and code not in _AMBIGUOUS_4XX
 
 
 def event_prefix_of(ticker: str) -> str:
@@ -169,6 +283,15 @@ class StateCoordinator:
                 "PRIMARY KEY(account_id, event_prefix))"
             )
             self._migrate_event_leases(conn)
+            # Shared cross-lane DIRECTIONAL leases (P1-8). One row per
+            # acquisition, keyed by its unguessable owner token, so a same-lane
+            # scale-in holds its own row and a release never frees a sibling.
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS directional_leases ("
+                "wallet_id TEXT NOT NULL, ticker TEXT NOT NULL, side TEXT NOT NULL, "
+                "owner_lane TEXT NOT NULL, owner TEXT NOT NULL, expires REAL NOT NULL, "
+                "created_at REAL NOT NULL, PRIMARY KEY(wallet_id, ticker, owner))"
+            )
 
     @contextlib.contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -524,6 +647,96 @@ class StateCoordinator:
             "leg_allocs": allocs,
         }
 
+    # -- shared directional leases (cross-lane, per wallet + ticker) ---------
+
+    def try_acquire_directional_lease(
+        self,
+        wallet_id: str,
+        ticker: str,
+        side: str,
+        owner_lane: str,
+        ttl_sec: float | None = None,
+        *,
+        flip: bool = False,
+    ) -> tuple[str | None, str]:
+        """Acquire the shared directional lease; returns ``(token, "")`` or ``(None, reason)``.
+
+        Policy for an existing live lease on the same ``(wallet_id, ticker)``:
+
+        * opposite side, ANY lane -> ``SKIP:opposite_side_lock`` (never self-hedge).
+          The only exception is ``flip=True`` against the caller's OWN lane: a
+          verified sell-and-flip replaces that lane's own rows (another lane's
+          opposite-side row still blocks it).
+        * same side, same lane -> allowed (scale-ins / retries).
+        * same side, other lane -> allowed only for :data:`SAME_SIDE_STACK_LANES`
+          (Kings), else ``SKIP:same_side_lock_other_lane``.
+
+        Different wallets never interact. Dead owners are NOT reclaimed early.
+        """
+        wallet = str(wallet_id or "").strip().upper()
+        tick = str(ticker or "").strip().upper()
+        lane = str(owner_lane or "").strip().lower()
+        if not wallet or not tick or not lane:
+            raise ValueError("wallet, ticker and owner lane required")
+        want = normalize_lease_side(side)
+        if want is None:
+            return None, SKIP_DIRECTIONAL_BAD_SIDE
+        ttl = float(ttl_sec) if ttl_sec is not None else directional_ttl_for(tick)
+        if not math.isfinite(ttl) or ttl <= 0:
+            raise ValueError("positive finite lease duration required")
+        now, owner = time.time(), f"{os.getpid()}:{uuid.uuid4().hex}"
+        with self.transaction() as conn:
+            conn.execute(
+                "DELETE FROM directional_leases WHERE wallet_id=? AND ticker=? AND expires<=?",
+                (wallet, tick, now),
+            )
+            rows = conn.execute(
+                "SELECT side, owner_lane FROM directional_leases WHERE wallet_id=? AND ticker=?",
+                (wallet, tick),
+            ).fetchall()
+            for row in rows:
+                held_side = str(row["side"])
+                held_lane = str(row["owner_lane"])
+                if held_side != want:
+                    if flip and held_lane == lane:
+                        continue  # our own pre-flip leg; replaced below
+                    return None, SKIP_OPPOSITE_SIDE_LOCK
+                if held_lane != lane and lane not in SAME_SIDE_STACK_LANES:
+                    return None, SKIP_SAME_SIDE_OTHER_LANE
+            if flip:
+                conn.execute(
+                    "DELETE FROM directional_leases WHERE wallet_id=? AND ticker=? "
+                    "AND owner_lane=? AND side<>?",
+                    (wallet, tick, lane, want),
+                )
+            conn.execute(
+                "INSERT INTO directional_leases(wallet_id,ticker,side,owner_lane,owner,"
+                "expires,created_at) VALUES (?,?,?,?,?,?,?)",
+                (wallet, tick, want, lane, owner, now + ttl, now),
+            )
+            return owner, ""
+
+    def release_directional_lease(self, wallet_id: str, ticker: str, owner: str) -> bool:
+        """Release only the row held by ``owner`` (never a sibling's)."""
+        with self.transaction() as conn:
+            cursor = conn.execute(
+                "DELETE FROM directional_leases WHERE wallet_id=? AND ticker=? AND owner=?",
+                (str(wallet_id or "").strip().upper(), str(ticker or "").strip().upper(),
+                 str(owner or "")),
+            )
+            return cursor.rowcount == 1
+
+    def directional_leases(self, wallet_id: str, ticker: str) -> list[dict[str, Any]]:
+        """Live (unexpired) directional leases on ``(wallet_id, ticker)``."""
+        with self.transaction() as conn:
+            rows = conn.execute(
+                "SELECT side, owner_lane, owner, expires FROM directional_leases "
+                "WHERE wallet_id=? AND ticker=? AND expires>?",
+                (str(wallet_id or "").strip().upper(), str(ticker or "").strip().upper(),
+                 time.time()),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
 
 def try_acquire_ticker_lock(account_id: str, ticker: str, ttl_sec: float = 120) -> str | None:
     return StateCoordinator().try_acquire_ticker_lock(account_id, ticker, ttl_sec)
@@ -567,3 +780,87 @@ def release_event_lock(account_id: str, event_prefix: str, owner: str) -> bool:
 def event_lease_state(account_id: str, event_prefix: str) -> dict[str, Any]:
     """Inspect the live event-window lease (regime, legs, allocation)."""
     return StateCoordinator().event_lease_state(account_id, event_prefix)
+
+
+# --- directional lease module helpers (fail-closed) --------------------------
+
+
+def acquire_directional_lease(
+    wallet_id: str,
+    ticker: str,
+    side: str,
+    owner_lane: str,
+    *,
+    ttl_sec: float | None = None,
+    flip: bool = False,
+    paper: bool = False,
+    path: str | Path | None = None,
+) -> tuple[str | None, str]:
+    """Shared cross-lane directional lease. FAIL-CLOSED: any store error refuses.
+
+    ``paper=True`` returns :data:`PAPER_LEASE_TOKEN` without reading or writing
+    the store, so paper trades can never block (or be blocked by) live wallets.
+    """
+    if paper:
+        return PAPER_LEASE_TOKEN, ""
+    try:
+        coord = StateCoordinator(path) if path is not None else StateCoordinator()
+        return coord.try_acquire_directional_lease(
+            wallet_id, ticker, side, owner_lane, ttl_sec, flip=flip
+        )
+    except Exception as exc:  # noqa: BLE001 - fail closed, never fail open
+        logger.warning(
+            "directional lease unavailable for %s %s (%s): %s",
+            wallet_id, ticker, owner_lane, exc,
+        )
+        return None, SKIP_DIRECTIONAL_LOCK_UNAVAILABLE
+
+
+def release_directional_lease(
+    wallet_id: str, ticker: str, owner: str | None, *, path: str | Path | None = None
+) -> bool:
+    if not owner or owner == PAPER_LEASE_TOKEN:
+        return False
+    try:
+        coord = StateCoordinator(path) if path is not None else StateCoordinator()
+        return coord.release_directional_lease(wallet_id, ticker, owner)
+    except Exception as exc:  # noqa: BLE001 - a stuck lease only over-blocks (safe)
+        logger.warning("directional lease release failed for %s %s: %s", wallet_id, ticker, exc)
+        return False
+
+
+def release_directional_lease_if_unfilled(
+    wallet_id: str,
+    ticker: str,
+    owner: str | None,
+    *,
+    resp: Any = None,
+    exc: BaseException | None = None,
+    never_sent: bool = False,
+    path: str | Path | None = None,
+) -> bool:
+    """Release the lease ONLY on a CONFIRMED zero fill; keep it otherwise.
+
+    * ``never_sent=True`` — nothing was transmitted (e.g. 0-contract guard).
+    * ``exc`` — released only for an explicit non-retryable 4xx rejection; a
+      timeout / network error / 5xx is ambiguous (Kalshi may have filled).
+    * ``resp`` — released only when :func:`order_confirmed_unfilled` proves it.
+
+    Returns True when the lease was released.
+    """
+    if never_sent:
+        confirmed = True
+    elif exc is not None:
+        confirmed = is_confirmed_rejection(exc)
+    else:
+        confirmed = order_confirmed_unfilled(resp)
+    if not confirmed:
+        return False
+    return release_directional_lease(wallet_id, ticker, owner, path=path)
+
+
+def directional_leases(
+    wallet_id: str, ticker: str, *, path: str | Path | None = None
+) -> list[dict[str, Any]]:
+    coord = StateCoordinator(path) if path is not None else StateCoordinator()
+    return coord.directional_leases(wallet_id, ticker)
