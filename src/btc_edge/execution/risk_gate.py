@@ -197,8 +197,44 @@ class RiskController:
         live_balance: float,
         is_maker: bool = False,
         personality: Any = None,
+        forced_side: str | None = None,
     ) -> RiskDecision:
-        buy_yes = model_prob_yes >= 0.5
+        """Gate a two-sided opportunity on NET EV, never on ``prob >= 0.5``.
+
+        With ``forced_side`` (``up``/``down``) only that side is evaluated — the
+        caller's strategy chose it and the gate must never flip it (a +EV underdog
+        stays an underdog). Without it, BOTH YES and NO are evaluated and the side
+        with the better fee-adjusted net edge is returned (an approved side always
+        beats a rejected one).
+        """
+        kw = dict(
+            venue=venue, model_prob_yes=model_prob_yes, yes_ask=yes_ask,
+            yes_bid=yes_bid, no_ask=no_ask, no_bid=no_bid,
+            live_balance=live_balance, is_maker=is_maker, personality=personality,
+        )
+        if forced_side is not None:
+            return self._evaluate_side(buy_yes=_normalize_side(forced_side) == "up", **kw)
+        up = self._evaluate_side(buy_yes=True, **kw)
+        down = self._evaluate_side(buy_yes=False, **kw)
+        if up.approved != down.approved:
+            return up if up.approved else down
+        return up if up.net_edge >= down.net_edge else down
+
+    def _evaluate_side(
+        self,
+        *,
+        buy_yes: bool,
+        venue: str,
+        model_prob_yes: float,
+        yes_ask: float,
+        yes_bid: float,
+        no_ask: float,
+        no_bid: float,
+        live_balance: float,
+        is_maker: bool = False,
+        personality: Any = None,
+    ) -> RiskDecision:
+        """Run every gate for ONE explicit side (no probability-based flip)."""
         win_prob = model_prob_yes if buy_yes else (1.0 - model_prob_yes)
         entry_price = yes_ask if buy_yes else no_ask
         opp_bid = yes_bid if buy_yes else no_bid
@@ -338,7 +374,10 @@ class RiskController:
 
         Reconstructs a minimal symmetric 2-cent book from the entry price so the
         fee-adjusted net-edge and price-cap gates apply uniformly to every entry.
+        The decision's own ``side`` is evaluated as-is (``forced_side``): the gate
+        never flips an underdog to the favourite because ``win_prob < 0.5``.
         """
+        side = _normalize_side(side)
         if side == "up":
             yes_ask = entry_price
             yes_bid = max(0.0, entry_price - 0.02)
@@ -352,6 +391,7 @@ class RiskController:
             yes_bid = 1.0 - no_ask
             model_prob_yes = 1.0 - win_prob
         return self.evaluate_signal(
+            forced_side=side,
             venue=venue,
             model_prob_yes=model_prob_yes,
             yes_ask=yes_ask,
