@@ -73,14 +73,19 @@ class WindowEvaluation:
 
 #: The constant ask the legacy recorder wrote when it had no live book quote.
 PLACEHOLDER_ASK = 0.52
+#: A side ask at/below 3c means the book was ALREADY pinned to the outcome: the
+#: pre-fix recorder captured the closing tick (e.g. 0.002 / 0.999), which leaks
+#: the settled result into EV. Such rows may still inform Brier, never P&L.
+PINNED_QUOTE_MAX_ASK = 0.03
 
 
 def has_executable_quote(w: WindowEvaluation) -> bool:
     """True only when ``w`` carries a REAL executable book quote.
 
     Rejects (a) a missing YES/NO ask, (b) an ask outside ``(0, 1)``, (c) the legacy
-    constant placeholder (both asks == 0.52 with no bids recorded), and (d) a
-    crossed side (bid > ask). Placeholder rows must never feed EV/promotion math:
+    constant placeholder (both asks == 0.52 with no bids recorded), (d) a
+    crossed side (bid > ask), and (e) a settlement-pinned closing tick (either
+    ask <= ``PINNED_QUOTE_MAX_ASK``). Placeholder rows must never feed EV/promotion math:
     a constant 52c ask fabricates P&L that no order could ever have realised.
     """
     up, down = w.market_ask_up, w.market_ask_down
@@ -92,6 +97,8 @@ def has_executable_quote(w: WindowEvaluation) -> bool:
         return False
     if not (0.0 < up < 1.0 and 0.0 < down < 1.0):
         return False
+    if min(up, down) <= PINNED_QUOTE_MAX_ASK + 1e-9:
+        return False  # settlement-pinned closing tick: look-ahead, not executable
     if (
         abs(up - PLACEHOLDER_ASK) < 1e-9
         and abs(down - PLACEHOLDER_ASK) < 1e-9

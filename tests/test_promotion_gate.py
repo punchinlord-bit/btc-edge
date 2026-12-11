@@ -188,3 +188,19 @@ def test_placeholder_quote_rows_are_excluded_from_gate():
     )
     assert not res.passed
     assert res.checks.get("sample_floor") is False
+
+
+def test_settlement_pinned_closing_quotes_are_not_executable():
+    """A closing-tick quote (0.002 / 0.999) already encodes the outcome: never EV."""
+    from btc_edge.ml.promotion_gate import has_executable_quote
+
+    def _w(up, dn, yb, nb):
+        return WindowEvaluation(window_start_sec=0, strike_price=1.0, close_price=1.0,
+                                outcome=0, regime="trend", features={"x1": 1.0},
+                                market_ask_up=up, market_ask_down=dn, yes_bid=yb, no_bid=nb)
+
+    assert not has_executable_quote(_w(0.002, 0.999, 0.001, 0.998))
+    assert not has_executable_quote(_w(0.999, 0.002, 0.998, 0.001))
+    assert not has_executable_quote(_w(0.03, 0.98, 0.02, 0.97))
+    assert has_executable_quote(_w(0.06, 0.95, 0.05, 0.94))   # extreme but tradable
+    assert has_executable_quote(_w(0.42, 0.59, 0.41, 0.58))
