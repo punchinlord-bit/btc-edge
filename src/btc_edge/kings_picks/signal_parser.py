@@ -64,6 +64,29 @@ _EXIT_FULL_RE = re.compile(
     re.I,
 )
 
+# EXIT ANCHOR (live-money guard). An exit SELLS every whale wallet's position, so
+# a bare exit verb is never enough: members' chat ("Oof started down, sold lost
+# 17...", "cut it", "sell now") parsed as a FULL EXIT (kings_signals row 5495).
+# Every real whale exit in the audit DB is a structured card ("Closed · DOWN ·
+# BTC 15-Minute | Exit: 25-30¢"), so an exit must carry the card's structure OR
+# an explicit market reference.
+_EXIT_CARD_RE = re.compile(
+    r"(?:\b(?:partly\s+|partially\s+)?closed\s*[·•|:]"
+    r"|\bexit\s*:\s*\d{1,3}(?:\s*[-–]\s*\d{1,3})?\s*(?:¢|c\b))",
+    re.I,
+)
+_EXIT_MARKET_REF_RE = re.compile(
+    r"\b(?:btc|eth|sol|xrp|gold|bitcoin|ethereum|solana|15[- ]?min(?:ute)?s?|15m|hourly"
+    r"|1h|60m|kx[a-z0-9]+(?:-[a-z0-9.]+)*)\b",
+    re.I,
+)
+
+
+def has_exit_anchor(text: str) -> bool:
+    """True when ``text`` carries a whale exit card's structure or names a market."""
+    return bool(text) and bool(_EXIT_CARD_RE.search(text) or _EXIT_MARKET_REF_RE.search(text))
+
+
 # ---------------------------------------------------------------------------
 # P&L RECAP GATE (live-money guard).
 #
@@ -172,6 +195,9 @@ def classify_exit_action(text: str) -> tuple[str, str | None]:
     # A settled-position P&L recap is a REPORT, not an order. Checked FIRST so a
     # recap's "Exit"/"close" wording can never liquidate the live book.
     if is_pnl_recap(text):
+        return ACTION_OPEN, None
+    # No card structure and no market named: chat, never an order to sell.
+    if not has_exit_anchor(text):
         return ACTION_OPEN, None
     if _EXIT_PARTIAL_RE.search(text):
         return ACTION_EXIT, EXIT_PARTIAL
