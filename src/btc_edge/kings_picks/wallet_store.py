@@ -381,11 +381,19 @@ def normalize_tier(tier: Any) -> str:
 
 
 def is_longshot_price(ask_price_cents: Any) -> bool:
-    """True when a contract's ask sits in the 15c-35c longshot band.
+    """True when a contract's ask sits AT OR BELOW the 35c longshot ceiling.
 
     Accepts a dollar fraction (``0.27``) or integer cents (``27``). This single
     predicate is what ``compute_sizing`` uses to force the 15% band, so the rule
     lives in exactly one place.
+
+    The floor of the 15c-35c band is DELIBERATELY NOT a lower bound here: a
+    contract priced 5c-14c is an even MORE extreme longshot than a 27c one, so
+    sizing it on the REGULAR 50% band (the old behaviour, which let sub-15c
+    calls fall through to the standard allocation) over-risks the wallet on the
+    riskiest tickets in the book. Anything at or below the 35c ceiling takes the
+    hard-capped 15% longshot band; sub-3c dust is still refused separately by the
+    executor's ``min_contract_price`` guard.
     """
     if ask_price_cents is None or isinstance(ask_price_cents, bool):
         return False
@@ -396,7 +404,7 @@ def is_longshot_price(ask_price_cents: Any) -> bool:
     if value <= 0:
         return False
     cents = value * 100.0 if value <= 1.0 else value
-    return LONGSHOT_MIN_PRICE_CENTS <= cents <= LONGSHOT_MAX_PRICE_CENTS
+    return 0 < cents <= LONGSHOT_MAX_PRICE_CENTS
 
 
 CALL_ID_SEPARATOR = "|"

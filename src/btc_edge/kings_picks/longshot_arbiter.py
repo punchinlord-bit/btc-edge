@@ -192,13 +192,15 @@ def classify_call_family(
     REGULAR, so a 27c call is always a longshot even when tagged experimental --
     the tighter 15% cap and the microstructure gate always win.
 
-    The whale's OWN ``🎯 Longshot`` tag also wins. A 0-5c entry sits BELOW the
-    15-35c price band, so without this it fell through to REGULAR — the riskiest
-    call in the book (the whale literally warns it "is expected to lose the
-    majority of the time") sized on the 50% band instead of the hard-capped 15%.
+    The whale's OWN ``🎯 Longshot`` tag also wins. A sub-15c entry sits BELOW the
+    15-35c price band; the price ceiling (35c) — not the 15c floor — is what
+    decides longshot membership, because a 5c-14c contract is an even MORE
+    extreme longshot than a 27c one. Sizing it on the REGULAR 50% band (the old
+    behaviour) over-risked the wallet on the riskiest tickets in the book, so any
+    call at or below the 35c ceiling is now hard-capped at 15%.
     """
     cents = _to_cents(ask_price_cents)
-    if cents is not None and LONGSHOT_MIN_CENTS <= cents <= LONGSHOT_MAX_CENTS:
+    if cents is not None and cents <= LONGSHOT_MAX_CENTS:
         return FAMILY_LONGSHOT
     if _LONGSHOT_TAG_RE.search(str(text or "")):
         return FAMILY_LONGSHOT
