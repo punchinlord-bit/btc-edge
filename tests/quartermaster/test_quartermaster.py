@@ -574,3 +574,14 @@ async def test_ai_timeout_fail_closed(tmp_path):
 
 
 
+
+
+def test_resp_filled_reads_v2_fixed_point_fill_count():
+    """Regression: a V2 exit ack (``fill_count_fp`` only) must not read as 0 sold."""
+    from btc_edge.quartermaster.supervisor import _resp_filled
+
+    assert _resp_filled({"order": {"order_id": "x", "fill_count_fp": "7.00"}}) == 7
+    assert _resp_filled({"order": {"order_id": "x", "filled_count": 4}}) == 4
+    assert _resp_filled({"orders": [{"fill_count_fp": "2.00"}]}) == 2
+    assert _resp_filled({"order": {"order_id": "x"}}) == 0
+    assert _resp_filled(None) == 0

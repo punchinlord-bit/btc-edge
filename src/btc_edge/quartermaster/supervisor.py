@@ -694,16 +694,14 @@ def _resp_order_id(resp: Any) -> str:
 
 
 def _resp_filled(resp: Any) -> int:
-    o = _resp_order(resp)
-    try:
-        return int(
-            o.get("filled_count")
-            or o.get("yes_fill_count")
-            or o.get("no_fill_count")
-            or 0
-        )
-    except (TypeError, ValueError):
-        return 0
+    """Filled count from ANY Kalshi order shape, incl. V2 ``fill_count_fp`` strings.
+
+    Reading only the legacy fields made a fully-sold exit look like 0 sold, so the
+    position stayed open and every retry re-used the same exit client_order_id.
+    """
+    from btc_edge.connectors.kalshi_client import _order_count
+
+    return _order_count(_resp_order(resp))
 
 
 def _resp_status(resp: Any) -> str:
