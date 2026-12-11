@@ -42,10 +42,18 @@ def test_normalize_position_rejects_empty():
 
 
 def test_take_profit_hard_tp():
+    # Profit exits need PROFIT_CONFIRM_TICKS (3) consecutive ticks: one thin or
+    # stale tick can never dump a position.
+    state = PositionState()
+    for _ in range(2):
+        d = evaluate_exit(side="yes", count=10, entry_cents=50,
+                          book=_book(0.91, 0.92), ttc_sec=120.0, state=state)
+        assert d.action == "hold" and d.reason_code == "PROFIT_CONFIRMING"
     d = evaluate_exit(side="yes", count=10, entry_cents=50,
-                      book=_book(0.91, 0.92), ttc_sec=120.0)
+                      book=_book(0.91, 0.92), ttc_sec=120.0, state=state)
     assert d.action == "sell"
     assert d.reason_code == "PROFIT_LOCK_TP"
+    assert d.sell_price_cents >= 50 + 2  # never below entry + fee buffer
 
 
 def test_bailout_drawdown_after_confirm_ticks():

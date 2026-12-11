@@ -68,6 +68,9 @@ class _FakeClient:
 
     async def create_order(self, ticker, side, action, count, price, **kwargs):
         self.sold.append((ticker, side, action, count, price))
+        # A real Kalshi IOC acknowledgement (fully filled).
+        return {"order": {"order_id": "o1", "status": "executed",
+                          "fill_count_fp": f"{count}.00"}}
 
 
 def _pos(ticker="KXETH15M-26DEC040000-00", side="yes", count=10, entry=50):
@@ -148,10 +151,13 @@ def test_persist_exit_writes_to_state_store(tmp_path):
     )
     pos = NormalizedPosition(ticker="KXETH15M-26DEC040000-00", side="yes",
                              count=10, entry_cents=50)
-    sentinel._persist_exit("ADMIN", pos, _d(), sell_count=10, price=0.90)
+    cid = "qm-sentinel:ADMIN:KXETH15M-26DEC040000-00:exit:0-1"
+    sentinel._persist_exit("ADMIN", pos, _d(), sell_count=10, price=0.90,
+                           filled_qty=10, status="executed", client_order_id=cid)
     # The order + settled position are persisted (real pulse numbers).
-    order = store.get_order_by_client_id("qm-sentinel:ADMIN:KXETH15M-26DEC040000-00:exit")
+    order = store.get_order_by_client_id(cid)
     assert order is not None
     assert order.action == "sell"
     assert order.filled_qty == 10
+    assert order.status == "executed"
     store.close()

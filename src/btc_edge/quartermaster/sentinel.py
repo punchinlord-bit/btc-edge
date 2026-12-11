@@ -61,6 +61,65 @@ PENDING_TTL_SEC = 15.0
 
 SHARK_MANAGED_SERIES = ("KXBTC15M",)
 
+# --- price-regime exit policy (all integer CENTS, env-overridable) -------------
+#: Entries at or below this are LONGSHOTS: no drawdown stop-loss (a mid-window
+#: dip is normal noise for a convex payoff); they exit only via a profitable TP.
+LONGSHOT_MAX_ENTRY_CENTS = 35
+#: Profit-lock may only ARM once the bid clears entry by this cushion (fees +
+#: spread), so a favourite bought at 80c can never be "profit-locked" at a loss.
+MIN_PROFIT_CUSHION_CENTS = 6
+#: Hard floor for every profit-taking exit limit: ``entry + FEE_BUFFER``. A
+#: take-profit rule can never realize a loss.
+FEE_BUFFER_CENTS = 2
+#: Consecutive ticks a profit-exit condition must hold (mirrors CONFIRM_TICKS) so
+#: one thin/stale tick can never dump a position.
+PROFIT_CONFIRM_TICKS = 3
+#: Never sell into a bid at/below this (1c bid cliff): holding has more EV.
+SALVAGE_FLOOR_CENTS = 3
+#: Max spread allowed for a profit / longshot exit.
+MAX_EXIT_SPREAD_CENTS = 12
+#: Longshot take-profit trigger: ``bid >= max(entry * MULT, entry + MIN_GAIN)``.
+LONGSHOT_TP_MULT = 2.0
+LONGSHOT_TP_MIN_GAIN_CENTS = 25
+
+
+def _env_num(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, default))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def longshot_max_entry_cents() -> int:
+    return int(_env_num("QM_LONGSHOT_MAX_ENTRY_CENTS", LONGSHOT_MAX_ENTRY_CENTS))
+
+
+def min_profit_cushion_cents() -> int:
+    return int(_env_num("QM_MIN_PROFIT_CUSHION_CENTS", MIN_PROFIT_CUSHION_CENTS))
+
+
+def fee_buffer_cents() -> int:
+    return int(_env_num("QM_FEE_BUFFER_CENTS", FEE_BUFFER_CENTS))
+
+
+def profit_confirm_ticks() -> int:
+    return max(1, int(_env_num("QM_PROFIT_CONFIRM_TICKS", PROFIT_CONFIRM_TICKS)))
+
+
+def salvage_floor_cents() -> int:
+    return int(_env_num("QM_SALVAGE_FLOOR_CENTS", SALVAGE_FLOOR_CENTS))
+
+
+def max_exit_spread_cents() -> int:
+    return int(_env_num("QM_MAX_EXIT_SPREAD_CENTS", MAX_EXIT_SPREAD_CENTS))
+
+
+def longshot_tp_cents(entry_cents: int) -> int:
+    """Bid at which a longshot may take profit (strictly above entry)."""
+    mult = _env_num("QM_LONGSHOT_TP_MULT", LONGSHOT_TP_MULT)
+    gain = int(_env_num("QM_LONGSHOT_TP_MIN_GAIN_CENTS", LONGSHOT_TP_MIN_GAIN_CENTS))
+    return max(int(round(entry_cents * mult)), entry_cents + gain, entry_cents + 1)
+
 
 def dry_run_enabled() -> bool:
     return os.getenv("SENTINEL_DRY_RUN", "true").strip().lower() in (
@@ -157,6 +216,8 @@ class PositionState:
     hwm_bid_cents: int = 0
     below_ticks: int = 0
     profit_armed: bool = False
+    #: Consecutive ticks a profit-exit (TP / trail / longshot TP) condition held.
+    profit_ticks: int = 0
 
 
 @dataclass(slots=True)
@@ -322,30 +383,96 @@ def _hold(state: PositionState, code: str, reason: str = "") -> SentinelDecision
 
 
 def _sell(state: PositionState, code: str, side: str, count: int, book: Any,
-          reason: str = "") -> SentinelDecision:
+          reason: str = "", floor_cents: int = 0) -> SentinelDecision:
+    """Sell decision. ``floor_cents`` (profit exits) floors the limit price."""
+    price = sell_price_capped(book, side)
+    if floor_cents > 0:
+        price = max(price, floor_cents)
     return SentinelDecision(
         "sell", code, reason=reason, side=side, sell_count=count,
-        sell_price_cents=sell_price_capped(book, side), state=state,
+        sell_price_cents=price, state=state,
     )
+
+
+def _side_depth(book: Any, side: str, levels: int = 3) -> float:
+    """Top-of-book depth on the CONTRACT's own bid ladder.
+
+    A NO contract's bids are the YES asks, so use ``book.asks`` for ``no`` when
+    the book carries them (falls back to ``book.bids``).
+    """
+    ladder_name = "asks" if side == "no" and getattr(book, "asks", None) else "bids"
+    try:
+        return sum(float(lvl.size) for lvl in getattr(book, ladder_name)[:levels])
+    except (TypeError, AttributeError):
+        return 0.0
+
+
+def _exit_liquidity_ok(book: Any, side: str) -> bool:
+    """Spread + depth sanity for a profit / longshot exit (no ttc bypass)."""
+    return (
+        _spread_cents(book, side) <= max_exit_spread_cents()
+        and _side_depth(book, side) >= MIN_BID_DEPTH
+    )
+
+
+def _confirmed_profit_exit(state: PositionState, code: str, side: str, count: int,
+                           book: Any, bid: int, entry_cents: int,
+                           reason: str) -> SentinelDecision:
+    """Gate one profit-exit tick: confirm ticks + liquidity + no-loss floor.
+
+    INVARIANT: the limit price is never below ``entry + FEE_BUFFER`` and the
+    bid must already clear that floor, so a take-profit can never realize a loss.
+    """
+    state.profit_ticks += 1
+    floor = entry_cents + fee_buffer_cents()
+    if bid < floor:
+        return _hold(state, "PROFIT_BELOW_FLOOR",
+                     f"bid {bid}c below no-loss floor {floor}c")
+    if state.profit_ticks < profit_confirm_ticks():
+        return _hold(state, "PROFIT_CONFIRMING",
+                     f"{code} tick {state.profit_ticks}/{profit_confirm_ticks()}")
+    if not _exit_liquidity_ok(book, side):
+        return _hold(state, "PROFIT_ILLIQUID",
+                     f"spread {_spread_cents(book, side)}c / thin bid book")
+    return _sell(state, code, side, count, book, reason, floor_cents=floor)
 
 
 def _endgame_decision(side: str, count: int, book: Any, ttc_sec: float,
                       spot_winning: Optional[bool], spot_danger: Optional[bool],
-                      spot_adverse: bool, state: PositionState) -> SentinelDecision:
+                      spot_adverse: bool, state: PositionState,
+                      entry_cents: int = 0) -> SentinelDecision:
     bid = _bid_cents(book, side)
+    # A longshot only ever exits at a profit, even in the endgame.
+    longshot = 0 < entry_cents <= longshot_max_entry_cents()
+    profitable = bid >= entry_cents + fee_buffer_cents()
     if bid >= WIN_HOLD_BID_CENTS and spot_winning is True and spot_danger is False:
         return _hold(state, "ENDGAME_HOLD_WIN", "winner safely past strike")
-    if spot_danger is True and bid >= WIN_SWEEP_BID_CENTS:
+    if spot_danger is True and bid >= WIN_SWEEP_BID_CENTS and (profitable or not longshot):
         return _sell(state, "ENDGAME_DANGER_SWEEP", side, count, book,
                      f"spot within danger buffer (bid {bid}c)")
     if (
         ttc_sec <= COINFLIP_TTC_SEC
         and COINFLIP_LOW_CENTS <= bid <= COINFLIP_HIGH_CENTS
         and spot_adverse
+        and (profitable or not longshot)
     ):
         return _sell(state, "ENDGAME_COINFLIP_SWEEP", side, count, book,
                      f"coin-flip + adverse momentum (bid {bid}c)")
     return _hold(state, "ENDGAME_HOLD", f"endgame hold (bid {bid}c)")
+
+
+def _longshot_decision(side: str, count: int, entry_cents: int, book: Any, bid: int,
+                       state: PositionState) -> SentinelDecision:
+    """Longshot regime: NO drawdown stop; exit ONLY via a profitable take-profit."""
+    state.below_ticks = 0
+    tp_at = longshot_tp_cents(entry_cents)
+    if bid >= tp_at or bid >= HARD_TP_CENTS:
+        return _confirmed_profit_exit(
+            state, "LONGSHOT_TP", side, count, book, bid, entry_cents,
+            f"longshot TP (bid {bid}c >= {tp_at}c, entry {entry_cents}c)",
+        )
+    state.profit_ticks = 0
+    return _hold(state, "LONGSHOT_HOLD", f"longshot hold (bid {bid}c, TP at {tp_at}c)")
 
 
 def evaluate_exit(
@@ -360,7 +487,14 @@ def evaluate_exit(
     spot_adverse: bool = False,
     state: Optional[PositionState] = None,
 ) -> SentinelDecision:
-    """Decide hold-vs-sell for one held position against the live book (pure)."""
+    """Decide hold-vs-sell for one held position against the live book (pure).
+
+    Regimes: entries ``<= LONGSHOT_MAX_ENTRY_CENTS`` never stop out (profit-only
+    exit); core/favourite entries keep the confirmed drawdown bailout, and their
+    profit-lock only arms once the bid clears ``entry + MIN_PROFIT_CUSHION``.
+    A position with an UNKNOWN entry (``entry_cents <= 0``) never profit-locks,
+    because no-loss cannot be proven.
+    """
     state = state or PositionState()
     bid = _bid_cents(book, side)
     if bid <= 0:
@@ -371,22 +505,43 @@ def evaluate_exit(
     if ttc_sec <= ENDGAME_TTC_SEC:
         return _endgame_decision(
             side, count, book, ttc_sec, spot_winning, spot_danger, spot_adverse, state,
+            entry_cents=entry_cents,
         )
 
-    armed = (
-        bid >= PROFIT_LOCK_MIN_BID_CENTS
-        or (entry_cents > 0 and bid >= int(entry_cents * PROFIT_LOCK_MULT))
-    )
-    if armed or state.profit_armed:
-        state.profit_armed = True
+    # Illiquid bid cliff: selling at ~1c realizes nothing; hold to settlement.
+    if bid <= salvage_floor_cents():
+        state.below_ticks = 0
+        state.profit_ticks = 0
+        return _hold(state, "BID_CLIFF", f"bid {bid}c at/below salvage floor")
+
+    if 0 < entry_cents <= longshot_max_entry_cents():
+        return _longshot_decision(side, count, entry_cents, book, bid, state)
+
+    # --- core / favourite: profit lock (genuine profit only) -----------------
+    if entry_cents > 0:
+        arm_at = max(
+            min(PROFIT_LOCK_MIN_BID_CENTS, int(entry_cents * PROFIT_LOCK_MULT)),
+            entry_cents + min_profit_cushion_cents(),
+        )
+        if bid >= arm_at:
+            state.profit_armed = True
+    if state.profit_armed and entry_cents > 0:
+        code, why = "", ""
         if bid >= HARD_TP_CENTS:
-            return _sell(state, "PROFIT_LOCK_TP", side, count, book,
-                         f"hard TP (bid {bid}c >= {HARD_TP_CENTS}c)")
-        trail = TRAIL_TIGHT_PCT if ttc_sec <= TIGHTEN_TTC_SEC else TRAIL_PCT
-        stop = int(state.hwm_bid_cents * trail)
-        if bid <= stop:
-            return _sell(state, "PROFIT_LOCK_TRAIL", side, count, book,
-                         f"trailing stop (bid {bid}c <= {stop}c)")
+            code, why = "PROFIT_LOCK_TP", f"hard TP (bid {bid}c >= {HARD_TP_CENTS}c)"
+        else:
+            trail = TRAIL_TIGHT_PCT if ttc_sec <= TIGHTEN_TTC_SEC else TRAIL_PCT
+            stop = int(state.hwm_bid_cents * trail)
+            if bid <= stop:
+                code, why = "PROFIT_LOCK_TRAIL", f"trailing stop (bid {bid}c <= {stop}c)"
+        if code:
+            d = _confirmed_profit_exit(state, code, side, count, book, bid, entry_cents, why)
+            if d.action == "sell" or d.reason_code != "PROFIT_BELOW_FLOOR":
+                return d
+            # Profit evaporated below the floor: fall through to the bailout path.
+            state.profit_ticks = 0
+        else:
+            state.profit_ticks = 0
 
     if _drawdown_triggered(bid, state.hwm_bid_cents, entry_cents):
         state.below_ticks += 1
@@ -401,6 +556,30 @@ def evaluate_exit(
         return _sell(state, "BAILOUT_DRAWDOWN", side, count, book,
                      f"sustained fade (bid {bid}c, hwm {state.hwm_bid_cents}c)")
     return _hold(state, "HOLD", f"hold (bid {bid}c)")
+
+def parse_exit_fill(resp: Any, requested: int) -> tuple[int, str, str | None]:
+    """``(filled_qty, status, order_id)`` from a Kalshi IOC order response.
+
+    Status: ``executed`` when ``filled >= requested``, ``partial`` when
+    ``0 < filled < requested``, ``unfilled`` when nothing traded (including an
+    empty/unknown response — a fill is never assumed).
+    """
+    from btc_edge.connectors.kalshi_client import _order_meta
+
+    meta = _order_meta(resp) if resp is not None else {}
+    try:
+        filled = int(meta.get("filled_count") or 0)
+    except (TypeError, ValueError):
+        filled = 0
+    filled = max(0, min(filled, int(requested)))
+    if filled >= int(requested) > 0:
+        status = "executed"
+    elif filled > 0:
+        status = "partial"
+    else:
+        status = "unfilled"
+    return filled, status, meta.get("order_id")
+
 
 # --- orchestration ------------------------------------------------------------
 def _default_shark_owned(pos: NormalizedPosition) -> bool:
@@ -518,6 +697,22 @@ class QuartermasterSentinel:
         )
         self._states: dict[tuple[str, str], PositionState] = {}
         self._last_in_endgame = False
+        #: Tickers whose market already closed (settled). Skipped every cycle.
+        self._expired_tickers: set[str] = set()
+        #: Rate-limits the "no close time" warning (per ticker, 5 min).
+        self._ttc_warn = CooldownTracker(300.0, now_fn=self.now_fn)
+        #: Per-process attempt counter for unique exit client_order_ids.
+        self._exit_attempt = 0
+
+    def _prune_expired(self, ticker: str) -> None:
+        """Drop a closed market from active tracking (bounded set)."""
+        if ticker not in self._expired_tickers:
+            logger.info("sentinel: %s is closed/settled; pruning from tracking", ticker)
+        if len(self._expired_tickers) > 5000:
+            self._expired_tickers.clear()
+        self._expired_tickers.add(ticker)
+        for key in [k for k in self._states if k[1] == ticker]:
+            self._states.pop(key, None)
 
     def _state(self, wallet: str, ticker: str) -> PositionState:
         key = (wallet, ticker)
@@ -580,14 +775,49 @@ class QuartermasterSentinel:
             logger.warning("sentinel: strike fetch failed for %s: %s", ticker, exc)
             return None
 
-    def _ttc(self, close_ts: Any, now: float) -> float:
-        try:
+    @staticmethod
+    def _close_epoch(close_ts: Any) -> Optional[float]:
+        """Close time as epoch seconds from epoch s/ms or an ISO-8601 string.
+
+        Kalshi's ``get_market`` returns ``close_time`` as ISO-8601
+        (``2026-12-04T00:00:00Z``). Returns ``None`` when missing/unparseable —
+        NEVER a fabricated value.
+        """
+        if close_ts is None or isinstance(close_ts, bool):
+            return None
+        if isinstance(close_ts, (int, float)):
             ts = float(close_ts)
-            if ts > 1e12:
-                ts /= 1000.0
-            return max(0.0, ts - now)
-        except (TypeError, ValueError):
-            return 0.0
+        else:
+            raw = str(close_ts).strip()
+            if not raw:
+                return None
+            try:
+                ts = float(raw)
+            except ValueError:
+                from datetime import datetime, timezone
+
+                try:
+                    dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                except ValueError:
+                    return None
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.timestamp()
+        if ts > 1e12:
+            ts /= 1000.0
+        return ts if ts > 0 else None
+
+    def _ttc(self, close_ts: Any, now: float) -> Optional[float]:
+        """Seconds to close, or ``None`` when the close time is unknown.
+
+        Fail-closed: an unknown close time must NEVER read as ``ttc=0`` (that
+        used to force endgame rules onto every position mid-window). A negative
+        value means the market already closed.
+        """
+        ts = self._close_epoch(close_ts)
+        if ts is None:
+            return None
+        return ts - now
 
     # -- main tick -------------------------------------------------------------
     async def run_once(self) -> list[SentinelDecision]:
@@ -614,11 +844,24 @@ class QuartermasterSentinel:
                     continue
                 if self.lock.is_locked(wallet, pos.ticker, now):
                     continue
+                if pos.ticker in self._expired_tickers:
+                    continue  # settled/closed market: never re-evaluated
+                strike_info = await self._strike_info(pos.ticker)
+                ttc = self._ttc(strike_info.get("close_ts") if strike_info else None, now)
+                if ttc is None:
+                    # Fail closed: no close time -> no exit rules this cycle.
+                    if self._ttc_warn.ready(pos.ticker):
+                        logger.warning(
+                            "sentinel: no close time for %s %s; skipping exit evaluation",
+                            wallet, pos.ticker,
+                        )
+                    continue
+                if ttc <= 0:
+                    self._prune_expired(pos.ticker)
+                    continue
                 book = await self._book(client, pos.ticker, books)
                 if book is None:
                     continue
-                strike_info = await self._strike_info(pos.ticker)
-                ttc = self._ttc(strike_info.get("close_ts") if strike_info else None, now)
                 if ttc <= ENDGAME_TTC_SEC:
                     in_endgame = True
                 strike = strike_info.get("strike") if strike_info else None
@@ -658,7 +901,6 @@ class QuartermasterSentinel:
         if sell_count <= 0:
             return
         price = d.sell_price_cents / 100.0
-        cid = f"qm-sentinel:{wallet}:{pos.ticker}:exit"
         key = f"{wallet}:{pos.ticker}"
 
         # Autonomous live requires BOTH the global ALLOW_LIVE_TRADING gate AND
@@ -677,19 +919,29 @@ class QuartermasterSentinel:
         if not self._exec_cooldown.ready(key):
             logger.info("sentinel: exec cooldown active for %s", key)
             return
+        # A NEW client_order_id per attempt: Kalshi rejects a reused id, so a
+        # retry after a partial IOC fill must never collide with the first one.
+        cid = self._exit_client_order_id(wallet, pos.ticker)
         try:
-            await client.create_order(
+            resp = await client.create_order(
                 pos.ticker, pos.side, "sell", sell_count, price,
                 order_type="ioc", reduce_only=True, client_order_id=cid,
                 lane="whale",
             )
+            filled_qty, status, order_id = parse_exit_fill(resp, sell_count)
             logger.info(
-                "sentinel: SOLD %s %s %s x%d @ %.2f (%s)",
-                wallet, pos.ticker, pos.side, sell_count, price, d.reason_code,
+                "sentinel: exit %s %s %s %s %d/%d @ %.2f (%s) cid=%s",
+                status.upper(), wallet, pos.ticker, pos.side, filled_qty, sell_count,
+                price, d.reason_code, cid,
             )
-            self._persist_exit(wallet, pos, d, sell_count, price)
-            # ONE clean alert — only because an exit order was actually placed.
-            await self._alert(wallet, pos, d, sell_count, spot, strike, would=False)
+            self._persist_exit(
+                wallet, pos, d, sell_count, price,
+                filled_qty=filled_qty, status=status, client_order_id=cid,
+                order_id=order_id or "",
+            )
+            # Alert ONLY on a real fill — an unfilled IOC sold nothing.
+            if filled_qty > 0:
+                await self._alert(wallet, pos, d, filled_qty, spot, strike, would=False)
         except Exception as exc:  # noqa: BLE001
             # Surface the EXACT Kalshi rejection reason (e.g. the 400 body), not
             # just "Client error '400 Bad Request'", so a mispriced/oversized exit
@@ -733,33 +985,47 @@ class QuartermasterSentinel:
             sell_count, d.reason_code,
         )
 
+    def _exit_client_order_id(self, wallet: str, ticker: str) -> str:
+        """Unique per attempt: deterministic prefix + ms timestamp + counter."""
+        self._exit_attempt += 1
+        ms = int(self.now_fn() * 1000)
+        return f"qm-sentinel:{wallet}:{ticker}:exit:{ms}-{self._exit_attempt}"
+
     def _persist_exit(
         self, wallet: str, pos: NormalizedPosition, d: SentinelDecision,
-        sell_count: int, price: float,
+        sell_count: int, price: float, *, filled_qty: int, status: str,
+        client_order_id: str, order_id: str | None = None,
     ) -> None:
-        """Persist the executed exit into ``quartermaster.db`` (real pulse numbers)."""
+        """Persist one exit ATTEMPT into ``quartermaster.db`` with its TRUE fill.
+
+        ``status`` is ``executed`` (fully filled), ``partial`` or ``unfilled``;
+        ``filled_qty`` is what Kalshi actually reported. The position is only
+        marked SETTLED when the exit fully filled.
+        """
         if self.state_store is None:
             return
         try:
             from btc_edge.quartermaster.models import OrderRecord, PositionRecord, QuartermasterState
 
             now_ms = int(self.now_fn() * 1000)
-            cid = f"qm-sentinel:{wallet}:{pos.ticker}:exit"
             self.state_store.record_order(OrderRecord(
-                client_order_id=cid,
+                client_order_id=client_order_id,
+                order_id=order_id or "",
                 signal_id=f"sentinel:{pos.ticker}:{pos.side}",
                 wallet_id=wallet,
                 ticker=pos.ticker,
                 side=pos.side,
                 action="sell",
                 requested_qty=sell_count,
-                filled_qty=sell_count,
+                filled_qty=int(filled_qty),
                 price_cents=d.sell_price_cents,
-                status="executed",
+                status=status,
                 reason_code=d.reason_code,
                 entry_price_cents=pos.entry_cents,
                 created_at_ms=now_ms,
             ))
+            if status != "executed":
+                return
             self.state_store.upsert_position(PositionRecord(
                 signal_id=f"sentinel:{pos.ticker}:{pos.side}",
                 wallet_id=wallet,
@@ -826,6 +1092,7 @@ __all__ = [
     "live_gate_open",
     "normalize_position",
     "normalize_wallet",
+    "parse_exit_fill",
     "sell_price_capped",
     "spot_is_danger",
     "spot_is_winning",
