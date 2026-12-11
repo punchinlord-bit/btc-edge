@@ -104,6 +104,19 @@ def has_executable_quote(w: WindowEvaluation) -> bool:
     return not (w.no_bid is not None and float(w.no_bid) > down + 1e-9)
 
 
+def entry_fee(w: WindowEvaluation, price: float) -> float:
+    """Per-contract taker fee for entering ``w`` at ``price`` (P2-1).
+
+    Kalshi windows use the exact quadratic fee at the side's own ask; other
+    venues keep the row's recorded flat ``fee_rate``.
+    """
+    from btc_edge.backtest.fee_models import is_kalshi_venue, kalshi_taker_fee_per_contract
+
+    if is_kalshi_venue(w.market_key):
+        return kalshi_taker_fee_per_contract(price)
+    return float(w.fee_rate)
+
+
 def executable_windows(windows: list[WindowEvaluation]) -> list[WindowEvaluation]:
     """Drop placeholder / quote-less rows (logged) before any EV computation."""
     kept = [w for w in windows if has_executable_quote(w)]
@@ -180,9 +193,9 @@ def _simulate(
         brier_sum += (p_up - w.outcome) ** 2
 
         if p_up >= 0.5:
-            profit = (w.outcome - w.market_ask_up) - w.fee_rate
+            profit = (w.outcome - w.market_ask_up) - entry_fee(w, w.market_ask_up)
         else:
-            profit = ((1.0 - w.outcome) - w.market_ask_down) - w.fee_rate
+            profit = ((1.0 - w.outcome) - w.market_ask_down) - entry_fee(w, w.market_ask_down)
         ev_sum += profit
 
         if w.regime in regime_count:
@@ -291,7 +304,8 @@ class PromotionGate:
             # No champion yet: baseline is a constant 0.5 (always bet up).
             k_brier = sum((0.5 - w.outcome) ** 2 for w in oos_windows) / len(oos_windows)
             k_ev = sum(
-                (w.outcome - w.market_ask_up) - w.fee_rate for w in oos_windows
+                (w.outcome - w.market_ask_up) - entry_fee(w, w.market_ask_up)
+                for w in oos_windows
             ) / len(oos_windows)
         result.champion_brier = k_brier
         result.champion_net_ev = k_ev

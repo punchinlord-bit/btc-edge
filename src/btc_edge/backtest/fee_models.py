@@ -27,7 +27,25 @@ def polymarket_maker_fee(shares: float, price: float) -> float:
 
 def kalshi_taker_fee(contracts: float, price: float) -> float:
     raw = KALSHI_TAKER_FEE_SCALE * contracts * price * (1.0 - price) * 100
-    return math.ceil(raw) / 100.0
+    # ``- 1e-9`` keeps float noise (e.g. 2.0000000000000004) from rounding a whole
+    # cent up to the next one.
+    return max(0, math.ceil(raw - 1e-9)) / 100.0
+
+
+def kalshi_taker_fee_per_contract(price: float, contracts: int = 1) -> float:
+    """Kalshi's quadratic taker fee per contract, with the per-order cent round-up.
+
+    ``ceil(0.07 * C * P * (1 - P) * 100) / 100 / C`` — e.g. 2c on a single 50c
+    contract (1.75c rounded up). Defaults to ``C=1``: the gate prices one contract,
+    which is exact for the Shark's 1-few contract tickets and conservative above.
+    """
+    c = max(1, int(contracts))
+    return kalshi_taker_fee(c, float(price)) / c
+
+
+def is_kalshi_venue(venue: str) -> bool:
+    """``kalshi`` plus the ``kalshi_eth`` / ``kalshi_sol`` / ``kalshi_gld`` engines."""
+    return str(venue or "").strip().lower().startswith("kalshi")
 
 
 def kalshi_maker_fee(contracts: float, price: float) -> float:
@@ -36,7 +54,7 @@ def kalshi_maker_fee(contracts: float, price: float) -> float:
 
 def taker_fee(venue: str, size: float, price: float) -> float:
     """Taker fee for a given venue (``kalshi`` or ``polymarket``)."""
-    if venue == "kalshi":
+    if is_kalshi_venue(venue):
         return kalshi_taker_fee(size, price)
     return polymarket_taker_fee(size, price)
 

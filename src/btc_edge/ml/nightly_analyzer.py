@@ -28,6 +28,7 @@ from typing import Any
 from btc_edge.ml.promotion_gate import (
     REGIMES,
     WindowEvaluation,
+    entry_fee,
     has_executable_quote,
     predict_prob,
 )
@@ -161,11 +162,13 @@ def _score(
             continue
 
         if p_up >= 0.5:
-            edge = p_up - w.market_ask_up - w.fee_rate
-            profit = w.outcome - w.market_ask_up - w.fee_rate
+            fee = entry_fee(w, w.market_ask_up)
+            edge = p_up - w.market_ask_up - fee
+            profit = w.outcome - w.market_ask_up - fee
         else:
-            edge = (1.0 - p_up) - w.market_ask_down - w.fee_rate
-            profit = (1.0 - w.outcome) - w.market_ask_down - w.fee_rate
+            fee = entry_fee(w, w.market_ask_down)
+            edge = (1.0 - p_up) - w.market_ask_down - fee
+            profit = (1.0 - w.outcome) - w.market_ask_down - fee
         if edge < min_edge:
             continue
 

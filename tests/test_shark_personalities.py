@@ -199,9 +199,10 @@ def test_submit_shark_fanout_personality_gate(tmp_path):
         equity_by_account={"TURTLE_USER": 100.0, "BLOOD_USER": 100.0},
         cash_by_account={"TURTLE_USER": 100.0, "BLOOD_USER": 100.0},
         spot_last_update_ts=__import__("time").time(),
-        risk_controller=gate, venue="kalshi", win_prob=0.55, is_maker=True,
+        risk_controller=gate, venue="kalshi", win_prob=0.54, is_maker=True,
     ))
-    # Only the Blood account's personality approves the 3.25%-edge signal.
+    # Only the Blood account's personality approves the 4%-edge maker signal
+    # (below Turtle's 5% floor; no double-counted half-spread since P2-2).
     assert "BLOOD_USER" in submitted
     assert "TURTLE_USER" not in submitted
     assert "TURTLE_USER" in result.get("rejected_by_personality", {})

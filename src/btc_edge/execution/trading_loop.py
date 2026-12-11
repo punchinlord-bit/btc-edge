@@ -1242,6 +1242,16 @@ class TradingLoop:
         # Record the resolved window to the OOS ledger (the "brain").
         book_quote = (window or {}).get("book_quote")
         w_floor_strike = (window or {}).get("floor_strike")
+        # P2-1: record Kalshi's quadratic taker fee at the live YES ask (EV
+        # consumers recompute it per side); legacy flat 0.015 only without a quote.
+        from btc_edge.backtest.fee_models import kalshi_taker_fee_per_contract
+
+        _yes_ask = (book_quote or {}).get("yes_ask")
+        w_fee_rate = (
+            kalshi_taker_fee_per_contract(float(_yes_ask))
+            if self._is_kalshi_venue(venue) and _yes_ask and 0.0 < float(_yes_ask) < 1.0
+            else 0.015
+        )
         self.registry.record_window(WindowEvaluation(
             window_start_sec=(int(time.time()) // tf) * tf,
             strike_price=open_price,
@@ -1256,7 +1266,7 @@ class TradingLoop:
             no_bid=(book_quote or {}).get("no_bid"),
             spread_cents=(book_quote or {}).get("spread_cents"),
             floor_strike=w_floor_strike,
-            fee_rate=0.015,
+            fee_rate=w_fee_rate,
         ))
 
         # Direct online learning — no champion/challenger gate.

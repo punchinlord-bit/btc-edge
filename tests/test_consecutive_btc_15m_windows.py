@@ -49,8 +49,9 @@ def _armed_store(tmp_path) -> WalletConfigStore:
 
 # A signal whose ~2-4% net edge is above Blood (1%) and Hunter (1.5%) but below
 # Turtle (5%) — so it cleanly splits the three personalities every window,
-# regardless of maker/taker friction.
-_SIGNAL = {"side": "up", "win_prob": 0.55, "entry_price": 0.50}
+# regardless of maker/taker friction. (0.54 @ 50c = 4% maker / 2% taker edge now
+# that the half-spread is no longer double-counted on top of the ask — P2-2.)
+_SIGNAL = {"side": "up", "win_prob": 0.54, "entry_price": 0.50}
 
 
 def test_consecutive_windows_personality_decisions(tmp_path):

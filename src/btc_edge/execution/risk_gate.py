@@ -5,7 +5,7 @@ Implements the two quant-execution fixes:
 * **Polymarket adverse selection** — hard price ceiling (never buy > 0.72) stops
   the "85-90c lock" trap where one wick wipes out 8 prior wins.
 * **Kalshi fee churn** — a fee-adjusted minimum net EV (+4.5%) stops the model from
-  firing tiny low-conviction bets that the taker fee + half-spread eats alive.
+  firing tiny low-conviction bets that the quadratic taker fee eats alive.
 
 A signal below the minimum bet dollars (or a venue with a $0 balance) flips into
 ``SHADOW`` mode: it is logged and later graded (Brier) but never routed to the
@@ -173,16 +173,20 @@ class RiskController:
     def estimate_friction(
         self, venue: str, ask_price: float, bid_price: float, is_maker: bool = False
     ) -> float:
-        """Fee + half-spread drag per contract.
+        """Per-contract friction ON TOP of ``ask_price`` (the entry price).
 
-        Kalshi taker fee peaks at 0.07 * P * (1-P); a post-only MAKER order pays $0
-        taker fee (``is_maker=True``), so only the half-spread drag applies. Polymarket
-        has a lighter direct fee but wider book-sweep slippage on 15m markets.
+        Kalshi (BTC/ETH/SOL/GLD engines): the exact quadratic taker fee
+        ``ceil(0.07 * C * P * (1-P) * 100) / 100`` per contract (P2-1); a post-only
+        MAKER order pays $0. NO half-spread is added (P2-2): ``ask_price`` is already
+        the price we pay — crossing the spread is in the entry, so adding half of it
+        again double-counted it. Polymarket keeps its lighter direct fee plus a
+        half-spread proxy for its wider book-sweep slippage on 15m markets.
         """
+        from btc_edge.backtest.fee_models import is_kalshi_venue, kalshi_taker_fee_per_contract
+
+        if is_kalshi_venue(venue):
+            return 0.0 if is_maker else kalshi_taker_fee_per_contract(ask_price)
         half_spread = max(0.005, (ask_price - bid_price) / 2.0)
-        if venue == "kalshi":
-            taker_fee = 0.0 if is_maker else 0.07 * ask_price * (1.0 - ask_price)
-            return taker_fee + half_spread
         return 0.02 * ask_price * (1.0 - ask_price) + half_spread
 
     def evaluate_signal(
