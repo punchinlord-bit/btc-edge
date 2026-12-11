@@ -115,6 +115,12 @@ def save_registry(session: Any, registry: Registry) -> None:
                 regime=w.regime,
             )
             session.add(row)
+        # FULL upsert: a re-recorded window must never keep another window's
+        # strike/close/outcome under the same key (one-time relabel transition).
+        row.strike_price = w.strike_price
+        row.close_price = w.close_price
+        row.outcome = w.outcome
+        row.regime = w.regime
         row.features_json = json.dumps(w.features)
         row.market_ask_up = w.market_ask_up
         row.market_ask_down = w.market_ask_down

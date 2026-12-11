@@ -283,6 +283,18 @@ def _shark_scale_multiplier() -> float:
         return 0.25
 
 
+def _settled_window_start(window: dict[str, Any] | None, tf: int) -> int:
+    """Start of the window being recorded: its own ``window_ts`` when known, else
+    the window before ``now`` (settlement runs on the next window's first tick)."""
+    ts = (window or {}).get("window_ts")
+    if ts is not None:
+        try:
+            return int(ts)
+        except (TypeError, ValueError):
+            pass
+    return (int(time.time()) // int(tf)) * int(tf) - int(tf)
+
+
 def _recorded_book_quote(window: dict[str, Any] | None) -> dict[str, Any] | None:
     """The executable quote to record for a resolved window.
 
@@ -1300,7 +1312,10 @@ class TradingLoop:
             else 0.015
         )
         self.registry.record_window(WindowEvaluation(
-            window_start_sec=(int(time.time()) // tf) * tf,
+            # The SETTLED window's own start. ``_settle_window`` runs on the first
+            # tick of the NEXT window, so ``now // tf`` labelled every row with the
+            # following window's start (off by one window).
+            window_start_sec=_settled_window_start(window, tf),
             strike_price=open_price,
             close_price=spot,
             outcome=1 if outcome >= 0.5 else 0,

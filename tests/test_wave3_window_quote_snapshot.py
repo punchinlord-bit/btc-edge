@@ -139,3 +139,56 @@ def test_snapshot_decision_quote_rejects_old_quote():
     loop = SimpleNamespace(_windows={(900, "kalshi"): w}, DECISION_QUOTE_MAX_AGE_S=5.0)
     TradingLoop._snapshot_decision_quote(loop, 900, "kalshi", SimpleNamespace(side="up", strategy="x"))
     assert w.get("decision_quote") is None
+
+
+# --- window label: the SETTLED window's own start (not the next window's) --------
+
+def test_window_label_is_settled_window_start():
+    from btc_edge.execution.trading_loop import _settled_window_start
+
+    assert _settled_window_start({"window_ts": WTS}, 900) == WTS
+    import time as _t
+
+    now_ws = (int(_t.time()) // 900) * 900
+    assert _settled_window_start(None, 900) == now_ws - 900
+
+
+def test_record_and_gate_labels_row_with_settled_window():
+    from types import SimpleNamespace
+
+    from btc_edge.execution.trading_loop import TradingLoop
+
+    rec = []
+    loop = SimpleNamespace(registry=SimpleNamespace(record_window=rec.append),
+                           _persist_learning=lambda *a, **k: None)
+    ens = SimpleNamespace(update=lambda *a, **k: None, schedule_retrain=lambda: None)
+    TradingLoop._record_and_gate(loop, ens, 900, "kalshi", {}, 1.0, 90000.0, 90010.0,
+                                 window={"window_ts": WTS, "window_ticker": TICKER,
+                                         "book_quote": None, "last_valid_quote": _snap()})
+    assert rec[0].window_start_sec == WTS
+
+
+def test_save_registry_full_upsert_overwrites_outcome(tmp_path):
+    import sqlalchemy as sa
+    from sqlalchemy.orm import Session
+
+    from btc_edge.db.models import Base, Btc15mWindowEvaluation
+    from btc_edge.ml.promotion_gate import WindowEvaluation
+    from btc_edge.ml.strategy_registry import save_registry
+
+    eng = sa.create_engine(f"sqlite:///{tmp_path / 'r.db'}")
+    Base.metadata.create_all(eng)
+
+    def _reg(outcome, strike):
+        w = WindowEvaluation(window_start_sec=WTS, strike_price=strike, close_price=strike + 1,
+                             outcome=outcome, regime="trend", market_key="kalshi")
+        return SimpleNamespace(versions={}, windows=[w])
+
+    from types import SimpleNamespace
+
+    with Session(eng) as s:
+        save_registry(s, _reg(0, 100.0)); s.commit()
+    with Session(eng) as s:
+        save_registry(s, _reg(1, 200.0)); s.commit()
+        row = s.get(Btc15mWindowEvaluation, ("kalshi", WTS))
+        assert (row.outcome, row.strike_price) == (1, 200.0)
