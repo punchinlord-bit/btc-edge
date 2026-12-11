@@ -11,13 +11,19 @@ injectable so the fanout is unit-testable without a network or a tenant vault.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import math
+import os
 from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
 
 #: Order statuses that count as a successful submission (eligible for a receipt).
 _SUCCESS_STATUSES = ("placed", "resting_new", "executed", "filled", "live")
+
+#: Default bounded concurrency for the wallet fan-out (env ``KRAKEN_FANOUT_CONCURRENCY``).
+DEFAULT_FANOUT_CONCURRENCY = 6
 
 
 def _tenant_id(account_key: Any) -> str:
@@ -121,6 +127,7 @@ async def fanout_kraken_play(
     send_dm: Callable[..., Any] | None = None,
     get_balance: Callable[..., Any] | None = None,
     notify_admin: Callable[..., Any] | None = None,
+    concurrency: int | None = None,
 ) -> dict[str, Any]:
     """Fan out ONE Kraken play to every enabled wallet. Never raises per-wallet.
 
@@ -161,129 +168,220 @@ async def fanout_kraken_play(
         return _empty_summary()
     price = price_cents / 100.0
 
-    summary = _empty_summary()
+    # PHASE 1 — ORDERS. Every wallet's balance read + submit runs concurrently,
+    # bounded by a semaphore (no sequential queue, no 429 storm). Notifications
+    # are NOT sent here, so a slow DM can never delay another wallet's fill.
+    sem = asyncio.Semaphore(_fanout_concurrency(concurrency))
+    configs = enabled_tenant_accounts(store)
 
-    for cfg in enabled_tenant_accounts(store):
-        account = getattr(cfg, "account_key", "")
-        user_id = getattr(cfg, "telegram_user_id", None)
-        username = getattr(cfg, "telegram_username", None)
-        try:
-            alloc_pct = float(getattr(cfg, "kraken_alloc_pct", 0.0) or 0.0)
-        except (TypeError, ValueError):
-            alloc_pct = 0.0
-
-        summary["attempted"] += 1
-
-        # Resolve bankroll (isolated per wallet).
-        balance_usd: float | None = None
-        balance_error = ""
-        if get_balance is not None:
-            try:
-                balance_usd = await get_balance(account)
-            except Exception as exc:  # noqa: BLE001 - fault isolation per wallet
-                balance_error = str(exc)[:160]
-                logger.warning("kraken fanout: balance failed for %s: %s", account, exc)
-
-        # Compute the outcome for EVERY wallet (never skip the receipt).
-        wager_usd = 0.0
-        count = 0
-        order_id: str | None = None
-        if alloc_pct <= 0:
-            status = "skipped"
-            reason = "alloc_zero"
-        elif balance_usd is None or balance_usd <= 0:
-            status = "skipped"
-            reason = balance_error or "no_balance"
-        elif balance_usd < price:
-            status = "skipped"
-            reason = f"insufficient_balance ({balance_usd:.2f} < {price:.2f})"
-        else:
-            wager_usd = round(balance_usd * alloc_pct, 2)
-            count = max(1, int(wager_usd / price))
-
-            # Idempotency key: admin fill id + wallet id, so retries never double-order.
-            wallet_uid = _tenant_id(account)
-            signal_id = (
-                f"kraken-{fill_id}-{wallet_uid}"
-                if fill_id
-                else f"kraken-{account}-{ticker}-{side}"
+    async def _place(cfg: Any) -> dict[str, Any]:
+        async with sem:
+            return await _place_one(
+                cfg, ticker=ticker, side=side, price=price, fill_id=fill_id,
+                submit=submit, get_balance=get_balance,
             )
 
-            outcome: dict[str, Any] = {"status": "skipped", "reason": "no_submit"}
-            if submit is not None:
-                try:
-                    outcome = await submit(
-                        account, ticker, side, count, price, signal_id=signal_id
-                    )
-                except Exception as exc:  # noqa: BLE001 - fault isolation per wallet
-                    outcome = {"status": "error", "reason": str(exc)[:160]}
-                if not isinstance(outcome, dict):
-                    outcome = {"status": "submitted", "reason": str(outcome)[:160]}
-            status = str(outcome.get("status") or "skipped").lower()
-            order_id = outcome.get("order_id")
-            reason = outcome.get("reason", "")
+    placed = await asyncio.gather(*(_place(cfg) for cfg in configs), return_exceptions=True)
 
-        # Tally.
-        if status in _SUCCESS_STATUSES:
+    summary = _empty_summary()
+    rows: list[dict[str, Any]] = []
+    for cfg, outcome in zip(configs, placed):
+        if isinstance(outcome, BaseException):
+            # _place_one never raises; this is a last-resort isolation net.
+            outcome = _wallet_row(cfg, status="error", reason=str(outcome)[:160])
+        rows.append(outcome)
+        summary["attempted"] += 1
+        if outcome["status"] in _SUCCESS_STATUSES:
             summary["succeeded"] += 1
-        elif status == "error":
+        elif outcome["status"] == "error":
             summary["failed"] += 1
         else:
             summary["skipped"] += 1
 
-        # ALWAYS generate a personalized receipt (filled / skipped / errored).
-        receipt = format_barbossa_receipt(
-            ticker=ticker,
-            side=side,
-            count=count,
-            price_cents=price_cents,
-            wager_usd=wager_usd,
-            alloc_pct=alloc_pct,
-            status=status,
-            account=account,
-            username=username,
-            balance_usd=balance_usd,
-            order_id=order_id,
-            reason=reason,
-        )
+    # PHASE 2 — RECEIPTS. Only after every order is out: personalized DM + admin
+    # mirror per wallet (concurrent, bounded, isolated).
+    async def _notify(row: dict[str, Any]) -> dict[str, Any]:
+        async with sem:
+            return await _notify_one(
+                row, ticker=ticker, side=side, price_cents=price_cents,
+                send_dm=send_dm, notify_admin=notify_admin,
+            )
 
-        # Send to the wallet even on a skip/error (a DM failure never rolls back).
-        dm_status = "not_sent" if send_dm is None else "no_user_id"
-        if send_dm is not None and user_id:
-            try:
-                await send_dm(user_id, receipt)
-                dm_status = "sent"
-            except Exception as exc:  # noqa: BLE001 - a DM failure must not block the fanout
-                dm_status = f"failed:{str(exc)[:80]}"
-                logger.warning("kraken fanout: dm failed for %s: %s", account, exc)
-
-        # Mirror the personalized receipt to the operator for real-time verification.
-        if notify_admin is not None:
-            try:
-                await notify_admin(
-                    f"🐙 KRAKEN FANOUT [{account}]\n{receipt}\n📬 DM: {dm_status}"
-                )
-            except Exception as exc:  # noqa: BLE001 - admin mirror must not block the fanout
-                logger.warning("kraken fanout: admin mirror failed for %s: %s", account, exc)
-
-        summary["results"].append(
-            {
-                "account": account,
-                "wager_usd": wager_usd,
-                "count": count,
-                "status": status,
-                "reason": reason,
-                "balance_usd": balance_usd,
-                "order_id": order_id,
-                "dm_status": dm_status,
-                "receipt": receipt,
-            }
-        )
-
+    notified = await asyncio.gather(*(_notify(r) for r in rows), return_exceptions=True)
+    for row, done in zip(rows, notified):
+        if isinstance(done, BaseException):
+            row.setdefault("receipt", "")
+            row["dm_status"] = f"failed:{str(done)[:80]}"
+        summary["results"].append(_public_result(row))
     return summary
 
 
+def _fanout_concurrency(override: int | None = None) -> int:
+    """Max wallets in flight at once (``KRAKEN_FANOUT_CONCURRENCY``, default 6, 1..16)."""
+    raw: Any = override if override is not None else os.getenv(
+        "KRAKEN_FANOUT_CONCURRENCY", DEFAULT_FANOUT_CONCURRENCY
+    )
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = DEFAULT_FANOUT_CONCURRENCY
+    return max(1, min(16, value))
+
+
+def _wallet_row(cfg: Any, **fields: Any) -> dict[str, Any]:
+    try:
+        alloc_pct = float(getattr(cfg, "kraken_alloc_pct", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        alloc_pct = 0.0
+    row: dict[str, Any] = {
+        "account": getattr(cfg, "account_key", ""),
+        "user_id": getattr(cfg, "telegram_user_id", None),
+        "username": getattr(cfg, "telegram_username", None),
+        "alloc_pct": alloc_pct,
+        "wager_usd": 0.0,
+        "count": 0,
+        "status": "skipped",
+        "reason": "",
+        "balance_usd": None,
+        "order_id": None,
+    }
+    row.update(fields)
+    return row
+
+
+def contracts_for_allocation(wager_usd: float, price: float) -> int:
+    """Whole contracts the allocation can afford — floored, NEVER forced to 1.
+
+    Fail-closed: a wallet whose allocation is below one contract gets ``0`` and is
+    skipped, instead of being over-staked above its configured ``kraken_alloc_pct``.
+    """
+    if price <= 0.0 or wager_usd <= 0.0:
+        return 0
+    # Round the ratio first so float noise (2.70 / 0.90 = 2.9999...) can't drop a
+    # contract the allocation genuinely affords.
+    return int(math.floor(round(wager_usd / price, 9)))
+
+
+async def _place_one(
+    cfg: Any, *, ticker: str, side: str, price: float, fill_id: str,
+    submit: Callable[..., Any] | None, get_balance: Callable[..., Any] | None,
+) -> dict[str, Any]:
+    """Size + submit ONE wallet. Never raises (per-wallet fault isolation)."""
+    row = _wallet_row(cfg)
+    account = row["account"]
+    alloc_pct = row["alloc_pct"]
+
+    balance_error = ""
+    if get_balance is not None:
+        try:
+            row["balance_usd"] = await get_balance(account)
+        except Exception as exc:  # noqa: BLE001 - fault isolation per wallet
+            balance_error = str(exc)[:160]
+            logger.warning("kraken fanout: balance failed for %s: %s", account, exc)
+    balance_usd = row["balance_usd"]
+
+    if alloc_pct <= 0:
+        row.update(status="skipped", reason="alloc_zero")
+        return row
+    if balance_usd is None or balance_usd <= 0:
+        row.update(status="skipped", reason=balance_error or "no_balance")
+        return row
+    if balance_usd < price:
+        row.update(status="skipped",
+                   reason=f"insufficient_balance ({balance_usd:.2f} < {price:.2f})")
+        return row
+
+    wager_usd = round(balance_usd * alloc_pct, 2)
+    count = contracts_for_allocation(wager_usd, price)
+    row["wager_usd"] = wager_usd
+    if count < 1:
+        reason = (
+            f"SKIP:below_min_contract_allocation "
+            f"(alloc ${wager_usd:.2f} < 1 contract @ ${price:.2f})"
+        )
+        logger.info("kraken fanout: %s %s", account, reason)
+        row.update(status="skipped", reason=reason, count=0)
+        return row
+    row["count"] = count
+
+    # Idempotency key: admin fill id + wallet id, so retries never double-order.
+    wallet_uid = _tenant_id(account)
+    signal_id = (
+        f"kraken-{fill_id}-{wallet_uid}" if fill_id else f"kraken-{account}-{ticker}-{side}"
+    )
+    outcome: dict[str, Any] = {"status": "skipped", "reason": "no_submit"}
+    if submit is not None:
+        try:
+            outcome = await submit(account, ticker, side, count, price, signal_id=signal_id)
+        except Exception as exc:  # noqa: BLE001 - fault isolation per wallet
+            outcome = {"status": "error", "reason": str(exc)[:160]}
+        if not isinstance(outcome, dict):
+            outcome = {"status": "submitted", "reason": str(outcome)[:160]}
+    row["status"] = str(outcome.get("status") or "skipped").lower()
+    row["order_id"] = outcome.get("order_id")
+    row["reason"] = outcome.get("reason", "")
+    return row
+
+
+async def _notify_one(
+    row: dict[str, Any], *, ticker: str, side: str, price_cents: int,
+    send_dm: Callable[..., Any] | None, notify_admin: Callable[..., Any] | None,
+) -> dict[str, Any]:
+    """Build + send ONE wallet's Barbossa receipt and admin mirror. Never raises."""
+    account = row["account"]
+    receipt = format_barbossa_receipt(
+        ticker=ticker,
+        side=side,
+        count=row["count"],
+        price_cents=price_cents,
+        wager_usd=row["wager_usd"],
+        alloc_pct=row["alloc_pct"],
+        status=row["status"],
+        account=account,
+        username=row["username"],
+        balance_usd=row["balance_usd"],
+        order_id=row["order_id"],
+        reason=row["reason"],
+    )
+    row["receipt"] = receipt
+
+    # Send to the wallet even on a skip/error (a DM failure never rolls back).
+    dm_status = "not_sent" if send_dm is None else "no_user_id"
+    if send_dm is not None and row["user_id"]:
+        try:
+            await send_dm(row["user_id"], receipt)
+            dm_status = "sent"
+        except Exception as exc:  # noqa: BLE001 - a DM failure must not block the fanout
+            dm_status = f"failed:{str(exc)[:80]}"
+            logger.warning("kraken fanout: dm failed for %s: %s", account, exc)
+    row["dm_status"] = dm_status
+
+    # Mirror the personalized receipt to the operator for real-time verification.
+    if notify_admin is not None:
+        try:
+            await notify_admin(f"🐙 KRAKEN FANOUT [{account}]\n{receipt}\n📬 DM: {dm_status}")
+        except Exception as exc:  # noqa: BLE001 - admin mirror must not block the fanout
+            logger.warning("kraken fanout: admin mirror failed for %s: %s", account, exc)
+    return row
+
+
+def _public_result(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "account": row["account"],
+        "wager_usd": row["wager_usd"],
+        "count": row["count"],
+        "status": row["status"],
+        "reason": row["reason"],
+        "balance_usd": row["balance_usd"],
+        "order_id": row["order_id"],
+        "dm_status": row.get("dm_status", "not_sent"),
+        "receipt": row.get("receipt", ""),
+    }
+
+
 __all__ = [
+    "DEFAULT_FANOUT_CONCURRENCY",
+    "contracts_for_allocation",
     "enabled_tenant_accounts",
     "fanout_kraken_play",
     "format_barbossa_receipt",
