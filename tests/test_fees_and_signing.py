@@ -31,10 +31,17 @@ def test_polymarket_taker_fee_formula():
 
 
 def test_kalshi_taker_fee_rounding():
-    # ceil(0.07 * contracts * p * (1-p) * 100) / 100
-    raw = 0.07 * 10 * 0.5 * 0.5 * 100
-    expected = -(-raw // 1) / 100  # ceil
-    assert fee_models.kalshi_taker_fee(10.0, 0.5) == pytest.approx(expected)
+    # round_up_centicent(0.07 * C * p * (1-p)): Kalshi bills to $0.0001.
+    assert fee_models.kalshi_taker_fee(10.0, 0.5) == pytest.approx(0.175)
+    assert fee_models.kalshi_taker_fee(3.86, 0.78) == pytest.approx(0.0464)
+    assert fee_models.kalshi_taker_fee(1, 0.5, multiplier=2) == pytest.approx(0.035)
+    assert fee_models.kalshi_taker_fee_display_cents(1, 0.5) == 2  # conservative display
+
+
+def test_kalshi_maker_fee_series_schedule():
+    assert fee_models.kalshi_maker_fee(10, 0.5) == 0.0
+    assert fee_models.kalshi_maker_fee(10, 0.5, maker_fee_series=True) == pytest.approx(0.0438)
+    assert not fee_models.is_maker_fee_series("KXBTC15M-26DEC111800-00")
 
 
 def test_maker_fees_zero():

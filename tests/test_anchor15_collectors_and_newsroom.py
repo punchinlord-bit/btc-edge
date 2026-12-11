@@ -147,9 +147,9 @@ def test_quarterdeck_dispatch_escapes_and_badge():
 def test_kalshi_quadratic_fee():
     from btc_edge.anchor15.edge import kalshi_taker_fee, net_edge_after_fees
 
-    assert kalshi_taker_fee(0.50) == 0.02  # max ~1.75c -> 2c rounded up
-    assert kalshi_taker_fee(0.10) == 0.01  # 0.63c -> 1c
-    assert kalshi_taker_fee(0.90) == 0.01
+    assert kalshi_taker_fee(0.50) == 0.0175  # centicent-billed (verified vs fills)
+    assert kalshi_taker_fee(0.10) == 0.0063
+    assert kalshi_taker_fee(0.90) == 0.0063
     assert kalshi_taker_fee(0.0) == 0.0
     assert kalshi_taker_fee(1.0) == 0.0
     # the 50c midpoint pays MORE fee than the cheap extremes (true post-fee edge)

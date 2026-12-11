@@ -81,7 +81,7 @@ def test_record_and_gate_writes_snapshot_quote_and_quadratic_fee():
     r = recorded[0]
     assert (r.market_ask_up, r.market_ask_down, r.yes_bid, r.no_bid) == (0.41, 0.60, 0.40, 0.59)
     assert r.spread_cents == 1.0
-    assert r.fee_rate == 0.02  # ceil(0.07 * 0.41 * 0.59 * 100) / 100
+    assert r.fee_rate == 0.017  # ceil_centicent(0.07 * 0.41 * 0.59) = 0.0170
 
 
 # --- Decision-time / mid-window snapshots (priority) -----------------------------

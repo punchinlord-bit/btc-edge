@@ -67,12 +67,12 @@ REGIMES = ("HIGH_VOL_TREND", "CHOP_MEAN_REVERT", "LIQUIDITY_VACUUM", "GAMMA_PIN"
 
 
 def kalshi_taker_fee_usd(contracts: float, p: float) -> float:
-    """Taker fee rounded UP to the cent: ``ceil(0.07 * contracts * p * (1 - p))``."""
+    """Kalshi taker fee (shared centicent schedule, ``backtest.fee_models``)."""
     if contracts <= 0:
         return 0.0
-    p = max(0.0, min(1.0, float(p)))
-    raw = 0.07 * float(contracts) * p * (1.0 - p)
-    return math.ceil(raw * 100.0) / 100.0
+    from btc_edge.backtest.fee_models import kalshi_taker_fee
+
+    return kalshi_taker_fee(float(contracts), max(0.0, min(1.0, float(p))))
 
 
 def kalshi_fee_usd(contracts: float, p: float, is_maker: bool) -> float:

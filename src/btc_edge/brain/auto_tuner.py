@@ -116,15 +116,17 @@ TIME_BUCKETS: tuple[tuple[str, float, float], ...] = (
 def fee_cents_per_contract(price: Any) -> float:
     """Kalshi V2 taker fee in CENTS for ONE contract at ``price`` (dollars).
 
-    ``ceil(0.07 * p * (1 - p) * 100)`` — the same formula the live order path
-    charges, so the expectancy below matches the account's real cash.
+    The exchange-billed centicent fee (shared ``backtest.fee_models``) x 100, so
+    the expectancy below matches the account's real cash.
     """
     try:
         p = float(price)
     except (TypeError, ValueError):
         return 0.0
+    from btc_edge.backtest.fee_models import kalshi_taker_fee
+
     p = max(0.0, min(1.0, p))
-    return math.ceil(KALSHI_FEE_RATE * p * (1.0 - p) * 100.0)
+    return round(kalshi_taker_fee(1, p) * 100.0, 4)
 
 
 def fee_adjusted_ev(wins: int, losses: int, avg_entry: float) -> float:

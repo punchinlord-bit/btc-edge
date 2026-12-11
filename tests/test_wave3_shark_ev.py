@@ -53,10 +53,10 @@ def test_forced_side_accepts_yes_no_aliases():
 def test_kalshi_quadratic_fee_per_contract():
     from btc_edge.backtest.fee_models import kalshi_taker_fee, kalshi_taker_fee_per_contract
 
-    assert kalshi_taker_fee_per_contract(0.50) == 0.02          # 1.75c -> 2c
-    assert kalshi_taker_fee_per_contract(0.10) == 0.01          # 0.63c -> 1c
-    assert kalshi_taker_fee(10, 0.50) == 0.18                   # 17.5c -> 18c
-    assert abs(kalshi_taker_fee_per_contract(0.50, contracts=10) - 0.018) < 1e-12
+    assert kalshi_taker_fee_per_contract(0.50) == 0.0175        # 1.75c, centicent-billed
+    assert kalshi_taker_fee_per_contract(0.10) == 0.0063        # 0.63c
+    assert kalshi_taker_fee(10, 0.50) == 0.175                  # 17.5c
+    assert abs(kalshi_taker_fee_per_contract(0.50, contracts=10) - 0.0175) < 1e-12
     assert kalshi_taker_fee(100, 0.50) == 1.75                  # exact, no float bump
 
 
@@ -64,7 +64,7 @@ def test_kalshi_friction_has_no_half_spread_and_covers_alt_engines():
     g = _gate()
     # Wide 10c book: the old model added a 5c half-spread on top of the ask.
     for venue in ("kalshi", "kalshi_eth", "kalshi_sol"):
-        assert g.estimate_friction(venue, 0.50, 0.40) == 0.02
+        assert g.estimate_friction(venue, 0.50, 0.40) == 0.0175
         assert g.estimate_friction(venue, 0.50, 0.40, is_maker=True) == 0.0
 
 
@@ -79,8 +79,8 @@ def test_promotion_ev_uses_quadratic_fee_for_kalshi_rows():
         window_start_sec=0, strike_price=1.0, close_price=1.0, outcome=1,
         regime="trend", market_key="polymarket", fee_rate=0.015,
     )
-    assert entry_fee(k, 0.50) == 0.02
-    assert entry_fee(k, 0.95) == 0.01
+    assert entry_fee(k, 0.50) == 0.0175
+    assert entry_fee(k, 0.95) == 0.0034
     assert entry_fee(pm, 0.50) == 0.015
 
 
@@ -155,8 +155,8 @@ def test_fee_sites_use_quadratic_kalshi_fee():
     from btc_edge.execution.ops_monitor import grade_round
     from btc_edge.ml.shadow_brain_store import fee_per_contract, net_pnl_per_contract
 
-    assert fee_per_contract(0.50) == 0.02
-    assert abs(net_pnl_per_contract(True, 0.50) - (1.0 - 0.50 - 0.02)) < 1e-12
-    assert abs(net_pnl_for({"status": "SETTLED", "entry_price": 0.5, "won": True}) - 0.48) < 1e-12
+    assert fee_per_contract(0.50) == 0.0175
+    assert abs(net_pnl_per_contract(True, 0.50) - (1.0 - 0.50 - 0.0175)) < 1e-12
+    assert abs(net_pnl_for({"status": "SETTLED", "entry_price": 0.5, "won": True}) - 0.4825) < 1e-12
     out = grade_round([{"id": 1, "side": "UP", "qty": 10, "cents": 50}], up=True)
-    assert abs(out[0]["pnl"] - (10 * 0.5 - 0.18)) < 1e-12  # ceil(17.5c) = 18c
+    assert abs(out[0]["pnl"] - (10 * 0.5 - 0.175)) < 1e-12  # 17.5c, centicent-billed

@@ -21,15 +21,15 @@ DEFAULT_SLIPPAGE_CENTS = 1
 def kalshi_taker_fee(price: float, *, fee_rate: float = DEFAULT_TAKER_FEE_RATE) -> float:
     """Kalshi's quadratic taker fee in DOLLARS per contract: ``0.07 * P * (1 - P)``.
 
-    Rounded UP to the nearest cent (matching ``execution_guards.exact_taker_fee_cents``)
-    so a 1-contract order never underpays. Returns ``0.0`` for a price outside (0, 1).
+    Rounded UP to the $0.0001 centicent Kalshi actually bills (shared
+    ``backtest.fee_models`` schedule). Returns ``0.0`` for a non-finite price.
     """
     if not math.isfinite(float(price)):
         return 0.0
+    from btc_edge.backtest.fee_models import KALSHI_TAKER_FEE_SCALE, kalshi_taker_fee as _fee
+
     p = max(0.0, min(1.0, float(price)))
-    raw_cents = float(fee_rate) * p * (1.0 - p) * 100.0
-    cents = max(1 if raw_cents > 0 else 0, int(math.ceil(raw_cents - 1e-9)))
-    return cents / 100.0
+    return _fee(1, p, multiplier=float(fee_rate) / KALSHI_TAKER_FEE_SCALE)
 
 
 def net_edge_after_fees(
