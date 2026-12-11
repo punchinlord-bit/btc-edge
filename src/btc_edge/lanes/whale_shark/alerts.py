@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from btc_edge.kings_picks.conviction import conviction_badge_line, parse_conviction
 from btc_edge.lanes.whale_shark.config import WhaleSharkConfig
 from btc_edge.lanes.whale_shark.labels import badge, wrap
 
@@ -29,6 +30,13 @@ def trade_alert(config: WhaleSharkConfig, *, ticker: str, side: str, result: dic
         f"{result.get('fill_price_cents', '?')}¢ (fee {result.get('fee_cents', 0)}¢)\n"
         f"Status: {result.get('status', 'unknown')}"
     )
+    tier = parse_conviction(result.get("conviction"))
+    if tier is not None:
+        # Shared pirate-talk badge (single source of truth in kings_picks.conviction).
+        body += f"\n{conviction_badge_line(tier)}\nConviction: {tier}"
+        mult = result.get("conviction_multiplier")
+        if mult is not None:
+            body += f" · size ×{float(mult):.2f}"
     return wrap(body, config.lane_status, config.paper_mode)
 
 
@@ -69,7 +77,9 @@ def status_reply(config: WhaleSharkConfig) -> str:
         f"Paper mode: {config.paper_mode}\n"
         f"Live execution allowed: {config.live_execution_allowed}\n"
         f"Max wallet risk: {config.max_wallet_risk_pct:.1f}%\n"
-        f"Max spot staleness: {config.max_spot_staleness_ms}ms"
+        f"Max spot staleness: {config.max_spot_staleness_ms}ms\n"
+        f"Conviction sizing: {'ON' if config.conviction_enabled else 'OFF'}"
+        f" (skip Bronze: {config.conviction_skip_bronze})"
     )
     return wrap(body, config.lane_status, config.paper_mode)
 

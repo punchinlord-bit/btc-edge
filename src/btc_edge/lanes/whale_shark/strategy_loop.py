@@ -5,8 +5,10 @@ Deterministic, LLM-free async loop. On each tick it:
 1. Enforces the stale-feed kill-switch — if ANY spot anchor is >500ms stale, it
    cancels all quotes (returns ``stale_feed_halt``) and places nothing.
 2. Runs the chosen edge on the live window snapshot to get a directional signal.
-3. Sizes the position via ``wallet_risk_pct`` with exact fee-rounding (skips on
-   ``SKIP_SIZE_OR_FEE_FLOOR``).
+3. Applies the King's Conviction tier of the agreeing whale signal (Bronze may
+   be skipped via ``conviction.skip_bronze``), then sizes the position via
+   ``wallet_risk_pct x tier multiplier`` (clamped to ``max_wallet_risk_pct``)
+   with exact fee-rounding (skips on ``SKIP_SIZE_OR_FEE_FLOOR``).
 4. Checks the isolated drawdown + exposure guards.
 5. Submits through the paper-guarded execution adapter (which, while
    ``paper_mode=True``/not LIVE, NEVER touches the network) and records telemetry.
@@ -21,6 +23,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from btc_edge.kings_picks.conviction import parse_conviction
 from btc_edge.lanes.whale_shark.config import WhaleSharkConfig
 from btc_edge.lanes.whale_shark.execution_adapter import (
     WhaleSharkExecutionAdapter,
@@ -48,6 +51,7 @@ class LoopTelemetry:
     guard_blocks: int = 0
     paper_fills: int = 0
     live_fills: int = 0
+    conviction_skips: int = 0
     last_reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -59,6 +63,7 @@ class LoopTelemetry:
             "guard_blocks": self.guard_blocks,
             "paper_fills": self.paper_fills,
             "live_fills": self.live_fills,
+            "conviction_skips": self.conviction_skips,
             "last_reason": self.last_reason,
         }
 
@@ -86,6 +91,19 @@ class WhaleSharkStrategyLoop:
         """Stale-feed kill-switch: True if a spot tick exceeds the staleness cap."""
         return float(age_ms) > float(self.config.max_spot_staleness_ms)
 
+    @staticmethod
+    def signal_conviction(window_row: dict[str, Any], side: str | None) -> str | None:
+        """Canonical tier for ``side``, or ``None``.
+
+        The tier belongs to the whale call, so it only applies when the edge
+        trades the SAME side as ``whale_side``. A disagreeing (or absent) whale
+        side yields ``None`` -> the ``UNKNOWN`` multiplier.
+        """
+        whale_side = window_row.get("whale_side")
+        if side is None or whale_side is None or str(whale_side) != str(side):
+            return None
+        return parse_conviction(window_row.get("conviction"))
+
     async def process_window(
         self,
         window_row: dict[str, Any],
@@ -111,18 +129,29 @@ class WhaleSharkStrategyLoop:
             self.telemetry.last_reason = "abstain"
             return {"action": "abstain", "submitted": False}
 
-        # 3) % sizing with exact fee-rounding.
+        # 3) Conviction tier -> optional Bronze skip, then % sizing with the
+        # tier multiplier (hard-capped at max_wallet_risk_pct) + exact fees.
+        conviction = self.signal_conviction(window_row, sig.side)
+        conviction_mult = self.config.conviction_multiplier_for(conviction)
+        if self.config.conviction_skips(conviction):
+            self.telemetry.conviction_skips += 1
+            self.telemetry.last_reason = "conviction_skip_bronze"
+            return {"action": "conviction_skip", "reason": "conviction_skip_bronze",
+                    "conviction": conviction, "submitted": False}
+
         sizing = size_position(
             self.config,
             wallet_balance=wallet_balance,
             contract_price=sig.price,
             gross_edge_cents=gross_edge_cents,
             is_maker=sig.is_maker,
+            risk_multiplier=conviction_mult,
         )
         if sizing.status != SIZE_OK:
             self.telemetry.size_skips += 1
             self.telemetry.last_reason = sizing.reason or "size_skip"
-            return {"action": "size_skip", "reason": sizing.reason, "submitted": False}
+            return {"action": "size_skip", "reason": sizing.reason,
+                    "conviction": conviction, "submitted": False}
 
         # 4) Isolated drawdown + exposure guards.
         asset = str(window_row.get("asset") or sig.asset).upper()
@@ -133,7 +162,8 @@ class WhaleSharkStrategyLoop:
         if not ok:
             self.telemetry.guard_blocks += 1
             self.telemetry.last_reason = reason
-            return {"action": "guard_block", "reason": reason, "submitted": False}
+            return {"action": "guard_block", "reason": reason,
+                    "conviction": conviction, "submitted": False}
 
         # 5) Submit through the paper-guarded adapter. A taker must quote a
         # marketable limit (cross to the ask/bid); a maker rests at the mid.
@@ -155,7 +185,11 @@ class WhaleSharkStrategyLoop:
             edge_name=self.edge.name,
             book_snapshot={"best_bid": best_bid, "best_ask": best_ask},
         )
-        result = await self.adapter.submit(order)
+        result = dict(await self.adapter.submit(order))
+        # Carried on the result so trade_alert renders the pirate badge.
+        result["conviction"] = conviction
+        result["conviction_multiplier"] = conviction_mult
+        result["effective_risk_pct"] = sizing.effective_risk_pct
         if result.get("status") == "filled":
             self.guards.open(
                 venue="kalshi", asset=asset,
@@ -166,7 +200,8 @@ class WhaleSharkStrategyLoop:
             else:
                 self.telemetry.live_fills += 1
             self.telemetry.last_reason = result.get("mode", "submitted")
-        return {"action": "submitted", "submitted": True, "result": result}
+        return {"action": "submitted", "submitted": True,
+                "conviction": conviction, "result": result}
 
 
 __all__ = ["LoopTelemetry", "WhaleSharkStrategyLoop"]

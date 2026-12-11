@@ -41,3 +41,18 @@ edges:
 # would never take a single paper wager. Raised to 3000ms so the live REST anchor is
 # accepted (with margin) while a genuinely dead feed still fails closed.
 max_spot_staleness_ms: 3000
+
+# --- King's Conviction tiers -------------------------------------------------
+# Parsed by the shared btc_edge.kings_picks.conviction parser from the whale
+# signal that set whale_side. The multiplier scales wallet_risk_pct, and the
+# result is ALWAYS clamped to max_wallet_risk_pct (hard cap). UNKNOWN covers a
+# missing/malformed label, or an edge side that disagrees with the whale.
+conviction:
+  enabled: true
+  skip_bronze: false
+  multipliers:
+    BRONZE: 0.50
+    SILVER: 1.00
+    GOLD: 1.15
+    PLATINUM: 1.25
+    UNKNOWN: 1.00

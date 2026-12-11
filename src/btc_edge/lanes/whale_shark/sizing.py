@@ -34,6 +34,8 @@ class SizingResult:
     gross_edge_cents: float = 0.0
     net_edge_cents: float = 0.0
     reason: str = ""
+    #: Risk % actually applied after the conviction multiplier + hard-cap clamp.
+    effective_risk_pct: float = 0.0
 
     @property
     def tradable(self) -> bool:
@@ -47,6 +49,7 @@ def size_position(
     contract_price: float,
     gross_edge_cents: float,
     is_maker: bool = False,
+    risk_multiplier: float = 1.0,
 ) -> SizingResult:
     """Compute an integer contract count honoring % risk, fees and the edge floor.
 
@@ -55,6 +58,10 @@ def size_position(
     order pays ``maker_fee_rate`` (``0`` for post-only); a taker pays the exact
     quadratic fee. The trade is skipped unless the NET edge (after the total fee
     spread back to per-contract) stays positive.
+
+    ``risk_multiplier`` (the conviction-tier multiplier) scales ``wallet_risk_pct``
+    and the product is ALWAYS clamped to ``max_wallet_risk_pct`` — a PLATINUM
+    call can never exceed the lane's hard ceiling. ``1.0`` is the legacy path.
     """
     balance = float(wallet_balance)
     price = float(contract_price)
@@ -65,7 +72,12 @@ def size_position(
             gross_edge_cents=float(gross_edge_cents),
         )
 
-    dollar_risk = balance * (config.wallet_risk_pct / 100.0)
+    try:
+        mult = max(0.0, float(risk_multiplier))
+    except (TypeError, ValueError):
+        mult = 1.0
+    risk_pct = min(config.wallet_risk_pct * mult, config.max_wallet_risk_pct)
+    dollar_risk = balance * (risk_pct / 100.0)
     contracts = int(math.floor(dollar_risk / price))
 
     if contracts < 1:
@@ -76,6 +88,7 @@ def size_position(
             dollar_risk=dollar_risk,
             gross_edge_cents=float(gross_edge_cents),
             reason="contracts_below_one",
+            effective_risk_pct=risk_pct,
         )
 
     # Exact fee for the whole position (cents).
@@ -100,6 +113,7 @@ def size_position(
             gross_edge_cents=float(gross_edge_cents),
             net_edge_cents=net_edge,
             reason="fee_rounding_erodes_edge",
+            effective_risk_pct=risk_pct,
         )
 
     return SizingResult(
@@ -110,6 +124,7 @@ def size_position(
         fee_cents=fee_cents,
         gross_edge_cents=float(gross_edge_cents),
         net_edge_cents=net_edge,
+        effective_risk_pct=risk_pct,
     )
 
 

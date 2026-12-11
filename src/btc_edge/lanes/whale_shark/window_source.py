@@ -11,8 +11,10 @@ DESIGN CONTRACT (read this before wiring a new feed):
   ``knights_ledger_signals.window_id``. It is NOT ``int(now // 900)`` (that is a
   different, index-style convention used elsewhere).
 * The produced ``window_row`` carries: ``window_id``, ``asset``, ``ts``,
-  ``market_mid``, ``outcome``, ``whale_side``, ``whale_n``, ``ticker``, ``spot``
-  and ``gross_edge_cents``. See :data:`WINDOW_ROW_KEYS`.
+  ``market_mid``, ``outcome``, ``whale_side``, ``whale_n``, ``ticker``, ``spot``,
+  ``gross_edge_cents`` and ``conviction`` (the King's tier of the whale signal
+  that set ``whale_side``, via the shared ``kings_picks.conviction`` parser, or
+  ``None``). See :data:`WINDOW_ROW_KEYS`.
 
 FAIL-CLOSED vs SOFT features:
 
@@ -47,6 +49,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
+from btc_edge.kings_picks.conviction import parse_conviction
 from btc_edge.lanes.whale_shark.research.edges.base import normalize_side
 
 logger = logging.getLogger(__name__)
@@ -71,6 +74,7 @@ WINDOW_ROW_KEYS: tuple[str, ...] = (
     "ticker",
     "spot",
     "gross_edge_cents",
+    "conviction",
 )
 
 
@@ -225,7 +229,7 @@ class WhaleSharkWindowSource:
         self._status.spot_ok = spot is not None
 
         # 3) Whale feature — SOFT.
-        whale_side, whale_n, whale_ok = self._fetch_whale(window_id)
+        whale_side, whale_n, whale_ok, conviction = self._fetch_whale(window_id)
         self._status.whale_n = whale_n
         self._status.whale_ok = whale_ok
 
@@ -242,6 +246,7 @@ class WhaleSharkWindowSource:
             "ticker": ticker,
             "spot": spot,
             "gross_edge_cents": self.gross_edge_cents,
+            "conviction": conviction,
         }
 
     async def _fetch_market(self, now: float) -> dict[str, Any] | None:
@@ -289,24 +294,32 @@ class WhaleSharkWindowSource:
         except (TypeError, ValueError):
             return None
 
-    def _fetch_whale(self, window_id: int) -> tuple[str | None, int, bool]:
-        """Return ``(whale_side, whale_n, whale_ok)`` for ``window_id``."""
+    def _fetch_whale(
+        self, window_id: int
+    ) -> tuple[str | None, int, bool, str | None]:
+        """Return ``(whale_side, whale_n, whale_ok, conviction)`` for ``window_id``.
+
+        ``conviction`` is taken from the SAME (latest sided) signal that sets
+        ``whale_side`` so a tier can never be attached to the opposite call.
+        """
         if self.whale_provider is None:
-            return None, 0, False
+            return None, 0, False, None
         try:
             signals = self.whale_provider(window_id)
         except Exception as exc:  # noqa: BLE001
             logger.debug("whale_shark window_source: whale provider failed: %s", exc)
-            return None, 0, False
+            return None, 0, False, None
         if signals is None:
-            return None, 0, False  # feed unavailable
+            return None, 0, False, None  # feed unavailable
         ordered = sorted(signals, key=lambda s: float(s.get("ts") or 0.0))
         side: str | None = None
+        conviction: str | None = None
         for sig in reversed(ordered):
             side = normalize_side(sig.get("side"))
             if side is not None:
+                conviction = parse_conviction(sig.get("conviction"))
                 break
-        return side, len(ordered), True
+        return side, len(ordered), True, conviction
 
 
 __all__ = [
@@ -356,7 +369,12 @@ def live_whale_provider(asset: str = "BTC") -> WhaleProvider:
                 continue
             side = normalize_side(row.get("side"))
             if side is not None:
-                out.append({"side": side, "ts": ts})
+                # Prefer the audit ``conviction`` column; fall back to the
+                # flattened bridge ``raw_text`` (``Conviction: GOLD``).
+                conviction = parse_conviction(row.get("conviction")) or parse_conviction(
+                    row.get("raw_text")
+                )
+                out.append({"side": side, "ts": ts, "conviction": conviction})
         return out
 
     return _provider
