@@ -28,17 +28,76 @@ KALSHI_BASE_URL = "https://external-api.kalshi.com/trade-api/v2"
 WHALE_SLIPPAGE_CENTS = 15
 WHALE_HOURLY_SLIPPAGE_CENTS = 15
 
+#: 15m PRICE-TIERED chase (Cline's 15c stays the UNDERDOG allowance). Realized
+#: ADMIN settlements (Oct 6 - Dec 11, KXBTC15M): entries filled at 65-80c netted
+#: -$0.009/contract over 8.7k contracts and the worst single loss was a NO chased
+#: to 0.935 (-$443), while the underdog / mid-price whale fills are where the chase
+#: pays. So the allowance shrinks as the whale's stated price rises:
+#: ``(lower_bound_dollars, cents)`` — first row whose bound <= cap wins.
+WHALE_15M_SLIPPAGE_TIERS: tuple[tuple[float, int], ...] = (
+    (0.70, 5),   # favorites: at most 5c over the stated price
+    (0.65, 8),
+    # <65c (underdogs AND the 50-65c bucket, the best realized one at +$0.17 per
+    # contract) keep the full 15c chase so fast winners still fill.
+    (0.00, WHALE_SLIPPAGE_CENTS),
+)
+#: HARD effective-price ceiling for any 15m whale fill: breakeven above 85c needs
+#: a >86% hit rate after the quadratic fee — no 15m call chases a 75c favorite
+#: into an 85-90c ruin fill (9:1 against).
+WHALE_15M_MAX_EFFECTIVE_PRICE = 0.85
 
-def whale_slippage_cents(signal: Any, ticker: Any = None) -> int:
-    """Slippage allowance (cents) for a whale call — wider for HOURLY markets."""
+
+def _is_hourly(signal: Any, ticker: Any) -> bool:
     try:
         from btc_edge.kings_picks.dual_executor import _is_hourly_whale_call
 
-        if _is_hourly_whale_call(signal, ticker):
-            return WHALE_HOURLY_SLIPPAGE_CENTS
-    except Exception:  # noqa: BLE001 - fall through to the 15m default
-        pass
+        return bool(_is_hourly_whale_call(signal, ticker))
+    except Exception as exc:  # noqa: BLE001 - classify as 15m (the TIGHTER schedule)
+        logger.debug("hourly whale classification failed (%s); using 15m tiers", exc)
+        return False
+
+
+def whale_slippage_cents(signal: Any, ticker: Any = None) -> int:
+    """Slippage allowance (cents) for a whale call.
+
+    HOURLY: flat ``WHALE_HOURLY_SLIPPAGE_CENTS``. 15m: tiered by the whale's
+    stated price (``WHALE_15M_SLIPPAGE_TIERS``) — wide for underdogs, tight for
+    favorites. A call with no stated price keeps the 15m default.
+    """
+    if _is_hourly(signal, ticker):
+        return WHALE_HOURLY_SLIPPAGE_CENTS
+    cap = getattr(signal, "max_entry_price", None)
+    try:
+        cap_f = float(cap) if cap is not None else None
+    except (TypeError, ValueError):
+        cap_f = None
+    if cap_f is None:
+        return WHALE_SLIPPAGE_CENTS
+    for lower, cents in WHALE_15M_SLIPPAGE_TIERS:
+        if cap_f >= lower - 1e-9:
+            return int(cents)
     return WHALE_SLIPPAGE_CENTS
+
+
+def whale_accepted_ceiling(
+    signal: Any, ticker: Any = None, risk_max: float | None = None
+) -> float | None:
+    """Max price (dollars) any wallet may chase to for this whale call, or ``None``.
+
+    ``min(stated cap + tiered slippage, risk_max, 15m hard ceiling)``. ``None``
+    when the call carries no usable stated price.
+    """
+    cap = getattr(signal, "max_entry_price", None)
+    try:
+        cap_f = float(cap)
+    except (TypeError, ValueError):
+        return None
+    ceiling = cap_f + whale_slippage_cents(signal, ticker) / 100.0
+    if risk_max is not None:
+        ceiling = min(ceiling, float(risk_max))
+    if not _is_hourly(signal, ticker):
+        ceiling = min(ceiling, WHALE_15M_MAX_EFFECTIVE_PRICE)
+    return round(ceiling, 4)
 
 
 
@@ -351,12 +410,23 @@ class KalshiExecutor:
         # move produced a bogus "no liquidity within 3 cents slippage cap" and a
         # perfectly good call never filled. ADMIN and PARTNER each carry this
         # ceiling into their own submit, so both wallets chase the SAME price.
-        accepted_ceiling = min(
-            self.risk.max_contract_price,
-            float(signal.max_entry_price) + (whale_slippage_cents(signal, ticker) / 100.0),
+        accepted_ceiling = whale_accepted_ceiling(
+            signal, ticker, risk_max=self.risk.max_contract_price
         )
+        if accepted_ceiling is None:
+            return {"status": "skipped", "error": "missing valid whale entry cap"}
         if ask > accepted_ceiling + 1e-9:
-            return {"status": "skipped", "error": "live ask exceeds whale slippage cap"}
+            return {
+                "status": "skipped",
+                "error": (
+                    f"slippage_cap_exceeded: ask {ask:.2f} > ceiling {accepted_ceiling:.2f} "
+                    f"(cap {float(signal.max_entry_price):.2f} + "
+                    f"{whale_slippage_cents(signal, ticker)}c"
+                    + ("" if _is_hourly(signal, ticker)
+                       else f", 15m max {WHALE_15M_MAX_EFFECTIVE_PRICE:.2f}")
+                    + ")"
+                ),
+            }
         price = round(ask, 2)
         if price < self.risk.min_contract_price or price >= 1.0:
             return {"status": "skipped", "error": f"price {price:.4f} out of bounds"}
@@ -480,6 +550,8 @@ class KalshiExecutor:
             # instead of being pinned to the starting ask (which allowed zero slippage).
             "hard_max_price_cents": hard_max_price_cents,
             "accepted_ceiling": round(accepted_ceiling, 4),
+            # The whale's STATED price, carried for the executed-row slippage audit.
+            "signal_price": float(signal.max_entry_price),
             "contracts": contracts,
             "notional_usd": notional,
             "wager_usd": round(wager_usd, 2),

@@ -458,12 +458,12 @@ def _ceiling_cents_for(signal: Any, plan: Any) -> int | None:
     try:
         cap = getattr(signal, "max_entry_price", None)
         if cap is not None:
-            from btc_edge.kings_picks.executor import whale_slippage_cents
+            from btc_edge.kings_picks.executor import whale_accepted_ceiling
 
-            slippage = whale_slippage_cents(signal, getattr(signal, "ticker", None))
-            return max(
-                1, min(99, int(round((float(cap) + (slippage / 100.0)) * 100)))
-            )
+            # Same tiered allowance + 15m hard ceiling as the ADMIN plan.
+            ceiling = whale_accepted_ceiling(signal, getattr(signal, "ticker", None))
+            if ceiling is not None:
+                return max(1, min(99, int(round(ceiling * 100))))
     except (TypeError, ValueError):
         pass
     return None
@@ -1500,7 +1500,21 @@ class DualKalshiExecutor:
         # Realized slippage audit (fill_price - reference_price) for the primary
         # wallet so post-fix fills can be measured against the reference ask.
         if filled > 0 and isinstance(resp, dict):
-            avg_price = resp.get("avg_price")
+            from btc_edge.connectors.kalshi_client import order_fill_snapshot
+
+            avg_price = order_fill_snapshot(resp)["avg_price"]
+            # Audit trail on EVERY executed row: whale's stated price, our VWAP
+            # fill, and the cents actually paid over the stated price.
+            # ``signal_price`` is set by the plan (whale's stated price).
+            plan.setdefault("signal_price", None)
+            plan["fill_price"] = avg_price
+            if avg_price is not None and plan["signal_price"] is not None:
+                try:
+                    plan["slippage_paid_cents"] = int(
+                        round((float(avg_price) - float(plan["signal_price"])) * 100)
+                    )
+                except (TypeError, ValueError):
+                    plan["slippage_paid_cents"] = None
             if avg_price is not None:
                 try:
                     ref = float(plan.get("price") or 0.0)

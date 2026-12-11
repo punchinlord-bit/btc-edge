@@ -54,9 +54,13 @@ def _signal(cap=0.50):
 
 
 def test_whale_slippage_above_posted_cap_is_rejected():
-    plan = asyncio.run(KalshiExecutor(client=_Client(0.60, 0.59, 10000))._plan_order(_signal()))
+    # cap 0.50 + the 15c underdog allowance (50b8d38) = 0.65 ceiling: an ask one
+    # cent past it is rejected, an ask exactly at it is still planned.
+    plan = asyncio.run(KalshiExecutor(client=_Client(0.66, 0.65, 10000))._plan_order(_signal()))
     assert plan["status"] == "skipped"
     assert "slippage" in plan["error"]
+    plan = asyncio.run(KalshiExecutor(client=_Client(0.65, 0.64, 10000))._plan_order(_signal()))
+    assert plan["status"] == "planned", plan
 
 
 def test_whale_cannot_buy_one_contract_when_budget_is_too_small():

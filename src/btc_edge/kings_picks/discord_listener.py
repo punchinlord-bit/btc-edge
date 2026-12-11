@@ -1393,6 +1393,9 @@ class DiscordKingsListener:
                 order_id=outcome.get("order_id"), filled=outcome.get("filled", 0),
                 error=outcome.get("error"), call_tier=call_tier,
                 discord_message_id=mid,
+                signal_price=outcome.get("signal_price"),
+                fill_price=outcome.get("fill_price"),
+                slippage_paid_cents=outcome.get("slippage_paid_cents"),
             )
             wager = outcome.get("wager_usd", 0.0)
             contracts = outcome.get("contracts", 0)

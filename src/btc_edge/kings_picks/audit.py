@@ -26,8 +26,9 @@ def _add_column_if_missing(conn: sqlite3.Connection, table: str, column: str, de
 class WhaleAlphaLogger:
     """Append-only, thread-safe audit store (stdlib sqlite3)."""
 
-    def __init__(self, db_path: str | Path = DEFAULT_DB_PATH) -> None:
-        self.path = Path(db_path)
+    def __init__(self, db_path: str | Path | None = None) -> None:
+        # CALL-time default (test isolation can redirect ``DEFAULT_DB_PATH``).
+        self.path = Path(db_path if db_path is not None else DEFAULT_DB_PATH)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
@@ -64,6 +65,11 @@ class WhaleAlphaLogger:
         # King's conviction tier (BRONZE/SILVER/GOLD/PLATINUM) — tracked so the
         # actual winrate & PnL per tier can be measured. NULL = legacy / no label.
         _add_column_if_missing(self._conn, "kings_signals", "conviction", "TEXT")
+        # Execution-quality audit on executed rows: whale's stated price, VWAP fill
+        # (dollars) and cents paid over the stated price. NULL when not executed.
+        _add_column_if_missing(self._conn, "kings_signals", "signal_price", "REAL")
+        _add_column_if_missing(self._conn, "kings_signals", "fill_price", "REAL")
+        _add_column_if_missing(self._conn, "kings_signals", "slippage_paid_cents", "INTEGER")
         self._conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_kings_signals_discord_mid "
             "ON kings_signals(discord_message_id) WHERE discord_message_id IS NOT NULL"
@@ -97,6 +103,9 @@ class WhaleAlphaLogger:
             extra.get("error"),
             extra.get("call_tier", getattr(signal, "call_tier", "STANDARD") or "STANDARD"),
             extra.get("conviction", getattr(signal, "conviction", None)),
+            extra.get("signal_price"),
+            extra.get("fill_price"),
+            extra.get("slippage_paid_cents"),
             mid,
         )
         with self._lock:
@@ -112,7 +121,9 @@ class WhaleAlphaLogger:
                             ts = ?, source = ?, asset = ?, contract_type = ?,
                             side = ?, strike_price = ?, max_entry_price = ?,
                             raw_text = ?, outcome = ?, order_id = ?, filled = ?,
-                            error = ?, call_tier = ?, conviction = ?, discord_message_id = ?
+                            error = ?, call_tier = ?, conviction = ?,
+                            signal_price = ?, fill_price = ?, slippage_paid_cents = ?,
+                            discord_message_id = ?
                         WHERE id = ?
                         """,
                         (*values, int(row[0])),
@@ -124,8 +135,9 @@ class WhaleAlphaLogger:
                 INSERT INTO kings_signals
                     (ts, source, asset, contract_type, side, strike_price,
                      max_entry_price, raw_text, outcome, order_id, filled, error,
-                     call_tier, conviction, discord_message_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     call_tier, conviction, signal_price, fill_price,
+                     slippage_paid_cents, discord_message_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 values,
             )
