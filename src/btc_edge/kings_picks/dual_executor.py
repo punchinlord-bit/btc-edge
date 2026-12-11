@@ -585,6 +585,20 @@ def _position_side_and_qty(row: dict[str, Any]) -> tuple[str | None, int]:
     return None, 0
 
 
+_EXIT_FILL_KEYS = (
+    "filled_count", "fill_count_fp", "fill_count", "yes_fill_count",
+    "no_fill_count", "taker_fill_count", "maker_fill_count",
+)
+
+
+def _exit_fill_reported(resp: Any) -> bool:
+    """True when an order payload explicitly reports a fill count (0 included)."""
+    from btc_edge.connectors.kalshi_client import _order_envelope
+
+    order = _order_envelope(resp)
+    return bool(order) and any(order.get(k) is not None for k in _EXIT_FILL_KEYS)
+
+
 def _position_row_matches(row: dict[str, Any], ticker: str) -> bool:
     """True when a position row belongs to ``ticker`` (exact, else series)."""
     row_ticker = str(row.get("ticker") or "").strip()
@@ -654,6 +668,24 @@ class DualKalshiExecutor:
         # Last arbiter verdict, so the listener can render the caution banner and
         # wire the Force-15% override buttons without re-running the gate.
         self.last_verdict: ArbiterVerdict | None = None
+        # Local position ledger (entry/exit fill fallback for cashout/exits). Built
+        # lazily so offline callers/tests that never touch the exit path do not open
+        # a SQLite file.
+        self._position_ledger_obj: Any = None
+
+    def _position_ledger(self) -> Any:
+        """The process-wide local position ledger (lazily constructed).
+
+        ``getattr`` keeps this safe for ``__new__``-constructed test doubles that
+        never ran ``__init__``.
+        """
+        obj = getattr(self, "_position_ledger_obj", None)
+        if obj is None:
+            from btc_edge.execution.position_ledger import PositionLedger
+
+            obj = PositionLedger()
+            self._position_ledger_obj = obj
+        return obj
 
     @staticmethod
     def _config_from_settings() -> PartnerConfig:
@@ -1449,6 +1481,15 @@ class DualKalshiExecutor:
                 filled = 0
         plan["order_id"] = order_id
         plan["filled"] = filled
+        if filled > 0:
+            # Track the open position locally so a positions-read outage during a
+            # later cashout/exit can still resolve the held side and quantity.
+            try:
+                self._position_ledger().record_entry(
+                    ADMIN_ACCOUNT_KEY, ticker, str(plan.get("side") or "yes"), filled
+                )
+            except Exception as exc:  # noqa: BLE001 - ledger write must not fail the entry
+                logger.warning("entry ledger update failed for %s: %s", ticker, exc)
         if filled:
             plan["status"] = "executed"
         elif resting:
@@ -2510,38 +2551,21 @@ class DualKalshiExecutor:
         exit_mode: str,
     ) -> dict[str, Any]:
         """Sell ONE wallet's held position on ``ticker`` (partial or full)."""
-        try:
-            payload = await client.get_positions(limit=200)
-        except Exception as exc:  # noqa: BLE001 - fault isolation per wallet
-            return {
-                "status": "error",
-                "reason": "positions_unavailable",
-                "error": str(exc)[:160],
-                "account": account,
-            }
-        rows = []
-        if isinstance(payload, dict):
-            rows = payload.get("market_positions") or payload.get("positions") or []
-        explicit_ticker = bool(str(getattr(signal, "ticker", "") or "").strip())
-        wanted_side = str(getattr(signal, "side", "") or "").strip().lower()
+        from btc_edge.execution.position_ledger import resolve_held_rows
 
-        held: list[tuple[str, int, str]] = []
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            row_ticker = str(row.get("ticker") or "").strip()
-            if not _position_row_matches(row, ticker):
-                continue
-            # An explicit whale ticker must match EXACTLY; the series fallback is
-            # only used when the message carried no contract id at all.
-            if explicit_ticker and row_ticker != ticker:
-                continue
-            side, qty = _position_side_and_qty(row)
-            if side is None or qty <= 0:
-                continue
-            if wanted_side and side != wanted_side:
-                continue
-            held.append((side, qty, row_ticker))
+        wanted_side = str(getattr(signal, "side", "") or "").strip().lower() or None
+        # An explicit whale ticker must match EXACTLY; the series fallback is only
+        # used when the message carried no contract id at all. Each held row keeps
+        # its OWN ticker so a series match is never sold as a different contract.
+        explicit_ticker = bool(str(getattr(signal, "ticker", "") or "").strip())
+        # Live-first with a persistent-ledger fallback (tight 1.5s timeout). An empty
+        # result is ``no_open_position`` — we NEVER place a new BUY on an exit signal.
+        held: list[tuple[str, int, str]] = await resolve_held_rows(
+            client, account, ticker,
+            ledger=self._position_ledger(),
+            wanted_side=wanted_side,
+            exact_ticker=explicit_ticker,
+        )
         if not held:
             return {"status": "skipped", "reason": "no_open_position", "account": account}
 
@@ -2573,6 +2597,7 @@ class DualKalshiExecutor:
             # rejection (stale price / IOC-FOK mismatch / wide spread / rate limit)
             # re-queries the book and retries up to WHALE_EXIT_MAX_RETRIES.
             filled = 0
+            remaining = 0
             order_id = None
             sell_price = price
             sell_error = None
@@ -2615,10 +2640,34 @@ class DualKalshiExecutor:
 
                     meta = _order_meta(resp)
                     order_id = meta.get("order_id")
-                    filled = int(meta["filled_count"]) if meta.get("filled_count") else count
+                    # Use the ACTUAL reported fill count — a reported 0 is a real
+                    # zero fill (IOC found no bid), never "assume fully filled".
+                    # Only a payload that reports no fill count at all keeps the
+                    # legacy assumption that the ack traded in full.
+                    filled = (
+                        int(meta["filled_count"])
+                        if _exit_fill_reported(resp)
+                        else count
+                    )
+                    remaining = meta.get("remaining_count")
+                    remaining = int(remaining) if remaining is not None else max(0, count - filled)
                 except Exception:  # noqa: BLE001 - a meta miss must not lose the fill
                     order_id = None
                     filled = count
+                    remaining = 0
+                if remaining > 0:
+                    # Surface an unfilled remainder clearly — a cashout that left
+                    # contracts on the book must never be reported as a clean exit.
+                    logger.warning(
+                        "EXIT partially filled on %s %s: %d filled, %d remaining",
+                        account, row_ticker, filled, remaining,
+                    )
+                # Reconcile the local ledger so a future positions-read outage still
+                # reflects the reduced/closed position (never a stale "still open").
+                try:
+                    self._position_ledger().record_exit(account, row_ticker, side, filled)
+                except Exception as exc:  # noqa: BLE001 - ledger write must not fail the exit
+                    logger.warning("EXIT ledger update failed for %s: %s", account, exc)
                 # The retry succeeded: clear any stale transient error so the leg
                 # is reported as a fill, not as the earlier failed attempt.
                 sell_error = None
@@ -2640,6 +2689,23 @@ class DualKalshiExecutor:
                     }
                 )
                 continue
+            if filled <= 0:
+                legs.append(
+                    {
+                        "status": "unfilled",
+                        "reason": "exit_zero_fill",
+                        "account": account,
+                        "side": side,
+                        "contracts": 0,
+                        "requested": count,
+                        "held": qty,
+                        "price": sell_price,
+                        "order_id": order_id,
+                        "ticker": row_ticker,
+                        "remaining_count": remaining,
+                    }
+                )
+                continue
             legs.append(
                 {
                     "status": "filled",
@@ -2651,6 +2717,7 @@ class DualKalshiExecutor:
                     "price": sell_price,
                     "order_id": order_id,
                     "ticker": row_ticker,
+                    "remaining_count": remaining,
                 }
             )
 
@@ -2660,8 +2727,9 @@ class DualKalshiExecutor:
             return legs[0]
         # More than one held row on the same contract (rare: YES and NO both
         # open). Report the aggregate while keeping every leg visible.
+        any_filled = any(leg.get("status") == "filled" for leg in legs)
         return {
-            "status": "filled",
+            "status": "filled" if any_filled else "unfilled",
             "account": account,
             "contracts": sum(int(leg.get("contracts") or 0) for leg in legs),
             "price": legs[0].get("price"),
