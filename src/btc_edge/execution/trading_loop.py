@@ -2204,6 +2204,9 @@ class TradingLoop:
             return {
                 "mode": "maker_spot_aborted", "price": maker_price, "order_id": "",
                 "confirmed_unfilled": True,  # nothing transmitted
+                # A skip, not an abort: the taker fallback would fire on the SAME
+                # stale feed (fail-open). Stand aside until the feed recovers.
+                "skip_reason": "stale_spot_feed",
             }
 
         # Idempotent client_order_id so a timeout + retry never double-fills.
@@ -2370,6 +2373,22 @@ class TradingLoop:
     MID_WINDOW_MIN_REMAINING_S = 120.0
     #: The decision-time snapshot must come from THIS tick's quote.
     DECISION_QUOTE_MAX_AGE_S = 5.0
+
+    def _taker_blocked_by_stale_spot(self, venue: str, d: Any) -> bool:
+        """Same 3s stale-feed gate as the maker path, for a Kalshi taker BUY.
+
+        Never size a taker against a phantom spot (fail CLOSED); sets the
+        ``stale_spot_feed`` reason code on the venue status.
+        """
+        if not (self._is_kalshi_venue(venue) and getattr(d, "action", None) == "buy"):
+            return False
+        from btc_edge.connectors.spot_feeds import spot_is_fresh
+
+        if spot_is_fresh(self.state):
+            return False
+        logger.info("taker entry blocked: stale spot feed (%s)", venue)
+        self.state.bot_status[venue] = "SKIP: stale_spot_feed"
+        return True
 
     def _snapshot_decision_quote(self, tf: int, venue: str, d: Any) -> None:
         """Freeze the executable quote at the window's FIRST buy decision.
@@ -2759,6 +2778,8 @@ class TradingLoop:
 
             if not maker_filled:
                 # Taker fallback (or Polymarket / non-maker path).
+                if self._taker_blocked_by_stale_spot(venue, d):
+                    continue
                 is_maker = False
                 fee = fee_models.fee(venue, size, d.price, is_maker)
                 notional = d.price * size

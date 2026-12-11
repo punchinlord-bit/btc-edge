@@ -101,3 +101,15 @@ async def test_cancel_with_confirmed_zero_fill_stays_unfilled():
     res = await loop._maker_after_cancel(fake, "mk-1", 0.39, "maker_ttl_canceled")
     assert res["mode"] == "maker_ttl_canceled"
     assert "filled_count" not in res
+
+
+async def test_stale_spot_is_a_skip_not_a_taker_fallback():
+    """A stale feed must stand the Shark aside: the maker result carries a
+    skip_reason (the router's no-fallback branch) and nothing is transmitted."""
+    fake = _FakeKalshi(before_cancel={}, after_cancel={})
+    loop, state = _loop(fake)
+    state.spot_ts["kalshi"] = time.time() - 60.0  # 60s-old tick
+    res = await loop._place_maker_entry_unlocked("kalshi", _Decision(), size=5.0)
+    assert res["skip_reason"] == "stale_spot_feed"
+    assert res["confirmed_unfilled"] is True
+    assert fake.place_calls == []
