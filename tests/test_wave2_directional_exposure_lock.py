@@ -44,6 +44,12 @@ T1H = "KXBTCD-26DEC1112-T95000"
 def lockdb(tmp_path, monkeypatch):
     """Every default ``StateCoordinator()`` resolves to ``tmp/data/state_locks.db``."""
     monkeypatch.chdir(tmp_path)
+    # conftest redirects the default to an isolated file; pin it back to the
+    # RELATIVE production layout so this test still exercises ``data/state_locks.db``
+    # (resolved under the chdir'd tmp_path, never the real repo).
+    from btc_edge.execution import exposure_lock
+
+    monkeypatch.setattr(exposure_lock, "DEFAULT_LOCK_DB", Path("data/state_locks.db"))
     return tmp_path / "data" / "state_locks.db"
 
 

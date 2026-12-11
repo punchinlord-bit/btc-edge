@@ -1603,6 +1603,26 @@ class KalshiClient:
     async def get_orderbook(self, ticker: str) -> dict[str, Any]:
         return await self._request("GET", f"/markets/{ticker}/orderbook")
 
+    async def _pretrade_book(
+        self, ticker: str, side: str, ceiling: float
+    ) -> dict[str, Any] | None:
+        """``pretrade_ioc_book_check`` on the live book, or ``None`` (no data).
+
+        ``None`` — a fetch failure or a payload with no orderbook — lets the IOC
+        proceed exactly as before: the guard only acts on book data it HAS.
+        """
+        try:
+            payload = await self.get_orderbook(ticker)
+        except Exception as exc:  # noqa: BLE001 - the guard must never block on I/O
+            logger.warning("IOC pre-trade book fetch failed for %s: %s", ticker, exc)
+            return None
+        if not isinstance(payload, dict) or not (
+            isinstance(payload.get("orderbook_fp"), dict)
+            or isinstance(payload.get("orderbook"), dict)
+        ):
+            return None
+        return pretrade_ioc_book_check(parse_orderbook(payload, ticker), side, ceiling)
+
     async def _log_slippage_miss(
         self,
         ticker: str,
@@ -2412,6 +2432,7 @@ class KalshiClient:
         client_order_id: str | None = None,
         jitter_ms: int = 0,
         base_delay_s: float = 0.12,
+        pretrade_book_check: bool = True,
     ) -> dict[str, Any]:
         """Instant IMMEDIATE-OR-CANCEL reentry for whale entries.
 
@@ -2444,6 +2465,23 @@ class KalshiClient:
                 status="unfilled",
                 reason=f"cutoff guard: {remain:.0f}s to close (< {cutoff_sec:.0f}s)",
             )
+
+        # Pre-trade book guard (BUY only, when book data is present): never fire a
+        # blind IOC sweep into an empty, crossed, or out-of-reach book.
+        if pretrade_book_check and str(action).lower() == "buy":
+            check = await self._pretrade_book(ticker, side, int(max_dynamic_cents) / 100.0)
+            if check is not None:
+                logger.info(
+                    "IOC pre-trade %s %s lane=%s: best_ask=%s depth<=%.2f=%s spread=%sc",
+                    ticker, side, lane, check["best_ask"], check["ceiling"],
+                    check["depth"], check["spread_cents"],
+                )
+                if not check["ok"]:
+                    return self._verified_fill(
+                        {"order": {"order_id": None, "status": "unfilled"}},
+                        "", 0, remaining=int(count), status="unfilled",
+                        reason=check["reason"],
+                    )
 
         remaining = int(count)
         filled_total = 0
@@ -2481,7 +2519,10 @@ class KalshiClient:
             rem = meta["remaining_count"]
             remaining = max(0, int(rem)) if rem is not None else max(0, remaining - filled)
             filled_total += filled
-            price_sum += filled * target
+            # An IOC fills at the RESTING price (<= limit): use the exchange's V2
+            # fill cost when reported, never assume every contract paid the limit.
+            actual = order_fill_snapshot(resp)["avg_price"]
+            price_sum += filled * (actual if actual is not None else target)
             if meta["order_id"]:
                 last_order_id = meta["order_id"]
             if remaining <= 0:
@@ -3194,6 +3235,46 @@ def parse_orderbook(payload: dict[str, Any], ticker: str) -> KalshiOrderBook:
         bids=bids,
         asks=asks,
     )
+
+
+def pretrade_ioc_book_check(
+    book: KalshiOrderBook, side: str, ceiling: float
+) -> dict[str, Any]:
+    """Pre-trade guard for an IOC BUY sweep (pure, deterministic).
+
+    Blocks ONLY a sweep that cannot legitimately fill: no resting asks on the
+    side being bought (``thin_book``), a crossed YES book (``invalid_book``), or
+    zero contracts offered at/below ``ceiling`` (``thin_book``). Always returns
+    the pre-trade best ask, depth-to-ceiling and spread for the audit log.
+    """
+    side_l = str(side or "").strip().lower()
+    if side_l == "no":
+        # A YES bid at p is a NO ask at 1 - p.
+        levels = sorted(
+            ((round(1.0 - lvl.price, 6), lvl.size) for lvl in book.bids),
+            key=lambda x: x[0],
+        )
+        opp_best = (1.0 - book.best_ask) if book.asks else None  # best NO bid
+    else:
+        levels = [(lvl.price, lvl.size) for lvl in book.asks]
+        opp_best = book.best_bid if book.bids else None
+    best_ask = levels[0][0] if levels else None
+    depth = round(sum(size for px, size in levels if px <= float(ceiling) + 1e-9), 2)
+    spread_cents = (
+        round((best_ask - opp_best) * 100, 1)
+        if best_ask is not None and opp_best is not None else None
+    )
+    out = {"ok": True, "reason": "", "best_ask": best_ask, "depth": depth,
+           "spread_cents": spread_cents, "ceiling": round(float(ceiling), 4)}
+    if book.bids and book.asks and book.best_bid > book.best_ask + 1e-9:
+        out.update(ok=False, reason=(
+            f"invalid_book: crossed (bid {book.best_bid:.2f} > ask {book.best_ask:.2f})"))
+    elif best_ask is None:
+        out.update(ok=False, reason=f"thin_book: no {side_l or 'yes'} asks resting")
+    elif depth <= 0:
+        out.update(ok=False, reason=(
+            f"thin_book: best {side_l or 'yes'} ask {best_ask:.2f} > ceiling {float(ceiling):.2f}"))
+    return out
 
 
 def format_slippage_miss_diagnostic(
