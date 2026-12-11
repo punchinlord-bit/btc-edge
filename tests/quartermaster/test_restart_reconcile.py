@@ -132,3 +132,22 @@ def test_exit_cid_reused_for_unknown_state_retry(tmp_path):
     assert qm._next_exit_cid(pos) == base          # first exit
     _exit_record(qm, pos, status="resting")
     assert qm._next_exit_cid(pos) == base          # idempotent retry of a live leg
+
+
+def test_restart_mid_exit_partial_fill_keeps_entry_price_and_fresh_cid(tmp_path):
+    """Exit order partly filled before the crash: live qty is the truth, the entry
+    price is NEVER reset to 0, the terminal exit id is never reused."""
+    k = _Kalshi([{"ticker": TICK, "position_fp": "2.00"}], order_status="canceled")
+    qm, st = _qm(tmp_path, k)
+    pos = st.upsert_position(_pos(QuartermasterState.PROFIT_EXITING, qty=5))
+    cid = _exit_record(qm, pos)
+
+    asyncio.run(qm.reconcile_after_restart("A"))
+    got = st.get_position("A", "s1")
+    assert got.state is QuartermasterState.ACTIVE_MANAGED
+    assert got.filled_qty == 2
+    assert got.avg_entry_cents == 40                      # never reverted to 0
+    assert k.cancels == []                                # already terminal: no cancel
+    assert st.get_order_by_client_id(cid).status == "canceled"
+    nxt = qm._next_exit_cid(got)
+    assert nxt != cid and nxt.startswith(cid)
