@@ -1,6 +1,6 @@
 #!/bin/bash
 # ============================================================================
-# harden_discord_rdp_safe.sh â€” ZERO-DISRUPTION RAM/OOM stabilization for discord-rdp
+# harden_discord_rdp_safe.sh Ã¢â‚¬â€ ZERO-DISRUPTION RAM/OOM stabilization for discord-rdp
 #
 # Runs on rdpuser@216.128.145.39 as root. Idempotent; NEVER touches Firefox,
 # Tampermonkey, Xorg, XRDP (live session), sshd, or the 127.0.0.1:4555 tunnel.
@@ -11,6 +11,7 @@
 #     ssh -t rdpuser@216.128.145.39 'sudo bash /tmp/harden_discord_rdp_safe.sh'
 # ============================================================================
 set -uo pipefail
+export NEEDRESTART_SUSPEND=1
 export NEEDRESTART_MODE=l
 export DEBIAN_FRONTEND=noninteractive
 TS=$(date +%Y%m%d%H%M%S)
@@ -120,4 +121,4 @@ else
     echo "[safe] startwm.sh already hardened (skip)"
 fi
 
-echo "[safe] DONE â€” zero services restarted, Firefox/tunnel/XRDP untouched"
+echo "[safe] DONE Ã¢â‚¬â€ zero services restarted, Firefox/tunnel/XRDP untouched"
