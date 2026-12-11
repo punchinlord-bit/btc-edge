@@ -283,6 +283,15 @@ def _shark_scale_multiplier() -> float:
         return 0.25
 
 
+def _maker_fill_count(order: Any) -> int:
+    """Filled contracts from ANY Kalshi order shape (incl. V2 ``fill_count_fp``)."""
+    if not isinstance(order, dict) or not order:
+        return 0
+    from btc_edge.connectors.kalshi_client import _order_count
+
+    return _order_count(order)
+
+
 class TradingLoop:
     """Orchestrates the strategy → router → settlement cycle against live data."""
 
@@ -2100,10 +2109,11 @@ class TradingLoop:
             PRIMARY_ACCOUNT_ID, ticker, ticker, side, price_cents
         )
 
+        requested = max(1, int(round(size)))
         try:
             resp = await client.place_order(
                 ticker=ticker, side=side, action="buy",
-                count=max(1, int(round(size))), price=maker_price,
+                count=requested, price=maker_price,
                 order_type="limit", post_only=True,
                 client_order_id=cid,
             )
@@ -2143,12 +2153,9 @@ class TradingLoop:
                     with contextlib.suppress(Exception):
                         await client.cancel_order(order_id)
                     self._disarm_anti_snipe()
-                    return {
-                        "mode": "maker_spot_aborted", "price": maker_price, "order_id": order_id,
-                        "confirmed_unfilled": await self._maker_cancel_confirmed_unfilled(
-                            client, order_id
-                        ),
-                    }
+                    return await self._maker_after_cancel(
+                        client, order_id, maker_price, "maker_spot_aborted"
+                    )
             # Poll the resting order's status.
             try:
                 o = await client.get_order(order_id)
@@ -2162,12 +2169,16 @@ class TradingLoop:
             # are the per-outcome legs). A resting order with ZERO fills must never be
             # treated as filled — only ``executed`` status or a positive fill count
             # registers a real position.
-            filled = int(
-                o.get("filled_count")
-                or o.get("yes_fill_count")
-                or o.get("no_fill_count")
-                or 0
-            )
+            filled = _maker_fill_count(o)
+            if filled > 0 and status != "executed" and filled < requested:
+                # PARTIAL maker fill: cancel the resting remainder and keep exactly
+                # what traded (never chase the rest with a taker order).
+                with contextlib.suppress(Exception):
+                    await client.cancel_order(order_id)
+                self._disarm_anti_snipe()
+                return await self._maker_after_cancel(
+                    client, order_id, maker_price, "maker_ttl_canceled", floor_filled=filled
+                )
             if status == "executed" or filled > 0:
                 # A post-only maker order fills at exactly its limit price
                 # (``maker_price``), which is already the contract's OWN price (YES
@@ -2179,22 +2190,60 @@ class TradingLoop:
                 # underwater when it was actually ~flat).
                 fill_price = resolve_maker_fill_price(maker_price)
                 self._disarm_anti_snipe()
-                return {"mode": "maker_filled", "price": fill_price, "order_id": order_id}
+                return {
+                    "mode": "maker_filled", "price": fill_price, "order_id": order_id,
+                    "filled_count": filled if filled > 0 else requested,
+                }
             if status in ("canceled", "rejected", "expired"):
                 self._disarm_anti_snipe()
+                if filled > 0:  # cancelled by the exchange AFTER a partial fill
+                    return {
+                        "mode": "maker_filled",
+                        "price": resolve_maker_fill_price(maker_price),
+                        "order_id": order_id, "filled_count": filled, "partial": True,
+                    }
                 return {
                     "mode": "maker_ttl_canceled", "price": maker_price, "order_id": order_id,
                     "confirmed_unfilled": order_confirmed_unfilled(o),
                 }
             await asyncio.sleep(0.2)
 
-        # TTL expired unfilled — cancel, never leave a stale bid on the book.
+        # TTL expired — cancel, never leave a stale bid on the book. A fill that
+        # landed between the last poll and the cancel is still read back.
         with contextlib.suppress(Exception):
             await client.cancel_order(order_id)
         self._disarm_anti_snipe()
+        return await self._maker_after_cancel(
+            client, order_id, maker_price, "maker_ttl_canceled"
+        )
+
+    async def _maker_after_cancel(
+        self, client: Any, order_id: str, maker_price: float, unfilled_mode: str,
+        *, floor_filled: int = 0,
+    ) -> dict[str, Any]:
+        """Read the order's FINAL state after a cancel and classify it.
+
+        Any contracts that traded before the cancel (partial fill, or a fill racing
+        the TTL / spot-abort) are a real position: return ``maker_filled`` with the
+        actual ``filled_count`` so the caller records it and does NOT fall back to
+        a taker order. Only a confirmed zero fill reports ``unfilled_mode``.
+        """
+        final: dict[str, Any] = {}
+        try:
+            raw = await client.get_order(order_id)
+            final = (raw.get("order") or raw) if isinstance(raw, dict) else {}
+        except Exception:  # noqa: BLE001 - unknown state: keep the lease, trust floor
+            final = {}
+        filled = max(_maker_fill_count(final), int(floor_filled))
+        if filled > 0:
+            return {
+                "mode": "maker_filled",
+                "price": resolve_maker_fill_price(maker_price),
+                "order_id": order_id, "filled_count": filled, "partial": True,
+            }
         return {
-            "mode": "maker_ttl_canceled", "price": maker_price, "order_id": order_id,
-            "confirmed_unfilled": await self._maker_cancel_confirmed_unfilled(client, order_id),
+            "mode": unfilled_mode, "price": maker_price, "order_id": order_id,
+            "confirmed_unfilled": bool(final) and order_confirmed_unfilled(final),
         }
 
     def _record_entry_mode(self, mode: str) -> None:
@@ -2545,10 +2594,27 @@ class TradingLoop:
                     verified_order_id = result.get("order_id") or None
                     fill_price = result["price"]
                     is_maker = True  # maker fill -> $0 taker fee
+                    # Record the ACTUAL filled quantity (a partial maker fill is a
+                    # real position of ``filled_count``); the unfilled remainder was
+                    # cancelled and is never chased with a taker order.
+                    filled_ct = result.get("filled_count")
+                    if filled_ct is not None and 0 < float(filled_ct) < float(size):
+                        logger.warning(
+                            "maker entry PARTIAL fill (%s %s): %s/%s filled; remainder "
+                            "cancelled, no taker fallback", venue, d.side, filled_ct, size,
+                        )
+                        self.wallet_scaler.release(float(d.price) * (float(size) - float(filled_ct)))
+                        size = float(filled_ct)
                     fee = fee_models.fee(venue, size, fill_price, is_maker)
                     notional = fill_price * size
                     if exposure + notional > max_exposure:
-                        continue
+                        # The contracts are ALREADY bought: dropping them here would
+                        # orphan a live position. Record it and flag the breach.
+                        logger.warning(
+                            "maker fill exceeds exposure cap (%s): %.2f + %.2f > %.2f "
+                            "— recording the filled position anyway",
+                            venue, exposure, notional, max_exposure,
+                        )
                 else:
                     logger.info("maker entry (%s %s): %s — falling back to taker",
                                 venue, d.side, entry_mode)
