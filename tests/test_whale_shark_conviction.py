@@ -298,3 +298,118 @@ def test_trade_alert_without_conviction_is_unchanged():
 def test_status_reply_shows_conviction_settings():
     text = alerts.status_reply(_cfg(conviction_skip_bronze=True))
     assert "Conviction sizing: ON (skip Bronze: True)" in text
+
+
+# -- kings_signals audit DB: schema-safe, read-only ingress --------------------
+import sqlite3  # noqa: E402
+
+from btc_edge.lanes.whale_shark.window_source import (  # noqa: E402
+    live_whale_provider,
+    read_kings_signals,
+)
+
+_NOW = 1_800_000_450.0  # mid-window, so _NOW - 60 stays in the same 15m window
+_WID = window_open_ts(_NOW)
+
+# Mirrors the base CREATE TABLE in kings_picks/audit.py (pre-conviction migration).
+_LEGACY_DDL = """
+CREATE TABLE kings_signals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL, source TEXT NOT NULL, asset TEXT NOT NULL,
+    contract_type TEXT NOT NULL, side TEXT NOT NULL, strike_price REAL,
+    max_entry_price REAL, raw_text TEXT NOT NULL, outcome TEXT, order_id TEXT,
+    filled INTEGER DEFAULT 0, error TEXT,
+    call_tier TEXT NOT NULL DEFAULT 'STANDARD', discord_message_id TEXT
+)"""
+
+
+def _make_db(path: Path, *, with_conviction: bool) -> Path:
+    conn = sqlite3.connect(path)
+    conn.execute(_LEGACY_DDL)
+    if with_conviction:
+        conn.execute("ALTER TABLE kings_signals ADD COLUMN conviction TEXT")
+    rows = [
+        # (ts, asset, contract_type, side, raw_text, conviction)
+        (_NOW - 60, "BTC", "15m", "UP", "BTC 15m UP Conviction: SILVER", "SILVER"),
+        (_NOW - 10, "BTC", "15m", "UP", "BTC 15m UP Conviction: **Platinum**", None),
+        (_NOW - 5, "ETH", "15m", "DOWN", "ETH 15m DOWN Conviction: GOLD", "GOLD"),
+    ]
+    for ts, asset, ctype, side, raw, conv in rows:
+        if with_conviction:
+            conn.execute(
+                "INSERT INTO kings_signals (ts, source, asset, contract_type, side, raw_text,"
+                " conviction) VALUES (?, 'discord', ?, ?, ?, ?, ?)",
+                (ts, asset, ctype, side, raw, conv))
+        else:
+            conn.execute(
+                "INSERT INTO kings_signals (ts, source, asset, contract_type, side, raw_text)"
+                " VALUES (?, 'discord', ?, ?, ?, ?)", (ts, asset, ctype, side, raw))
+    conn.commit()
+    conn.close()
+    return path
+
+
+def _columns(path: Path) -> list[str]:
+    conn = sqlite3.connect(path)
+    try:
+        return [r[1] for r in conn.execute("PRAGMA table_info(kings_signals)")]
+    finally:
+        conn.close()
+
+
+def test_read_kings_signals_with_conviction_column(tmp_path):
+    db = _make_db(tmp_path / "audit.db", with_conviction=True)
+    rows = read_kings_signals(db)
+    assert rows is not None and len(rows) == 3
+    assert {"ts", "asset", "contract_type", "side", "conviction", "raw_text"} <= set(rows[0])
+    assert rows[0]["asset"] == "ETH"  # newest first
+
+
+def test_read_kings_signals_legacy_schema_no_conviction_column(tmp_path):
+    db = _make_db(tmp_path / "legacy.db", with_conviction=False)
+    before = _columns(db)
+    rows = read_kings_signals(db)  # must NOT raise "no such column: conviction"
+    assert rows is not None and len(rows) == 3
+    assert "conviction" not in rows[0]
+    assert rows[0]["raw_text"].startswith("ETH")
+    assert _columns(db) == before  # read-only: the lane never migrates the audit DB
+
+
+def test_provider_prefers_conviction_column_then_raw_text(tmp_path):
+    db = _make_db(tmp_path / "audit.db", with_conviction=True)
+    sigs = live_whale_provider("BTC", db_path=db)(_WID)
+    # Newest BTC row has a NULL conviction column -> parsed from raw_text.
+    by_ts = {s["ts"]: s for s in sigs}
+    assert by_ts[_NOW - 10]["conviction"] == "PLATINUM"
+    assert by_ts[_NOW - 60]["conviction"] == "SILVER"
+    assert all(s["side"] == "yes" for s in sigs) and len(sigs) == 2  # ETH filtered
+
+
+def test_provider_legacy_db_falls_back_to_raw_text(tmp_path):
+    db = _make_db(tmp_path / "legacy.db", with_conviction=False)
+    sigs = live_whale_provider("BTC", db_path=db)(_WID)
+    assert sorted(s["conviction"] for s in sigs) == ["PLATINUM", "SILVER"]
+
+
+@pytest.mark.parametrize("with_conviction", [True, False])
+def test_window_source_end_to_end_on_both_schemas(tmp_path, with_conviction):
+    db = _make_db(tmp_path / "audit.db", with_conviction=with_conviction)
+    row = asyncio.run(_source(live_whale_provider("BTC", db_path=db), now=_NOW)(_NOW))
+    assert row["whale_side"] == "yes" and row["whale_n"] == 2
+    assert row["conviction"] == "PLATINUM"  # latest sided BTC signal
+
+
+def test_read_kings_signals_missing_db_is_feed_down(tmp_path):
+    missing = tmp_path / "nope.db"
+    assert read_kings_signals(missing) is None
+    assert not missing.exists()  # mode=ro never creates the file
+    assert live_whale_provider("BTC", db_path=missing)(_WID) is None
+
+
+def test_read_kings_signals_missing_required_column_is_feed_down(tmp_path):
+    db = tmp_path / "broken.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE kings_signals (id INTEGER PRIMARY KEY, ts REAL, raw_text TEXT)")
+    conn.commit()
+    conn.close()
+    assert read_kings_signals(db) is None

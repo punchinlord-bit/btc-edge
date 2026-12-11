@@ -56,6 +56,8 @@ LEDGER_DB_PATH = "data/whale_shark_ledger.db"
 # Read-only research datasets (opened with mode=ro by research.dataset).
 CLEAN_DATASET_DB = "data/whale_shark_clean_dataset.db"
 KNIGHTS_SIGNALS_DB = "data/brain_dataset.db"
+# King's whale audit log (``kings_signals``) — opened READ-ONLY by window_source.
+KINGS_AUDIT_DB = "data/kings_picks_audit.db"
 
 
 def _as_bool(value: Any, default: bool = False) -> bool:
@@ -190,6 +192,7 @@ __all__ = [
     "CONVICTION_UNKNOWN",
     "DEFAULT_CONVICTION_MULTIPLIERS",
     "DEFAULT_CONFIG_PATH",
+    "KINGS_AUDIT_DB",
     "KNIGHTS_SIGNALS_DB",
     "LEDGER_DB_PATH",
     "WhaleSharkConfig",

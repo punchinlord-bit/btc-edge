@@ -45,11 +45,14 @@ join + validation logic, so it is unit-testable without any network transport.
 from __future__ import annotations
 
 import logging
+import sqlite3
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from btc_edge.kings_picks.conviction import parse_conviction
+from btc_edge.lanes.whale_shark.config import KINGS_AUDIT_DB
 from btc_edge.lanes.whale_shark.research.edges.base import normalize_side
 
 logger = logging.getLogger(__name__)
@@ -323,6 +326,8 @@ class WhaleSharkWindowSource:
 
 
 __all__ = [
+    "KINGS_OPTIONAL_COLUMNS",
+    "KINGS_REQUIRED_COLUMNS",
     "KalshiProvider",
     "SpotProvider",
     "WhaleProvider",
@@ -333,27 +338,71 @@ __all__ = [
     "build_window_source",
     "live_whale_provider",
     "market_mid",
+    "read_kings_signals",
     "window_open_ts",
 ]
 
 
-def live_whale_provider(asset: str = "BTC") -> WhaleProvider:
+#: ``kings_signals`` columns the whale feature cannot work without.
+KINGS_REQUIRED_COLUMNS: tuple[str, ...] = ("ts", "asset", "contract_type", "side")
+#: Optional columns, selected only when present (``conviction`` is a later
+#: migration; ``raw_text`` is the flattened Discord message body).
+KINGS_OPTIONAL_COLUMNS: tuple[str, ...] = ("conviction", "raw_text")
+
+
+def read_kings_signals(
+    db_path: str | Path = KINGS_AUDIT_DB, limit: int = 500
+) -> list[dict[str, Any]] | None:
+    """Newest-first ``kings_signals`` rows, opened STRICTLY read-only.
+
+    The schema is checked with ``PRAGMA table_info`` first and only columns
+    that exist are selected, so an unmigrated DB (no ``conviction`` column)
+    reads cleanly instead of raising ``no such column``. Never migrates or
+    writes. Returns ``None`` when the store is missing/unreadable or lacks a
+    required column (feed down).
+    """
+    try:
+        uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    except sqlite3.Error as exc:
+        logger.debug("whale_shark window_source: audit DB open failed: %s", exc)
+        return None
+    try:
+        present = {str(r[1]) for r in conn.execute("PRAGMA table_info(kings_signals)")}
+        if not set(KINGS_REQUIRED_COLUMNS) <= present:
+            logger.debug("whale_shark window_source: kings_signals missing required columns")
+            return None
+        # Column names come only from the fixed whitelists above (no user input).
+        cols = [c for c in (*KINGS_REQUIRED_COLUMNS, *KINGS_OPTIONAL_COLUMNS) if c in present]
+        rows = conn.execute(
+            f"SELECT {', '.join(cols)} FROM kings_signals ORDER BY rowid DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [dict(zip(cols, r)) for r in rows]
+    except sqlite3.Error as exc:
+        logger.debug("whale_shark window_source: whale audit read failed: %s", exc)
+        return None
+    finally:
+        conn.close()
+
+
+def live_whale_provider(
+    asset: str = "BTC", db_path: str | Path = KINGS_AUDIT_DB
+) -> WhaleProvider:
     """Whale-feature provider backed by the live whale audit log (``kings_signals``).
 
     Maps each audit row's signal timestamp to its 15m window (``window_open_ts``)
     and returns the BTC 15m signals for ``window_id``. Returns ``[]`` when there
     are none and ``None`` only when the audit store is unreachable, so the
-    window source can distinguish "no confluence" from "feed down".
+    window source can distinguish "no confluence" from "feed down". Reads via
+    :func:`read_kings_signals` (read-only, schema-checked): the lane never opens
+    the audit log writable and never triggers its migrations.
     """
-    from btc_edge.kings_picks.audit import WhaleAlphaLogger
-
     target_asset = str(asset or "BTC").upper()
 
     def _provider(window_id: int) -> list[dict[str, Any]] | None:
-        try:
-            rows = WhaleAlphaLogger().recent(limit=500)
-        except Exception as exc:  # noqa: BLE001 - audit store down => feed down
-            logger.debug("whale_shark window_source: whale audit read failed: %s", exc)
+        rows = read_kings_signals(db_path, limit=500)
+        if rows is None:
             return None
         out: list[dict[str, Any]] = []
         for row in rows:
