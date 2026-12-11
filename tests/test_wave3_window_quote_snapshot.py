@@ -192,3 +192,46 @@ def test_save_registry_full_upsert_overwrites_outcome(tmp_path):
         save_registry(s, _reg(1, 200.0)); s.commit()
         row = s.get(Btc15mWindowEvaluation, ("kalshi", WTS))
         assert (row.outcome, row.strike_price) == (1, 200.0)
+
+
+# --- calibrated model P(up) recorded at decision / mid-window time ---------------
+
+def test_recorded_model_prob_precedence_and_no_closing_tick():
+    from btc_edge.execution.trading_loop import _recorded_model_prob
+
+    assert _recorded_model_prob({"decision_quote": {"model_prob": 0.31},
+                                 "mid_window_model_prob": 0.62,
+                                 "last_model_prob": 0.99}) == 0.31
+    assert _recorded_model_prob({"mid_window_model_prob": 0.62, "last_model_prob": 0.99}) == 0.62
+    # The closing-tick probability alone is NEVER recorded (look-ahead).
+    assert _recorded_model_prob({"last_model_prob": 0.99}) is None
+    assert _recorded_model_prob(None) is None
+
+
+def test_record_and_gate_persists_model_prob_roundtrip(tmp_path):
+    from types import SimpleNamespace
+
+    import sqlalchemy as sa
+    from sqlalchemy.orm import Session
+
+    from btc_edge.db.models import Base
+    from btc_edge.execution.trading_loop import TradingLoop
+    from btc_edge.ml.strategy_registry import load_registry, save_registry
+
+    rec = []
+    loop = SimpleNamespace(registry=SimpleNamespace(record_window=rec.append),
+                           _persist_learning=lambda *a, **k: None)
+    ens = SimpleNamespace(update=lambda *a, **k: None, schedule_retrain=lambda: None)
+    TradingLoop._record_and_gate(loop, ens, 900, "kalshi", {}, 1.0, 90000.0, 90010.0,
+                                 window={"window_ts": WTS, "window_ticker": TICKER,
+                                         "book_quote": None, "last_valid_quote": _snap(),
+                                         "mid_window_model_prob": 0.57,
+                                         "last_model_prob": 0.995})
+    assert rec[0].model_prob_up == 0.57
+
+    eng = sa.create_engine(f"sqlite:///{tmp_path / 'r.db'}")
+    Base.metadata.create_all(eng)
+    with Session(eng) as s:
+        save_registry(s, SimpleNamespace(versions={}, windows=rec)); s.commit()
+    with Session(eng) as s:
+        assert load_registry(s).windows[0].model_prob_up == 0.57

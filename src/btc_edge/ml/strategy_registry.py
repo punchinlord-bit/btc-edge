@@ -129,6 +129,7 @@ def save_registry(session: Any, registry: Registry) -> None:
         row.spread_cents = w.spread_cents
         row.floor_strike = w.floor_strike
         row.fee_rate = w.fee_rate
+        row.champion_prob_up = w.model_prob_up
     session.commit()
 
 
@@ -168,6 +169,7 @@ def load_registry(session: Any, registry: Registry | None = None) -> Registry:
             no_bid=row.no_bid,
             spread_cents=row.spread_cents,
             floor_strike=row.floor_strike,
+            model_prob_up=row.champion_prob_up,
             fee_rate=row.fee_rate,
         ))
     return registry

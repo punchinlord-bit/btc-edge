@@ -69,6 +69,9 @@ class WindowEvaluation:
     spread_cents: float | None = None
     floor_strike: float | None = None
     fee_rate: float = 0.015
+    #: Calibrated model P(up) at decision / mid-window time (persisted to
+    #: ``champion_prob_up``) so calibration can be audited from SQLite.
+    model_prob_up: float | None = None
 
 
 #: The constant ask the legacy recorder wrote when it had no live book quote.

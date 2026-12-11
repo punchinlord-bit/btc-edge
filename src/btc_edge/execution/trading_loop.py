@@ -283,6 +283,25 @@ def _shark_scale_multiplier() -> float:
         return 0.25
 
 
+def _recorded_model_prob(window: dict[str, Any] | None) -> float | None:
+    """Calibrated P(up) at decision time, else at the last mid-window tick.
+
+    Never the closing-tick ``last_model_prob`` (look-ahead). ``None`` when the
+    window produced neither snapshot.
+    """
+    w = window or {}
+    dq = w.get("decision_quote")
+    for raw in ((dq or {}).get("model_prob") if isinstance(dq, dict) else None,
+                w.get("mid_window_model_prob")):
+        try:
+            p = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if 0.0 <= p <= 1.0:
+            return p
+    return None
+
+
 def _settled_window_start(window: dict[str, Any] | None, tf: int) -> int:
     """Start of the window being recorded: its own ``window_ts`` when known, else
     the window before ``now`` (settlement runs on the next window's first tick)."""
@@ -950,6 +969,7 @@ class TradingLoop:
                 # The settled window's quote snapshot must never leak into the next.
                 w["last_valid_quote"] = None
                 w["mid_window_quote"] = None
+                w["mid_window_model_prob"] = None
                 w["decision_quote"] = None
                 w["window_ticker"] = None
                 w["window_ts"] = window_ts
@@ -1329,6 +1349,7 @@ class TradingLoop:
             spread_cents=(book_quote or {}).get("spread_cents"),
             floor_strike=w_floor_strike,
             fee_rate=w_fee_rate,
+            model_prob_up=_recorded_model_prob(window),
         ))
 
         # Direct online learning — no champion/challenger gate.
@@ -2019,6 +2040,9 @@ class TradingLoop:
                     # decided closing book): the fallback when no decision ran.
                     if time_remaining >= self.MID_WINDOW_MIN_REMAINING_S:
                         w["mid_window_quote"] = w["last_valid_quote"]
+                        # The model's calibrated P(up) on the SAME tick: never the
+                        # closing-tick probability (that one already "knows").
+                        w["mid_window_model_prob"] = w.get("last_model_prob")
         if book_quote is not None:
             bid_price = book_quote["yes_bid"]
             ask_price = book_quote["yes_ask"]
@@ -2369,6 +2393,7 @@ class TradingLoop:
             "decision_ts": now,
             "decision_side": getattr(d, "side", None),
             "decision_strategy": getattr(d, "strategy", None),
+            "model_prob": w.get("last_model_prob"),
         }
 
     async def _route_decisions(self, decisions: list[Any], tf: int, venue: str, label: str) -> None:
