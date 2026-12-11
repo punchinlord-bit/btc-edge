@@ -12,9 +12,12 @@ Gates: (1) sample floor, (2) Brier calibration, (3) net-EV edge after fees,
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass, field
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 CHAMPION = "CHAMPION"
 CHALLENGER = "CHALLENGER"
@@ -66,6 +69,48 @@ class WindowEvaluation:
     spread_cents: float | None = None
     floor_strike: float | None = None
     fee_rate: float = 0.015
+
+
+#: The constant ask the legacy recorder wrote when it had no live book quote.
+PLACEHOLDER_ASK = 0.52
+
+
+def has_executable_quote(w: WindowEvaluation) -> bool:
+    """True only when ``w`` carries a REAL executable book quote.
+
+    Rejects (a) a missing YES/NO ask, (b) an ask outside ``(0, 1)``, (c) the legacy
+    constant placeholder (both asks == 0.52 with no bids recorded), and (d) a
+    crossed side (bid > ask). Placeholder rows must never feed EV/promotion math:
+    a constant 52c ask fabricates P&L that no order could ever have realised.
+    """
+    up, down = w.market_ask_up, w.market_ask_down
+    if up is None or down is None:
+        return False
+    try:
+        up, down = float(up), float(down)
+    except (TypeError, ValueError):
+        return False
+    if not (0.0 < up < 1.0 and 0.0 < down < 1.0):
+        return False
+    if (
+        abs(up - PLACEHOLDER_ASK) < 1e-9
+        and abs(down - PLACEHOLDER_ASK) < 1e-9
+        and w.yes_bid is None
+        and w.no_bid is None
+    ):
+        return False
+    if w.yes_bid is not None and float(w.yes_bid) > up + 1e-9:
+        return False
+    return not (w.no_bid is not None and float(w.no_bid) > down + 1e-9)
+
+
+def executable_windows(windows: list[WindowEvaluation]) -> list[WindowEvaluation]:
+    """Drop placeholder / quote-less rows (logged) before any EV computation."""
+    kept = [w for w in windows if has_executable_quote(w)]
+    dropped = len(windows) - len(kept)
+    if dropped:
+        logger.info("dropped %d/%d windows without an executable quote", dropped, len(windows))
+    return kept
 
 
 @dataclass(slots=True)
@@ -215,6 +260,15 @@ class PromotionGate:
             champion_version_id=champion.version_id if champion else "",
         )
         checks: dict[str, bool] = {}
+
+        # Gate 0 — only windows with a REAL executable quote count (P1-9): the
+        # legacy constant 0.52 ask / missing quotes would fabricate EV.
+        total_windows = len(oos_windows)
+        oos_windows = executable_windows(oos_windows)
+        if len(oos_windows) < total_windows:
+            result.reasons.append(
+                f"excluded {total_windows - len(oos_windows)} placeholder/quote-less windows"
+            )
 
         # Gate 1 — sample floor.
         if len(oos_windows) < self.min_oos_windows:

@@ -148,3 +148,43 @@ def test_rejects_insufficient_sample():
 
     assert result.passed is False
     assert result.checks.get("sample_floor") is False
+
+
+def test_placeholder_quote_rows_are_excluded_from_gate():
+    """P1-9: constant 0.52/0.52 asks with no bids never count toward the sample floor."""
+    from btc_edge.ml.promotion_gate import (
+        PromotionGate,
+        StrategyVersion,
+        has_executable_quote,
+    )
+
+    placeholder = WindowEvaluation(
+        window_start_sec=0, strike_price=1.0, close_price=1.0, outcome=1,
+        regime="trend", features={"x1": 1.0}, market_ask_up=0.52, market_ask_down=0.52,
+    )
+    real = WindowEvaluation(
+        window_start_sec=0, strike_price=1.0, close_price=1.0, outcome=1,
+        regime="trend", features={"x1": 1.0}, market_ask_up=0.52, market_ask_down=0.52,
+        yes_bid=0.48, no_bid=0.48,
+    )
+    missing = WindowEvaluation(
+        window_start_sec=0, strike_price=1.0, close_price=1.0, outcome=1,
+        regime="trend", features={"x1": 1.0},
+    )
+    crossed = WindowEvaluation(
+        window_start_sec=0, strike_price=1.0, close_price=1.0, outcome=1,
+        regime="trend", features={"x1": 1.0}, market_ask_up=0.40, market_ask_down=0.62,
+        yes_bid=0.45, no_bid=0.58,
+    )
+    assert not has_executable_quote(placeholder)
+    assert has_executable_quote(real)
+    assert not has_executable_quote(missing)
+    assert not has_executable_quote(crossed)
+
+    gate = PromotionGate(min_oos_windows=5)
+    res = gate.evaluate_and_promote(
+        StrategyVersion(version_id="c", config={"bias": 0.0, "x1": 1.0}),
+        [placeholder] * 10, None,
+    )
+    assert not res.passed
+    assert res.checks.get("sample_floor") is False

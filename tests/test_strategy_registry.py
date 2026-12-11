@@ -14,6 +14,11 @@ def _win(ts: int, regime: str, outcome: int, x1: float) -> WindowEvaluation:
         outcome=outcome,
         regime=regime,
         features={"x1": x1},
+        # Real executable quote (P1-9: quote-less rows are excluded from the gate).
+        market_ask_up=0.55,
+        market_ask_down=0.55,
+        yes_bid=0.45,
+        no_bid=0.45,
     )
 
 

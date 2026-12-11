@@ -25,7 +25,12 @@ import time
 from pathlib import Path
 from typing import Any
 
-from btc_edge.ml.promotion_gate import REGIMES, WindowEvaluation, predict_prob
+from btc_edge.ml.promotion_gate import (
+    REGIMES,
+    WindowEvaluation,
+    has_executable_quote,
+    predict_prob,
+)
 
 # Confidence bucket edges (lower bound inclusive, upper bound exclusive); the
 # final edge closes the last bucket at 1.0. This yields 5%-wide buckets.
@@ -62,6 +67,10 @@ def load_daily_windows(
                 features=json.loads(row.features_json or "{}"),
                 market_ask_up=row.market_ask_up,
                 market_ask_down=row.market_ask_down,
+                yes_bid=row.yes_bid,
+                no_bid=row.no_bid,
+                spread_cents=row.spread_cents,
+                floor_strike=row.floor_strike,
                 fee_rate=row.fee_rate,
             )
         )
@@ -145,6 +154,10 @@ def _score(
         # time (``time_remaining_norm = time_remaining / tf``).
         time_remaining = float(w.features.get("time_remaining_norm", 0.0)) * tf
         if time_remaining > entry_seconds_remaining:
+            continue
+        # P1-9: a placeholder (constant 0.52) or quote-less row has no executable
+        # price — it may inform Brier, but must NEVER simulate a bet/P&L.
+        if not has_executable_quote(w):
             continue
 
         if p_up >= 0.5:

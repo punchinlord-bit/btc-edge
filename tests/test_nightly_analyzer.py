@@ -25,6 +25,9 @@ def _win(ts: int, outcome: int, features: dict[str, float], regime: str = "trend
         features=features,
         market_ask_up=0.52,
         market_ask_down=0.52,
+        # Real bids: 0.52/0.52 with NO bids is the P1-9 placeholder pattern.
+        yes_bid=0.48,
+        no_bid=0.48,
         fee_rate=0.015,
     )
 
@@ -90,6 +93,8 @@ def test_run_nightly_analysis_writes_candidate(tmp_path):
                 ),
                 market_ask_up=0.52,
                 market_ask_down=0.52,
+                yes_bid=0.48,
+                no_bid=0.48,
                 fee_rate=0.015,
             )
         )
@@ -123,3 +128,16 @@ def test_report_text_clean_line():
     assert "Nightly tune-up" in text
     assert "-1.20" in text
     assert "Brier" not in text
+
+
+def test_placeholder_rows_never_simulate_bets():
+    """P1-9: constant 0.52 asks with no bids are excluded from P&L simulation."""
+    from btc_edge.ml.nightly_analyzer import _score
+    from btc_edge.ml.promotion_gate import has_executable_quote
+
+    w = _win(0, 1, {"x1": 2.0, "time_remaining_norm": 0.0})
+    w.yes_bid = None
+    w.no_bid = None
+    assert not has_executable_quote(w)
+    scored = _score({"bias": 0.0, "x1": 1.0}, [w], min_edge=-1.0, entry_seconds_remaining=900)
+    assert scored.get("bets", 0) == 0
