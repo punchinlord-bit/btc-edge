@@ -200,7 +200,7 @@ def classify_call_family(
     call at or below the 35c ceiling is now hard-capped at 15%.
     """
     cents = _to_cents(ask_price_cents)
-    if cents is not None and cents <= LONGSHOT_MAX_CENTS:
+    if cents is not None and 0 < cents <= LONGSHOT_MAX_CENTS:
         return FAMILY_LONGSHOT
     if _LONGSHOT_TAG_RE.search(str(text or "")):
         return FAMILY_LONGSHOT

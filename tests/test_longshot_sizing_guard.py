@@ -35,6 +35,8 @@ from btc_edge.kings_picks.wallet_store import is_longshot_price
         (82, False),    # regular ceiling
         (0.10, True),   # dollar-fraction form of 10c
         (0.50, False),  # dollar-fraction form of 50c
+        (0, False),     # zero quote must never be a longshot
+        (-5, False),    # negative quote must never be a longshot
     ],
 )
 def test_is_longshot_price_covers_below_floor(price_cents, expected):
@@ -51,6 +53,8 @@ def test_is_longshot_price_covers_below_floor(price_cents, expected):
         (35, FAMILY_LONGSHOT),
         (36, FAMILY_REGULAR),
         (55, FAMILY_REGULAR),
+        (0, FAMILY_REGULAR),    # zero quote must never classify longshot
+        (-5, FAMILY_REGULAR),   # negative quote must never classify longshot
     ],
 )
 def test_classify_call_family_never_sizes_sub_15c_as_regular(price_cents, family):
