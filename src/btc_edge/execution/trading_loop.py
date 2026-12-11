@@ -283,6 +283,33 @@ def _shark_scale_multiplier() -> float:
         return 0.25
 
 
+def _recorded_book_quote(window: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The executable quote to record for a resolved window.
+
+    Prefers the window's ``last_valid_quote`` snapshot (the final-tick
+    ``book_quote`` is usually None on a decided, one-sided book), but ONLY when
+    the snapshot belongs to this window: its ticker must match the window's
+    stamped ``window_ticker`` and its ``window_ts`` must match the window's, so a
+    skipped/late rollover can never leak a stale quote. Falls back to the
+    final-tick ``book_quote`` (often None -> NULL row, filtered by P1-9).
+    """
+    w = window or {}
+    snap = w.get("last_valid_quote")
+    if isinstance(snap, dict):
+        tick = snap.get("ticker")
+        stale = bool(tick) and (
+            tick != w.get("window_ticker")
+            or (snap.get("window_ts") is not None and snap.get("window_ts") != w.get("window_ts"))
+        )
+        if not stale:
+            return snap
+        logger.warning(
+            "dropping stale quote snapshot (ticker=%s window_ts=%s) for window %s/%s",
+            tick, snap.get("window_ts"), w.get("window_ticker"), w.get("window_ts"),
+        )
+    return w.get("book_quote")
+
+
 def _maker_fill_count(order: Any) -> int:
     """Filled contracts from ANY Kalshi order shape (incl. V2 ``fill_count_fp``)."""
     if not isinstance(order, dict) or not order:
@@ -902,6 +929,9 @@ class TradingLoop:
                 continue
             if window_ts != w["window_ts"]:
                 self._settle_window(tf, venue)
+                # The settled window's quote snapshot must never leak into the next.
+                w["last_valid_quote"] = None
+                w["window_ticker"] = None
                 w["window_ts"] = window_ts
                 w["open_price"] = ref
                 # New window -> allow fresh (non-duplicate) orders again.
@@ -1249,7 +1279,7 @@ class TradingLoop:
         regime = classify_3regime(abs_move_pct)
 
         # Record the resolved window to the OOS ledger (the "brain").
-        book_quote = (window or {}).get("book_quote")
+        book_quote = _recorded_book_quote(window)
         w_floor_strike = (window or {}).get("floor_strike")
         # P2-1: record Kalshi's quadratic taker fee at the live YES ask (EV
         # consumers recompute it per side); legacy flat 0.015 only without a quote.
@@ -1925,6 +1955,7 @@ class TradingLoop:
         # gate rejects as stale_or_missing_orderbook (never a synthetic 2c spread).
         book_quote = None
         floor_strike = None
+        ticker = None
         if venue in ("kalshi", "kalshi_eth", "kalshi_sol", "kalshi_gld"):
             ticker = self._kalshi_ticker(venue)
             if ticker:
@@ -1938,6 +1969,29 @@ class TradingLoop:
         # Persist the live quote (or None) for the resolved-window recording.
         w["book_quote"] = book_quote
         w["floor_strike"] = floor_strike
+        # Snapshot the LAST VALID executable quote for this window. In the closing
+        # seconds a decided 15m book goes one-sided (99.9c / empty) and then empty,
+        # so ``book_quote`` is None at settlement; that None must never wipe the
+        # last real quote. Only a quote from the market that closes at THIS
+        # window's end is accepted, and the window is stamped with that ticker.
+        if book_quote is not None and ticker:
+            _w_ts = w.get("window_ts")
+            _mk_close = (self._venue_market(venue, label) or {}).get("close_time")
+            _close_ok = True
+            if _w_ts is not None and _mk_close is not None:
+                with contextlib.suppress(TypeError, ValueError):
+                    _close_ok = abs(float(_mk_close) - (float(_w_ts) + tf)) <= 1.0
+            if _close_ok:
+                if not w.get("window_ticker"):
+                    w["window_ticker"] = ticker
+                if w["window_ticker"] == ticker:
+                    w["last_valid_quote"] = {
+                        **book_quote,
+                        "ts": now,
+                        "time_remaining": time_remaining,
+                        "ticker": ticker,
+                        "window_ts": _w_ts,
+                    }
         if book_quote is not None:
             bid_price = book_quote["yes_bid"]
             ask_price = book_quote["yes_ask"]
