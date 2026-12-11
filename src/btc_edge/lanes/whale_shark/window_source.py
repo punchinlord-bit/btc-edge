@@ -338,6 +338,7 @@ __all__ = [
     "build_window_source",
     "live_whale_provider",
     "market_mid",
+    "is_whale_entry_row",
     "read_kings_signals",
     "window_open_ts",
 ]
@@ -346,8 +347,32 @@ __all__ = [
 #: ``kings_signals`` columns the whale feature cannot work without.
 KINGS_REQUIRED_COLUMNS: tuple[str, ...] = ("ts", "asset", "contract_type", "side")
 #: Optional columns, selected only when present (``conviction`` is a later
-#: migration; ``raw_text`` is the flattened Discord message body).
-KINGS_OPTIONAL_COLUMNS: tuple[str, ...] = ("conviction", "raw_text")
+#: migration; ``raw_text`` is the flattened Discord message body; ``outcome`` /
+#: ``error`` classify the row so non-entry rows can be filtered).
+KINGS_OPTIONAL_COLUMNS: tuple[str, ...] = ("conviction", "raw_text", "outcome", "error")
+#: ``kings_signals`` outcomes that are NOT whale entry directions: the bridge's
+#: pre-parse ``claimed`` placeholder, ``unparseable`` chat, ``exit`` instructions
+#: and ``shadow`` watch-only rows.
+KINGS_NON_ENTRY_OUTCOMES: frozenset[str] = frozenset(
+    {"claimed", "unparseable", "exit", "shadow"}
+)
+
+
+def is_whale_entry_row(row: dict[str, Any]) -> bool:
+    """True only for a directional whale ENTRY row.
+
+    Rejects non-entry outcomes, the legacy unparseable rows (written before the
+    Wave 2 fix as ``outcome='skipped'`` + ``error='unparseable'`` with a defaulted
+    ``side='yes'``) and any row without a recognisable side. A legacy DB without
+    ``outcome`` / ``error`` columns simply has those keys absent (NULL) and is
+    judged on ``side`` alone.
+    """
+    outcome = str(row.get("outcome") or "").strip().lower()
+    if outcome in KINGS_NON_ENTRY_OUTCOMES:
+        return False
+    if str(row.get("error") or "").strip().lower() == "unparseable":
+        return False
+    return normalize_side(row.get("side")) is not None
 
 
 def read_kings_signals(
@@ -416,10 +441,13 @@ def live_whale_provider(
                 continue
             if window_open_ts(ts) != int(window_id):
                 continue
+            if not is_whale_entry_row(row):
+                continue
             side = normalize_side(row.get("side"))
             if side is not None:
                 # Prefer the audit ``conviction`` column; fall back to the
-                # flattened bridge ``raw_text`` (``Conviction: GOLD``).
+                # flattened bridge ``raw_text`` via the STRICT parser (explicit
+                # ``Conviction: GOLD`` framing only — "SOL/GOLD" is not a tier).
                 conviction = parse_conviction(row.get("conviction")) or parse_conviction(
                     row.get("raw_text")
                 )
