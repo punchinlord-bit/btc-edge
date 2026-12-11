@@ -60,6 +60,13 @@ DEFAULT_ORPHAN_TTL_SEC = 120.0
 OrderLookup = Callable[[str], Awaitable[dict[str, Any] | None]]
 
 
+
+def _v2_filled(order: Any) -> int:
+    """Filled contracts from a found exchange order (V2 ``fill_count_fp`` aware)."""
+    from btc_edge.connectors.kalshi_client import order_fill_snapshot
+
+    return order_fill_snapshot(order)["filled"]
+
 class WhaleSharkOrderEngine:
     """Deterministic, idempotent, crash-safe, audited order engine."""
 
@@ -401,7 +408,7 @@ class WhaleSharkOrderEngine:
             if found:
                 self.idempotency.resolve(
                     coid, status=STATUS_SUBMITTED, order_id=str(found.get("order_id") or ""),
-                    filled_contracts=int(found.get("filled_count") or 0),
+                    filled_contracts=_v2_filled(found),
                     is_paper=False, reason="orphan_found_on_exchange", now=ts)
                 resolution = "submitted"
             else:

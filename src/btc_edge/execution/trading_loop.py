@@ -3086,13 +3086,10 @@ class TradingLoop:
         order = resp.get("order") or resp
         if not isinstance(order, dict):
             return None
+        from btc_edge.connectors.kalshi_client import order_fill_snapshot
+
         order_id = str(order.get("order_id") or "")
-        filled = int(
-            order.get("filled_count")
-            or order.get("yes_fill_count")
-            or order.get("no_fill_count")
-            or 0
-        )
+        filled = order_fill_snapshot(resp)["filled"]  # V2 fill_count_fp aware
         if not order_id or filled <= 0:
             return None
         return order_id

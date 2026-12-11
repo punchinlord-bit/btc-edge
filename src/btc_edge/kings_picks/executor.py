@@ -787,35 +787,25 @@ def _order_id(resp: Any) -> str | None:
 def _filled(resp: Any) -> int:
     if not isinstance(resp, dict):
         return 0
-    order = resp.get("order") or resp
-    return int(
-        order.get("filled_count")
-        or order.get("yes_fill_count")
-        or order.get("no_fill_count")
-        or 0
-    )
+    from btc_edge.connectors.kalshi_client import order_fill_snapshot
+
+    return order_fill_snapshot(resp)["filled"]  # V2 fill_count_fp aware
 
 
 def _remaining(resp: Any) -> int:
     """Verified unfilled remainder reported by the submitter's reconciliation."""
     if not isinstance(resp, dict):
         return 0
-    order = resp.get("order") or resp
-    raw = order.get("remaining_count", resp.get("remaining_count"))
-    try:
-        return max(0, int(float(raw)))
-    except (TypeError, ValueError):
-        return 0
+    from btc_edge.connectors.kalshi_client import order_fill_snapshot
+
+    return order_fill_snapshot(resp)["remaining"] or 0  # V2 remaining_count_fp aware
 
 
 def _avg_fill_price(resp: Any) -> float | None:
     """Weighted average fill price in dollars, when the exchange reported one."""
     if not isinstance(resp, dict):
         return None
-    order = resp.get("order") or resp
-    raw = order.get("avg_price", resp.get("avg_price"))
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
-        return None
-    return value if 0.0 < value <= 1.0 else None
+    from btc_edge.connectors.kalshi_client import order_fill_snapshot
+
+    # Normalized avg_price, else V2 (taker+maker)_fill_cost_dollars / filled.
+    return order_fill_snapshot(resp)["avg_price"]

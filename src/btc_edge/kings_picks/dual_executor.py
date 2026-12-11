@@ -1470,15 +1470,9 @@ class DualKalshiExecutor:
             order = resp.get("order") if isinstance(resp.get("order"), dict) else resp
             order_id = order.get("order_id")
             resting = str(order.get("status") or "").lower() == "resting"
-            try:
-                filled = int(
-                    order.get("filled_count")
-                    or order.get("yes_fill_count")
-                    or order.get("no_fill_count")
-                    or 0
-                )
-            except (TypeError, ValueError):
-                filled = 0
+            from btc_edge.connectors.kalshi_client import order_fill_snapshot
+
+            filled = order_fill_snapshot(resp)["filled"]  # V2 fill_count_fp aware
         plan["order_id"] = order_id
         plan["filled"] = filled
         if filled > 0:

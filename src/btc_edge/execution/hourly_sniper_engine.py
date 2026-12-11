@@ -2241,20 +2241,12 @@ def _ack_meta(resp: Any) -> dict[str, Any]:
         order = {}
     order_id = order.get("order_id") or order.get("id") or order.get("orderId")
     client_id = order.get("client_order_id") or order.get("clientOrderId")
-    filled = 0
-    for key in ("filled_count", "yes_fill_count", "no_fill_count"):
-        raw = order.get(key)
-        if raw is None:
-            continue
-        try:
-            filled = max(0, int(float(raw)))
-            break
-        except (TypeError, ValueError):
-            continue
-    try:
-        remaining: int | None = int(float(order.get("remaining_count")))
-    except (TypeError, ValueError):
-        remaining = None
+    # V2 fixed-point aware (``fill_count_fp`` / ``remaining_count_fp``): the legacy
+    # key list read a V2 ack as a ZERO fill, so a filled hourly order looked unfilled.
+    from btc_edge.connectors.kalshi_client import _order_count, _order_remaining
+
+    filled = _order_count(order)
+    remaining: int | None = _order_remaining(order)
     return {
         "order_id": str(order_id).strip() if order_id else None,
         "client_order_id": str(client_id).strip() if client_id else None,

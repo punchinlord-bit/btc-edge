@@ -161,8 +161,6 @@ def _order_count(order: dict[str, Any]) -> int:
         "fill_count",
         "yes_fill_count",
         "no_fill_count",
-        "taker_fill_count",
-        "maker_fill_count",
     ):
         raw = order.get(key)
         if raw is None:
@@ -171,7 +169,22 @@ def _order_count(order: dict[str, Any]) -> int:
             return max(0, int(float(raw)))
         except (TypeError, ValueError):
             continue
-    return 0
+    # Only per-leg counts: the order's fill is taker + maker (a resting order can
+    # fill partly as taker on entry and the rest as maker), never just one leg.
+    legs = 0
+    seen = False
+    for leg in ("taker", "maker"):
+        for key in (f"{leg}_fill_count", f"{leg}_fill_count_fp"):
+            raw = order.get(key)
+            if raw is None:
+                continue
+            try:
+                legs += max(0, int(float(raw)))
+                seen = True
+                break  # one reading per leg (int OR fixed-point, never both)
+            except (TypeError, ValueError):
+                continue
+    return legs if seen else 0
 
 
 def _order_remaining(order: dict[str, Any]) -> int | None:
@@ -192,6 +205,93 @@ def _order_remaining(order: dict[str, Any]) -> int | None:
         except (TypeError, ValueError):
             continue
     return None
+
+
+def _order_initial(order: dict[str, Any]) -> int | None:
+    """Originally requested contracts (V2 ``initial_count_fp``), or ``None``."""
+    for key in ("initial_count", "initial_count_fp", "count", "count_fp"):
+        raw = order.get(key)
+        if raw is None:
+            continue
+        try:
+            return max(0, int(float(raw)))
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _order_fill_cost_dollars(order: dict[str, Any]) -> float | None:
+    """Total traded notional in dollars (taker + maker legs), or ``None``.
+
+    V2 reports ``taker_fill_cost_dollars`` / ``maker_fill_cost_dollars`` as
+    fixed-point dollar STRINGS; legacy payloads carry integer CENTS under
+    ``taker_fill_cost`` / ``maker_fill_cost``. ``None`` means no leg was reported.
+    """
+    total = 0.0
+    seen = False
+    for leg in ("taker", "maker"):
+        raw = order.get(f"{leg}_fill_cost_dollars")
+        scale = 1.0
+        if raw in (None, ""):
+            raw = order.get(f"{leg}_fill_cost")
+            scale = 0.01
+        if raw in (None, ""):
+            continue
+        try:
+            total += float(raw) * scale
+            seen = True
+        except (TypeError, ValueError):
+            continue
+    return round(total, 6) if seen else None
+
+
+def _order_avg_fill_price(order: dict[str, Any]) -> float | None:
+    """Volume-weighted fill price in dollars from the V2 fill-cost fields."""
+    filled = _order_count(order)
+    cost = _order_fill_cost_dollars(order)
+    if filled <= 0 or cost is None or cost <= 0:
+        return None
+    px = cost / filled
+    return round(px, 4) if 0.0 < px < 1.0 else None
+
+
+def order_fill_snapshot(resp: Any) -> dict[str, Any]:
+    """ONE V2-aware read of any order payload: the shared entry point for lanes.
+
+    ``filled``/``remaining``/``initial`` accept both the V2 fixed-point strings
+    (``fill_count_fp`` / ``remaining_count_fp`` / ``initial_count_fp``) and the
+    legacy ints. ``avg_price`` prefers a normalized ``avg_price`` and falls back
+    to ``(taker+maker)_fill_cost_dollars / filled``.
+    """
+    order = _order_envelope(resp)
+    top = resp if isinstance(resp, dict) else {}
+    filled = _order_count(order) if order else 0
+    if not filled and order is not top:
+        filled = _order_count(top)
+    remaining = _order_remaining(order) if order else None
+    if remaining is None and order is not top:
+        remaining = _order_remaining(top)
+    avg = None
+    for raw in (order.get("avg_price") if order else None, top.get("avg_price")):
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if 0.0 < value < 1.0:
+            avg = value
+            break
+    if avg is None and order:
+        avg = _order_avg_fill_price(order)
+    oid = (order.get("order_id") or order.get("id")) if order else None
+    return {
+        "order_id": str(oid).strip() if oid else None,
+        "status": str((order or {}).get("status") or "").strip().lower(),
+        "filled": int(filled),
+        "remaining": remaining,
+        "initial": _order_initial(order) if order else None,
+        "avg_price": avg,
+        "fill_cost_dollars": _order_fill_cost_dollars(order) if order else None,
+    }
 
 
 class OrderAckUnresolvedError(RuntimeError):
@@ -1250,11 +1350,7 @@ class KalshiClient:
             status = str(order.get("status") or "").lower()
             if status in CANCELLED_ORDER_STATUSES or status in {"executed", "filled"}:
                 continue
-            remaining = order.get("remaining_count")
-            try:
-                remaining_n = int(float(remaining)) if remaining is not None else 0
-            except (TypeError, ValueError):
-                remaining_n = 0
+            remaining_n = _order_remaining(order) or 0
             if remaining_n <= 0:
                 continue
             price = _fill_price_dollars(order)
@@ -2750,7 +2846,7 @@ class KalshiClient:
 
         # ``remaining_count`` as reported by the EXCHANGE (GET first, cancel body
         # second). ``None`` means "the payload never said" — never treat that as 0.
-        raw_exchange_remaining = order.get("remaining_count") if order else None
+        raw_exchange_remaining = _order_remaining(order) if order else None
         if raw_exchange_remaining is None:
             raw_exchange_remaining = cancel_meta.get("remaining_count")
         exchange_remaining: int | None = None
