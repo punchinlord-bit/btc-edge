@@ -957,12 +957,15 @@ class KalshiClient:
         """
         import httpx
 
-        headers = self._signed_headers(method, path)
-        headers.setdefault("Content-Type", "application/json")
         client = await self._http_client()
         if True:  # keep the retry block indentation stable across both pools
             resp: httpx.Response | None = None
             for attempt in range(KALSHI_MAX_RETRIES):
+                # Re-sign on EVERY attempt so ``KALSHI-ACCESS-TIMESTAMP`` is generated
+                # right before dispatch. Reusing a signature across a 429 backoff can
+                # exceed Kalshi's timestamp skew window and surface as a bogus 401.
+                headers = self._signed_headers(method, path)
+                headers.setdefault("Content-Type", "application/json")
                 resp = await client.request(
                     method, path, params=params, json=json_body, headers=headers
                 )
