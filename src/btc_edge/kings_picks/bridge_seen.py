@@ -36,11 +36,12 @@ class SeenIdStore:
 
     def __init__(
         self,
-        db_path: str | Path = DEFAULT_DB_PATH,
+        db_path: str | Path | None = None,
         *,
         max_rows: int = DEFAULT_MAX_ROWS,
     ) -> None:
-        self.path = Path(db_path)
+        # CALL-time default (test isolation can redirect ``DEFAULT_DB_PATH``).
+        self.path = Path(db_path if db_path is not None else DEFAULT_DB_PATH)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._max_rows = int(max_rows)
         self._lock = threading.Lock()

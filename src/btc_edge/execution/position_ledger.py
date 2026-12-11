@@ -124,8 +124,10 @@ def extract_positions(payload: Any) -> list[dict[str, Any]]:
 class PositionLedger:
     """Thread-safe, crash-safe local position ledger (SQLite WAL)."""
 
-    def __init__(self, path: str | Path = DEFAULT_LEDGER_PATH) -> None:
-        self._path = Path(path)
+    def __init__(self, path: str | Path | None = None) -> None:
+        # CALL-time default so tests can redirect ``DEFAULT_LEDGER_PATH``: a
+        # def-time default let pytest write fake ADMIN positions into production.
+        self._path = Path(path if path is not None else DEFAULT_LEDGER_PATH)
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(self._path), check_same_thread=False)

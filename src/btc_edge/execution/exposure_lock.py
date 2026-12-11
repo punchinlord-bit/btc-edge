@@ -255,8 +255,10 @@ def _owner_alive(owner: str) -> bool:
 
 
 class StateCoordinator:
-    def __init__(self, path: str | Path = DEFAULT_LOCK_DB) -> None:
-        self.path = Path(path).resolve()
+    def __init__(self, path: str | Path | None = None) -> None:
+        # Resolve the default at CALL time (not def time) so the test-suite's
+        # isolation fixture can redirect ``DEFAULT_LOCK_DB`` away from production.
+        self.path = Path(path if path is not None else DEFAULT_LOCK_DB).resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.transaction() as conn:
             conn.execute(

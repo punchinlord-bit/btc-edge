@@ -58,6 +58,12 @@ def _redirect_db_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
         ("btc_edge.anchor15.digests", "DEFAULT_DIGEST_DB"),
         ("btc_edge.anchor15.collectors.base", "DEFAULT_HEALTH_DB"),
         ("btc_edge.grader_scorecard", "DEFAULT_DEDUP_DB"),
+        # Live-wallet state: a leaked write here plants FAKE ADMIN positions /
+        # directional leases that the running engine then acts on.
+        ("btc_edge.execution.position_ledger", "DEFAULT_LEDGER_PATH"),
+        ("btc_edge.execution.exposure_lock", "DEFAULT_LOCK_DB"),
+        ("btc_edge.kings_picks.audit", "DEFAULT_DB_PATH"),
+        ("btc_edge.kings_picks.bridge_seen", "DEFAULT_DB_PATH"),
     }
     for module_name, attr in redirects:
         try:
