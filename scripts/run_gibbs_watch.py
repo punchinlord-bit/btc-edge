@@ -78,12 +78,15 @@ def main() -> int:
     hook_url = os.getenv("DISCORD_WEBHOOK_LIVE_DECK", "").strip()
     if not hook_url:
         raise SystemExit("DISCORD_WEBHOOK_LIVE_DECK is not set")
+    radar_url = os.getenv("DISCORD_WEBHOOK_RADAR_15M", "").strip()
     lock = _single_instance()  # noqa: F841 - keep the handle open
     watch = GibbsWatch(
         Inputs(api_key=os.getenv("DASHBOARD_API_KEY", "").strip()),
         GibbsWriter(os.getenv("DEEPSEEK_API_KEY", "").strip(), model=os.getenv("GIBBS_MODEL", "deepseek-flash")),
         DeckWebhook(hook_url),
         STATE,
+        radar_hook=DeckWebhook(radar_url) if radar_url else None,
+        deck_channel_id=os.getenv("DISCORD_CHANNEL_LIVE_DECK", "").strip() or None,
     )
     if args.once:
         watch.tick()

@@ -381,6 +381,28 @@ def build_embed(snap: Snapshot, facts: dict[str, Any], description: str, closed:
     }
 
 
+RADAR_TITLE = "📡 15M BTC RADAR"
+RADAR_FOOTER = "Free live radar · Not financial advice · Paid Whale/Kraken auto-calls at blackpearlbtc.com"
+_RADAR_FIELDS = ("🎯", "₿", "⏳", "🏛️", "🧮")
+
+
+def build_radar_embed(snap: Snapshot, facts: dict[str, Any], *, closed: bool = False,
+                      settled_line: str | None = None, deck_channel_id: str | None = None) -> dict[str, Any]:
+    """Compact live card for a busy chat channel: market state + chart, no AI prose."""
+    lines = [f"Window **{facts['window']}** · `{snap.ticker}`"]
+    if settled_line:
+        lines.append(settled_line)
+    elif not closed:
+        lines.append(f"Model lean: **{facts['lean_text']}**")
+    if deck_channel_id:
+        lines.append(f"Full live read from Mr. Gibbs: <#{deck_channel_id}>")
+    embed = build_embed(snap, facts, "\n".join(lines), closed=closed)
+    embed["title"] = RADAR_TITLE
+    embed["fields"] = [f for f in embed["fields"] if f["name"].startswith(_RADAR_FIELDS)]
+    embed["footer"] = {"text": RADAR_FOOTER}
+    return embed
+
+
 def card_payload(embed: dict[str, Any]) -> dict[str, Any]:
     return {"content": "", "embeds": [embed], "allowed_mentions": {"parse": []}}
 
@@ -720,10 +742,15 @@ class DeckWebhook:
 # Runner
 # --------------------------------------------------------------------------- #
 class GibbsWatch:
-    def __init__(self, inputs: Inputs, writer: GibbsWriter, hook: DeckWebhook, state_path: Path) -> None:
+    def __init__(self, inputs: Inputs, writer: GibbsWriter, hook: DeckWebhook, state_path: Path, *,
+                 radar_hook: DeckWebhook | None = None, deck_channel_id: str | None = None) -> None:
         self.inputs = inputs
         self.writer = writer
         self.hook = hook
+        self.radar_hook = radar_hook
+        self.deck_channel_id = deck_channel_id
+        self._radar_payload: dict[str, Any] | None = None
+        self._radar_closed = False
         self.state_path = state_path
         self.state = self._load()
         self.last_patch = 0.0
@@ -754,6 +781,10 @@ class GibbsWatch:
             embed["fields"] = [f for f in embed["fields"] if not f["name"].startswith("🕐")]
         series = [tuple(x) for x in w.get("series", [])]
         png = render_chart(series, snap.strike, snap.open_ts, snap.close_ts, w.get("markers", []), settled_value)
+        if self.radar_hook is not None:
+            self._radar_payload = card_payload(build_radar_embed(
+                snap, facts, closed=closed, settled_line=settled_line, deck_channel_id=self.deck_channel_id))
+            self._radar_closed = closed
         return card_payload(embed), png
 
     def _publish(self, w: dict[str, Any], payload: dict[str, Any], png: bytes) -> None:
@@ -768,6 +799,28 @@ class GibbsWatch:
             w["message_id"] = self.hook.post(payload, png)
             logger.info("posted card %s for %s", w["message_id"], w["ticker"])
         self.last_patch = time.time()
+        self._publish_radar(w, png)
+
+    def _publish_radar(self, w: dict[str, Any], png: bytes) -> None:
+        """Mirror the compact radar card (same chart). Failures never affect the main card."""
+        payload, closed = self._radar_payload, self._radar_closed
+        self._radar_payload = None
+        if self.radar_hook is None or payload is None:
+            return
+        try:
+            mid = w.get("radar_message_id")
+            if mid:
+                code = self.radar_hook.patch(mid, payload, png)
+                if code == 404:
+                    logger.warning("radar card %s was deleted", mid)
+                    mid = w["radar_message_id"] = None
+                elif code >= 300:
+                    logger.warning("radar PATCH %s -> HTTP %s", mid, code)
+            if not mid and not closed:  # never open a fresh card for a window that already closed
+                w["radar_message_id"] = self.radar_hook.post(payload, png)
+                logger.info("posted radar card %s for %s", w["radar_message_id"], w["ticker"])
+        except Exception as exc:  # noqa: BLE001 - the radar mirror is best-effort
+            logger.warning("radar publish failed for %s: %s", w.get("ticker"), exc)
 
     # -- lifecycle ----------------------------------------------------------
     def _new_window(self, snap: Snapshot) -> dict[str, Any]:

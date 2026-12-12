@@ -174,3 +174,89 @@ def test_ticker_and_chart():
 @pytest.mark.parametrize("p_gap", [0.0])
 def test_flat_when_no_lean(p_gap):
     assert gw.build_facts(snap(brti=48184.43 + p_gap))["lean_side"] == "FLAT"
+
+
+# --------------------------------------------------------------------------- 15m radar mirror
+class _FakeHook:
+    def __init__(self, fail: bool = False, patch_code: int = 200) -> None:
+        self.calls: list[tuple[str, str | None, dict]] = []
+        self.fail = fail
+        self.patch_code = patch_code
+        self.n = 0
+
+    def post(self, payload: dict, png: bytes) -> str:
+        if self.fail:
+            raise RuntimeError("down")
+        self.n += 1
+        self.calls.append(("POST", None, payload))
+        return f"m{self.n}"
+
+    def patch(self, mid: str, payload: dict, png: bytes) -> int:
+        if self.fail:
+            raise RuntimeError("down")
+        self.calls.append(("PATCH", mid, payload))
+        return self.patch_code
+
+
+def _watch(tmp_path, radar):
+    w = gw.GibbsWatch.__new__(gw.GibbsWatch)
+    w.hook, w.radar_hook, w.deck_channel_id = _FakeHook(), radar, "1579268138325774356"
+    w._radar_payload, w._radar_closed, w.last_patch = None, False, 0.0
+    win = {"ticker": "KXBTC15M-26DEC121045-45", "message_id": None, "initial": {"ts": "10:31 AM", "text": "x"},
+           "updates": [], "markers": [], "series": []}
+    return w, win
+
+
+def test_radar_embed_is_compact_and_mention_free():
+    s = snap()
+    e = gw.build_radar_embed(s, gw.build_facts(s), deck_channel_id="1579268138325774356")
+    assert e["title"] == gw.RADAR_TITLE and e["image"]["url"] == "attachment://gibbs_watch.png"
+    assert [f["name"][0] for f in e["fields"]] == ["🎯", "₿", "⏳", "🏛", "🧮"]
+    assert "<#1579268138325774356>" in e["description"] and "@" not in json.dumps(e)
+    assert gw.card_payload(e)["allowed_mentions"] == {"parse": []}
+
+
+def test_radar_posts_once_then_patches_same_message(tmp_path):
+    radar = _FakeHook()
+    w, win = _watch(tmp_path, radar)
+    s = snap()
+    for _ in range(3):
+        payload, png = w._render(win, s, gw.build_facts(s))
+        w._publish(win, payload, png)
+    assert [c[0] for c in radar.calls] == ["POST", "PATCH", "PATCH"]
+    assert win["radar_message_id"] == "m1" and all(c[1] in (None, "m1") for c in radar.calls)
+
+
+def test_radar_never_posts_fresh_card_for_closed_window(tmp_path):
+    radar = _FakeHook()
+    w, win = _watch(tmp_path, radar)
+    s = snap()
+    payload, png = w._render(win, s, gw.build_facts(s), closed=True, settled_line="**SETTLED: UP**")
+    w._publish(win, payload, png)
+    assert radar.calls == [] and "radar_message_id" not in win
+
+
+def test_radar_settle_stamps_existing_card(tmp_path):
+    radar = _FakeHook()
+    w, win = _watch(tmp_path, radar)
+    s = snap()
+    w._publish(win, *w._render(win, s, gw.build_facts(s)))
+    w._publish(win, *w._render(win, s, gw.build_facts(s), closed=True, settled_line="**SETTLED: DOWN**"))
+    last = radar.calls[-1]
+    assert last[0] == "PATCH" and "SETTLED: DOWN" in last[2]["embeds"][0]["description"]
+
+
+def test_radar_failure_does_not_break_main_card(tmp_path):
+    w, win = _watch(tmp_path, _FakeHook(fail=True))
+    s = snap()
+    w._publish(win, *w._render(win, s, gw.build_facts(s)))
+    assert win["message_id"] == "m1"  # main card still posted
+
+
+def test_radar_deleted_card_is_reposted(tmp_path):
+    radar = _FakeHook(patch_code=404)
+    w, win = _watch(tmp_path, radar)
+    s = snap()
+    w._publish(win, *w._render(win, s, gw.build_facts(s)))
+    w._publish(win, *w._render(win, s, gw.build_facts(s)))
+    assert [c[0] for c in radar.calls] == ["POST", "PATCH", "POST"] and win["radar_message_id"] == "m2"
