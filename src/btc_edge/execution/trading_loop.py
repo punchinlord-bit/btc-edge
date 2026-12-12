@@ -693,6 +693,10 @@ class TradingLoop:
         # Structured per-gate reject histogram (Gates #1-#5), keyed gate:reason.
         # Surfaces the TRUE top blocking gate (not only Gate #5 calibrated-edge).
         self._gate_rejects: dict[str, int] = {}
+        # Persisted pre-edge entry-filter drops (venue/side/reason, hourly on disk).
+        from btc_edge.execution.filter_drop_ledger import FilterDropLedger
+
+        self._filter_drops = FilterDropLedger()
         # Total BUY candidates that entered the gate chain (before any filtering).
         # Distinguishes "upstream stall (0)" from "gate-filtered abstention (N)".
         self._candidates_evaluated = 0
@@ -3645,6 +3649,14 @@ class TradingLoop:
         """Record one rejection at a specific gate/reason for the Supervisor."""
         self._gate_rejects[reason] = self._gate_rejects.get(reason, 0) + 1
 
+    def _record_filter_drop(self, ctx: Any, d: Any, reason: str) -> None:
+        """One ``_filter_entries`` drop: Supervisor counter + persisted funnel row."""
+        self._record_gate_reject(reason)
+        try:
+            self._filter_drops.add(getattr(ctx, "venue", ""), getattr(d, "side", ""), reason)
+        except Exception:  # noqa: BLE001 - telemetry never blocks a decision
+            pass
+
     def _filter_entries(self, decisions: list[Any], ctx: MarketContext, tf: int) -> list[Any]:
         """Drop entries that chase an already-moved side or fire too early.
 
@@ -3681,14 +3693,14 @@ class TradingLoop:
                 dispersion = float(swarm.get("dispersion_iqr", 1.0) or 1.0)
                 if quorum < SWARM_MIN_QUORUM or dispersion > SWARM_MAX_DISPERSION:
                     skip_reason = skip_reason or "swarm consensus too weak"
-                    self._record_gate_reject("swarm_consensus")
+                    self._record_filter_drop(ctx, d, "swarm_consensus")
                     continue
                 # Fail-closed book check: a missing/stale/crossed book
                 # (best_bid<=0 / best_ask>=1) rejects BEFORE the unified guard so
                 # the tick terminates strictly as stale_or_missing_orderbook.
                 if ctx.best_bid <= 0.0 or ctx.best_ask >= 1.0:
                     skip_reason = skip_reason or "stale or missing orderbook"
-                    self._record_gate_reject("stale_or_missing_orderbook")
+                    self._record_filter_drop(ctx, d, "stale_or_missing_orderbook")
                     continue
                 # BTC lead-lag confirmation gate (KXETH15M / KXSOL15M): an altcoin
                 # entry only fires when BTC 1m & 5m velocity align with the signal
@@ -3703,6 +3715,7 @@ class TradingLoop:
                     ok, reason = btc_lead_lag_gate(d.side, btc_prices, spread_c)
                     if not ok:
                         skip_reason = skip_reason or "BTC lead-lag alignment"
+                        self._record_filter_drop(ctx, d, f"btc_lead_lag:{reason}")
                         logger.info("altcoin gate block %s %s: %s", ctx.venue, d.side, reason)
                         continue
                 if ctx.venue in UNIFIED_GUARD_VENUES:
@@ -3733,7 +3746,7 @@ class TradingLoop:
                         if "overconfidence" in reason:
                             self.state.altcoin_blocked["overconfident"] += 1
                         skip_reason = skip_reason or "unified entry guard"
-                        self._record_gate_reject(f"unified_entry_guard:{reason}")
+                        self._record_filter_drop(ctx, d, f"unified_entry_guard:{reason}")
                         logger.info("entry guard block %s %s: %s", ctx.venue, d.side, reason)
                         continue
                 # Deterministic time-decay gate: hard-block the early-window
@@ -3756,32 +3769,32 @@ class TradingLoop:
                         "settlement freeze (late window)" if gate.phase == "freeze"
                         else "volatility / no structural edge"
                     )
-                    self._record_gate_reject(
+                    self._record_filter_drop(ctx, d, 
                         "settlement_freeze" if gate.phase == "freeze" else "time_decay"
                     )
                     continue
             if remaining > tf - warmup:
                 skip_reason = skip_reason or "entry warmup"
-                self._record_gate_reject("entry_warmup")
+                self._record_filter_drop(ctx, d, "entry_warmup")
                 continue
             if d.side == "up" and delta > chase:
                 skip_reason = skip_reason or "chasing an already-moved side"
-                self._record_gate_reject("chase_guard")
+                self._record_filter_drop(ctx, d, "chase_guard")
                 continue
             if d.side == "down" and delta < -chase:
                 skip_reason = skip_reason or "chasing an already-moved side"
-                self._record_gate_reject("chase_guard")
+                self._record_filter_drop(ctx, d, "chase_guard")
                 continue
             # Longshot guard: never buy the FAR side once BTC has already run hard the
             # other way (e.g. "up" at ~1c when BTC is down $150+ with minutes left) —
             # that's a guaranteed-not-win lottery ticket with no opposing order flow.
             if d.side == "up" and delta < -longshot:
                 skip_reason = skip_reason or "longshot (far side after a big move)"
-                self._record_gate_reject("longshot_guard")
+                self._record_filter_drop(ctx, d, "longshot_guard")
                 continue
             if d.side == "down" and delta > longshot:
                 skip_reason = skip_reason or "longshot (far side after a big move)"
-                self._record_gate_reject("longshot_guard")
+                self._record_filter_drop(ctx, d, "longshot_guard")
                 continue
             kept.append(d)
         # Record the skip so tick() can emit ONE "ROUND SKIPPED" Telegram warning.
@@ -4480,18 +4493,28 @@ class TradingLoop:
             # Throttle is per-venue so BOTH kalshi and polymarket show up.
             if time.time() - self._last_edge_diag_ts.get(venue, 0.0) > 15.0:
                 self._last_edge_diag_ts[venue] = time.time()
-                diag = self._calibrated_edge_for_side(ctx, venue, "up")
-                logger.info(
-                    "edge-diag %s: raw=%.4f cal=%.4f bid=%.4f ask=%.4f raw_edge=%+.4f "
-                    "cal_edge=%+.4f logit_edge=%+.4f ev=%+.4f kelly=%.4f ticks=%d %s",
-                    venue, ctx.prob_estimate, diag.calibrated_prob, ctx.best_bid, ctx.best_ask,
-                    diag.raw_edge, diag.calibrated_edge, diag.logit_edge, diag.fee_adjusted_ev,
-                    diag.kelly_fraction,
-                    self._confirmation.count(
-                        f"{venue}:{self._asset_for_venue(venue)}:{ctx.window_ts}:up"
-                    ),
-                    "OK" if diag.should_trade else f"REJECT:{diag.reject_reason}",
-                )
+                # BOTH sides: an up-only sample can never show a tradeable DOWN
+                # (NO) edge, which made the funnel look dead. ``ticks`` is the
+                # calibrated-gate CONFIRMATION streak for that side (not a feed
+                # counter); ``filter_drops`` are this venue's pre-edge
+                # ``_filter_entries`` drops since the previous diag line.
+                drops = self._filter_drops.take_recent(venue)
+                for _side in ("up", "down"):
+                    diag = self._calibrated_edge_for_side(ctx, venue, _side)
+                    logger.info(
+                        "edge-diag %s side=%s: raw=%.4f cal=%.4f bid=%.4f ask=%.4f raw_edge=%+.4f "
+                        "cal_edge=%+.4f logit_edge=%+.4f ev=%+.4f kelly=%.4f confirm_ticks=%d "
+                        "filter_drops=%s %s",
+                        venue, _side, ctx.prob_estimate, diag.calibrated_prob, ctx.best_bid,
+                        ctx.best_ask, diag.raw_edge, diag.calibrated_edge, diag.logit_edge,
+                        diag.fee_adjusted_ev, diag.kelly_fraction,
+                        self._confirmation.count(
+                            f"{venue}:{self._asset_for_venue(venue)}:{ctx.window_ts}:{_side}"
+                        ),
+                        drops,
+                        "OK" if diag.should_trade else f"REJECT:{diag.reject_reason}",
+                    )
+                self._filter_drops.maybe_flush()
             decisions: list[Any] = []
             for strat in self.strategies:
                 # Polymarket discipline: drop passive/reckless entries (market_maker,
