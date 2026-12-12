@@ -3,7 +3,7 @@
 The SHIPMATE wallet (``@l1lmanss``) is a STATIC, ``.env``-configured third
 execution lane. It reuses the production ``KalshiSigner`` + ``KalshiClient``
 order path so its orders are driven by exactly the same signed-request code as
-the primary and partner accounts, while remaining a completely separate wallet.
+the primary account, while remaining a completely separate wallet.
 
 Deliberately NOT the same thing as :mod:`btc_edge.shipmate_vault`
 ---------------------------------------------------------------
@@ -135,9 +135,8 @@ async def shipmate_fetch_balance(client: Any | None) -> tuple[float, float]:
 class ShipmateWalletExecutor:
     """Executes THE BLACK PEARL whale signals on the SHIPMATE's isolated Kalshi wallet.
 
-    Bit-for-bit the same planning / sizing / submission contract as
-    :class:`~btc_edge.kings_picks.partner_executor.PartnerExecutor`, so the third
-    wallet gets identical behaviour without forking the order path.
+    The same planning / sizing / submission contract as every member executor,
+    so each wallet gets identical behaviour without forking the order path.
     """
 
     def __init__(
@@ -385,7 +384,7 @@ class ShipmateWalletExecutor:
             }
 
         # Zero-leakage SHIPMATE-account ticker lease. Every wallet holds its OWN
-        # lease on the same ticker (see partner_executor + dual_executor), so all
+        # lease on the same ticker (see dual_executor), so all
         # three wallets can fire the same whale signal in parallel while this
         # account never double-submits on one contract. Released in ``finally``.
         lease_owner: str | None = None

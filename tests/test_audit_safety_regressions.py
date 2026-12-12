@@ -1,4 +1,4 @@
-"""Offline regressions for partner authorization, persistence and whale sizing."""
+"""Offline regressions for member authorization, persistence and whale sizing."""
 
 import asyncio
 import json
@@ -7,21 +7,14 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from btc_edge.kings_picks.executor import KalshiExecutor
-from btc_edge.kings_picks.partner_control_panel import is_partner_user
-from btc_edge.kings_picks.partner_state import PartnerStateStore
 from btc_edge.kings_picks.signal_parser import KingsSignal
 
 
-def test_partner_name_must_match_exactly_and_have_sender_id():
-    assert is_partner_user(123, "knowthyself777")
-    assert is_partner_user(123, "@KnowThySelf777")
-    assert not is_partner_user(123, "knowthyself777_imposter")
-    assert not is_partner_user(None, "knowthyself777")
-
-
 def test_state_atomic_updates_and_snapshot_isolation(tmp_path):
-    path = tmp_path / "partner.json"
-    store = PartnerStateStore(path)
+    from btc_edge.kings_picks.shipmate_state import ShipmateStateStore
+
+    path = tmp_path / "shipmate.json"
+    store = ShipmateStateStore(path)
     store.update(enabled=True, normal_alloc_pct=0.5)
     snapshot = store.get()
     snapshot.enabled = False
@@ -182,57 +175,6 @@ def test_cross_process_ticker_lease(tmp_path):
     assert coordinator.try_acquire_ticker_lock("primary", "KXBTC-TEST")
 
 
-def test_partner_live_tier_sizing_and_fail_closed(tmp_path):
-    from btc_edge.kings_picks.partner_executor import PartnerExecutor
-
-    class CashClient:
-        async def get_verified_liquid_cash(self):
-            return 100.0
-
-    executor = PartnerExecutor(client=CashClient())
-    executor._state_store = PartnerStateStore(tmp_path / "partner.json")
-    signal = _signal()
-    for tier, allocation, contracts in [("STANDARD", 0.5, 100), ("BOMB", 0.5, 100),
-                                         ("EXPERIMENTAL", 0.25, 50)]:
-        plan = asyncio.run(executor.plan_dunecalls_signal(signal, "T", 0.5, tier))
-        assert (plan["status"], plan["alloc_pct"], plan["contracts"]) == (
-            "planned", allocation, contracts)
-    executor._state_store.update(enabled=False)
-    assert asyncio.run(executor.plan_dunecalls_signal(signal, "T", 0.5, "STANDARD"))["status"] == "disabled"
-    executor._state_store.update(enabled=True)
-    executor.client = object()
-    assert asyncio.run(executor.plan_dunecalls_signal(signal, "T", 0.5, "STANDARD"))["status"] == "error"
-
-
-def test_partner_panel_dm_pins_identity_and_routes_only_to_partner(tmp_path, monkeypatch):
-    from btc_edge.kings_picks import partner_control_panel, partner_state
-    from btc_edge.ml.ollama_telegram_agent import AutonomousDeskAgent
-
-    store = PartnerStateStore(tmp_path / "partner.json")
-    monkeypatch.setattr(partner_state, "_state_store", store)
-
-    async def panel():
-        return "partner panel", {"inline_keyboard": []}
-
-    monkeypatch.setattr(partner_control_panel, "build_live_partner_panel", panel)
-    agent = AutonomousDeskAgent(telegram_bot_token="test", telegram_chat_id="-1004487238478")
-    sent = []
-
-    async def dispatch(text, **kwargs):
-        sent.append((text, kwargs.get("recipient_chat_id")))
-
-    agent._dispatch_telegram = dispatch
-    partner = {"from": {"id": 12345, "username": "knowthyself777"},
-               "chat": {"id": 12345, "type": "private"}}
-    asyncio.run(agent._handle_command("/panel", partner))
-    assert sent == [("partner panel", "12345")]
-    assert (store.get().user_id, store.get().chat_id) == (12345, 12345)
-    impostor = {"from": {"id": 67890, "username": "knowthyself777"},
-                "chat": {"id": 67890, "type": "private"}}
-    asyncio.run(agent._handle_command("/panel", impostor))
-    assert len(sent) == 1
-
-
 def test_outbound_group_guard():
     from btc_edge.telegram_routing import guard_outbound_chat
 
@@ -362,15 +304,14 @@ def test_whale_alert_reaches_main_group_via_button_url(monkeypatch):
     assert str(captured[0]["json"]["chat_id"]) == "8462870321"
 
 
-def test_dual_executor_fires_both_wallets_on_standard_whale_call(tmp_path):
-    """A plain STANDARD whale call must execute on BOTH accounts."""
+def test_dual_executor_fires_every_member_lane_on_standard_whale_call(monkeypatch):
+    """A plain STANDARD whale call fires the primary AND every eligible member lane."""
     from btc_edge.kings_picks.dual_executor import (
+        LANE_TENANT,
         DualKalshiExecutor,
-        PartnerConfig,
         _is_whale_signal,
         call_tier_of,
     )
-    from btc_edge.kings_picks.partner_executor import PartnerExecutor
 
     class Primary:
         def __init__(self):
@@ -388,38 +329,39 @@ def test_dual_executor_fires_both_wallets_on_standard_whale_call(tmp_path):
             return {"order": {"order_id": "p1", "filled_count": kw["count"],
                               "remaining_count": 0, "avg_price": kw["price"]}}
 
-    class Partner:
-        def __init__(self):
-            self.submitted = []
+    class Member:
+        def __init__(self, key):
+            self.key = key
+            self.calls = []
 
-        async def get_verified_liquid_cash(self):
-            return 500.0
-
-        async def submit_guaranteed_order(self, **kw):
-            self.submitted.append(kw)
-            return {"order": {"order_id": "x1", "filled_count": kw["count"],
-                              "remaining_count": 0, "avg_price": kw["price"]}}
+        async def execute_dunecalls_signal(self, signal, **kw):
+            self.calls.append(kw)
+            return {"status": "filled", "account": self.key, "ticker": kw["ticker"],
+                    "price": kw["price"], "contracts": 3, "filled": 3}
 
     signal = _signal()
     assert call_tier_of(signal) == "STANDARD"
     assert _is_whale_signal(signal)
 
-    primary, partner = Primary(), Partner()
-    dual = DualKalshiExecutor(primary_client=primary,
-                              partner_config=PartnerConfig(enabled=True))
-    partner_exec = PartnerExecutor(client=partner)
-    partner_exec._state_store = PartnerStateStore(tmp_path / "partner.json")
-    partner_exec._state_store.update(enabled=True, normal_alloc_pct=0.50,
-                                     experimental_alloc_pct=0.25, max_bet_usd=250.0)
-    dual._partner_executor = partner_exec
+    primary = Primary()
+    shipmate, tenant = Member("SHIPMATE"), Member("USER_42")
+    dual = DualKalshiExecutor(primary_client=primary)
+    monkeypatch.setattr(dual, "_mirror_lanes", lambda: [
+        ("shipmate", "SHIPMATE", shipmate),
+        (LANE_TENANT, "USER_42", tenant),
+    ])
 
     combo = asyncio.run(dual.execute_whale_signal(signal))
     assert combo["primary"]["status"] == "executed"
-    assert combo["partner"]["status"] == "filled"
-    assert len(primary.submitted) == 1 and len(partner.submitted) == 1
-    assert primary.submitted[0]["ticker"] == partner.submitted[0]["ticker"]
-    assert primary.submitted[0]["price"] == partner.submitted[0]["price"] == 0.50
-    assert int(partner.submitted[0]["count"]) == 500  # 50% tier, $250 cap
+    assert combo["shipmate"]["status"] == "filled"
+    assert combo["tenants"]["USER_42"]["status"] == "filled"
+    assert "partner" not in combo
+    assert len(primary.submitted) == 1
+    for member in (shipmate, tenant):
+        assert member.calls[0]["ticker"] == primary.submitted[0]["ticker"]
+        assert member.calls[0]["price"] == primary.submitted[0]["price"] == 0.50
+    # The kaidonno static lane did not fire, so it is reported explicitly.
+    assert combo["kaidonno"] == {"status": "disabled", "reason": "kaidonno_not_configured"}
 
 
 def test_verified_liquid_cash_subtracts_resting_collateral():
@@ -1619,22 +1561,19 @@ def test_engine_exit_releases_lease_and_blocks_while_held(tmp_path, monkeypatch)
 
 
 def test_dual_executor_uses_separate_account_leases(tmp_path, monkeypatch):
-    """Primary and partner each hold their OWN lease on the same ticker."""
+    """Primary and a member wallet each hold their OWN lease on the same ticker."""
     from btc_edge.execution import exposure_lock
     from btc_edge.execution.exposure_lock import (
-        PARTNER_ACCOUNT_ID,
         PRIMARY_ACCOUNT_ID,
+        SHIPMATE_ACCOUNT_ID,
         WHALE_PRIMARY_ACCOUNT_ID,
         StateCoordinator,
     )
     from btc_edge.kings_picks import dual_executor as de
-    from btc_edge.kings_picks import partner_executor as pe
 
     coordinator = StateCoordinator(tmp_path / "locks.db")
     monkeypatch.setattr(de, "try_acquire_ticker_lock", coordinator.try_acquire_ticker_lock)
     monkeypatch.setattr(de, "release_ticker_lock", coordinator.release_ticker_lock)
-    monkeypatch.setattr(pe, "try_acquire_ticker_lock", coordinator.try_acquire_ticker_lock)
-    monkeypatch.setattr(pe, "release_ticker_lock", coordinator.release_ticker_lock)
     # Keep the module-level default DB out of the shared ``data/`` directory.
     monkeypatch.setattr(exposure_lock, "DEFAULT_LOCK_DB", tmp_path / "locks.db")
 
@@ -1642,14 +1581,14 @@ def test_dual_executor_uses_separate_account_leases(tmp_path, monkeypatch):
     # client when a fallback plan carries no handle), so build a real executor.
     executor = de.DualKalshiExecutor(primary_client=_SpyClient(filled=1))
 
-    # A lease held by the PARTNER account must NOT block the primary submitter.
-    held = coordinator.try_acquire_ticker_lock(PARTNER_ACCOUNT_ID, "KXBTCD-T75500")
+    # A lease held by a member account must NOT block the primary submitter.
+    held = coordinator.try_acquire_ticker_lock(SHIPMATE_ACCOUNT_ID, "KXBTCD-T75500")
     assert held
     plan = {"_client": _SpyClient(filled=1), "ticker": "KXBTCD-T75500",
             "side": "yes", "contracts": 2, "price": 0.55}
     result = asyncio.run(executor._submit_primary(plan))
     assert result["status"] == "executed", result
-    # Primary released its own WHALE lease; the partner lease is still held.
+    # Primary released its own WHALE lease; the member lease is still held.
     primary_probe = coordinator.try_acquire_ticker_lock(
         WHALE_PRIMARY_ACCOUNT_ID, "KXBTCD-T75500"
     )
@@ -1657,8 +1596,8 @@ def test_dual_executor_uses_separate_account_leases(tmp_path, monkeypatch):
     assert coordinator.release_ticker_lock(
         WHALE_PRIMARY_ACCOUNT_ID, "KXBTCD-T75500", primary_probe
     )
-    assert coordinator.try_acquire_ticker_lock(PARTNER_ACCOUNT_ID, "KXBTCD-T75500") is None
-    assert coordinator.release_ticker_lock(PARTNER_ACCOUNT_ID, "KXBTCD-T75500", held)
+    assert coordinator.try_acquire_ticker_lock(SHIPMATE_ACCOUNT_ID, "KXBTCD-T75500") is None
+    assert coordinator.release_ticker_lock(SHIPMATE_ACCOUNT_ID, "KXBTCD-T75500", held)
 
     # The whale engine deliberately uses its OWN lease id: the baseline 15m
     # TradingLoop / 1H sniper hold ``PRIMARY_ACCOUNT_ID`` leases on the same
@@ -1713,4 +1652,5 @@ def test_health_checker_ops_alerts_are_routed_through_the_guard():
     # An explicitly-addressed non-group chat id is honoured as-is.
     module.TELEGRAM_CHAT_ID = "-123456"
     assert module._routed_chat_id("anything at all") == "-123456"
+
 

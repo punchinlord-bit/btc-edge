@@ -9,18 +9,18 @@ command so an operator can (re)deliver the console without restarting the engine
 
 What it does, in order:
 
-1. Seeds ``data/wallet_configs.db`` (WAL) with the ADMIN + PARTNER rows so the
+1. Seeds ``data/wallet_configs.db`` (WAL) with the static wallet rows so the
    locked-bankroll math is armed before anything renders.
 2. Calls Telegram ``setMyCommands`` so the ``[ / ]`` menu lists every command.
 3. Pushes the full HTML dashboard + instruction guide to the Admin DM
    (``TELEGRAM_ADMIN_ID``, default ``8462870321``).
-4. Pushes the same to the Partner DM when their numeric id is already stored in
-   ``wallet_configs`` or ``PARTNER_TELEGRAM_ID`` / ``PARTNER_CHAT_ID``.
+4. Pushes the same to each static member DM whose numeric id is already stored
+   in ``wallet_configs``.
 5. Posts the ``?start=whale_setup`` deep-link claim card to ``-1004487238478`` so an
-   uncaptured Partner can claim their console in one tap.
+   uncaptured member can claim their console in one tap.
 
 Exit code is 0 when at least the Admin DM succeeded (the onboarding is not a
-failure just because the Partner has not messaged the bot yet).
+failure just because a member has not messaged the bot yet).
 """
 
 from __future__ import annotations
@@ -56,13 +56,8 @@ async def _run(args: argparse.Namespace) -> int:
 
     report = await console.startup_onboard(post_card=not args.no_card)
     print("--- onboarding report ---")
-    for key in ("commands", "admin", "partner", "card", "partner_id", "deep_link"):
+    for key in ("commands", "admin", "kaidonno", "card", "kaidonno_id", "deep_link"):
         print(f"  {key}: {report.get(key)}")
-    if report.get("partner_id") is None:
-        print(
-            "  note: Partner numeric id not captured yet — the claim card in the group "
-            "carries the deep link so they can claim their console in one tap."
-        )
     return 0 if report.get("admin") else 1
 
 

@@ -5,12 +5,11 @@ at least once, so this module does three things and does them proactively:
 
 1. **Startup onboarding.** The moment the engine starts it pushes a structured,
    self-contained HTML "Personal Whale Control Center" to the Admin DM
-   (``8462870321``) and — when the Partner's numeric ``telegram_user_id`` is
-   known from ``data/wallet_configs.db`` or ``PARTNER_TELEGRAM_ID`` /
-   ``PARTNER_CHAT_ID`` — to the Partner DM as well. It also posts a setup card
-   carrying the deep link ``https://t.me/<bot>?start=whale_setup`` into the whale
-   group (``-1004487238478``) so the partner can claim their private console.
-2. **Deep-link capture.** The first time ``@knowthyself777`` messages the bot or
+   (``8462870321``) and — when a member's numeric ``telegram_user_id`` is
+   known from ``data/wallet_configs.db`` — to that member's DM as well. It also
+   posts a setup card carrying the deep link ``https://t.me/<bot>?start=whale_setup``
+   into the whale group (``-1004487238478``) so a member can claim their console.
+2. **Deep-link capture.** The first time a known member messages the bot or
    taps a button (in the group or via the deep link) the numeric ``from_user.id``
    is persisted permanently to ``wallet_configs`` and the full console is pushed
    straight to their DM. No username is ever trusted as an identity — only the
@@ -46,7 +45,6 @@ from btc_edge.kings_picks.wallet_store import (
     ADMIN_ACCOUNT_KEY,
     DEFAULT_WHALE_1H_ALLOC_PCT,
     KAIDONNO_ACCOUNT_KEY,
-    PARTNER_ACCOUNT_KEY,
     SHIPMATE_ACCOUNT_KEY,
     SHARK_HOURLY_SCALE_CHOICES,
     SHARK_SCALE_CHOICES,
@@ -75,7 +73,6 @@ KRAKEN_CALLBACK_PREFIX = "kraken:"
 SHARK_CALLBACK_PREFIX = "s_cfg:"
 
 DEEP_LINK_PAYLOAD = "whale_setup"
-PARTNER_USERNAME = "knowthyself777"
 KAIDONNO_USERNAME = "kaidonno"
 
 CONSOLE_HEADER = "🐋🎛️ <b><u>THE BLACK PEARL PERSONAL WHALE CONTROL CENTER</u></b> 🎛️🐋"
@@ -88,7 +85,6 @@ SECTION_QUARTERMASTER = "⚓ <b><u>QUARTERMASTER (EXECUTION GUARD)</u></b> ⚓"
 
 ACCOUNT_LABEL = {
     ADMIN_ACCOUNT_KEY: "ADMIN WALLET",
-    PARTNER_ACCOUNT_KEY: "PARTNER WALLET",
     SHIPMATE_ACCOUNT_KEY: "SHIPMATE WALLET",
     KAIDONNO_ACCOUNT_KEY: "KAIDONNO WALLET",
 }
@@ -161,28 +157,6 @@ def kraken_live_button(chat_type: str = "private") -> dict[str, Any]:
     return {"inline_keyboard": [[{"text": text, "web_app": {"url": mini_app_url}}]]}
 
 
-def _known_partner_ids() -> list[str]:
-    """Every numeric Partner id we can prove: wallet row first, then env vars."""
-    found: list[str] = []
-    try:
-        cfg = get_wallet_config_store().get(PARTNER_ACCOUNT_KEY)
-        if cfg is not None and cfg.telegram_user_id is not None:
-            found.append(str(cfg.telegram_user_id))
-    except Exception as exc:  # noqa: BLE001 - a missing row must never raise
-        logger.debug("partner wallet row unavailable: %s", exc)
-    for env_key in ("PARTNER_TELEGRAM_ID", "PARTNER_CHAT_ID"):
-        raw = str(os.getenv(env_key, "") or "").strip()
-        if raw and raw not in found:
-            found.append(raw)
-    return found
-
-
-def partner_chat_id() -> str | None:
-    """The Partner's personal DM id, or ``None`` when not captured yet."""
-    ids = _known_partner_ids()
-    return ids[0] if ids else None
-
-
 def _known_kaidonno_ids() -> list[str]:
     """Every numeric Kaidonno id we can prove: pre-bound id, wallet row, env."""
     found: list[str] = []
@@ -247,8 +221,6 @@ def shipmate_chat_id() -> str | None:
 def chat_id_for(account_key: str) -> str | None:
     """Personal DM id for one account key."""
     key = str(account_key or "").strip().upper()
-    if key == PARTNER_ACCOUNT_KEY:
-        return partner_chat_id()
     if key == SHIPMATE_ACCOUNT_KEY:
         return shipmate_chat_id()
     if key == KAIDONNO_ACCOUNT_KEY:
@@ -678,7 +650,7 @@ def console_keyboard(
     :func:`btc_edge.kings_picks.wallet_panel.handle_wallet_callback` handler
     applies the change; the ``s_cfg:`` Shark payloads route through
     :func:`btc_edge.kings_picks.wallet_panel.handle_shark_callback`. The widest
-    payload (``s_cfg:h1scale:PARTNER:100``) is 27 bytes — comfortably under
+    payload (``s_cfg:h1scale:SHIPMATE:100``) is 28 bytes — comfortably under
     Telegram's 64-byte ceiling.
     """
     key = str(account_key or ADMIN_ACCOUNT_KEY).strip().upper()
@@ -753,7 +725,7 @@ def console_keyboard(
         # 🦈 SHARK BOT — our OWN algo engine on THREE dedicated rows: the 15m
         # master switch, the INDEPENDENT 1H lane (never tied to the 🕒 whale 1H
         # toggle above) and the four scaling steps. Both lanes default OFF.
-        # Widest payload is 24 bytes: ``s_cfg:scale:PARTNER:100``.
+        # Widest payload is 25 bytes: ``s_cfg:scale:SHIPMATE:100``.
         [
             _btn(
                 "🦈 Shark Bot (15m Engine): 🟢 ON"
@@ -793,11 +765,11 @@ def console_keyboard(
             _btn("🏆 View 3-Family Whale Grader", f"{prefix}grader:{key}"),
         ],
         # 🐙 KRAKEN COPY controls — auto-copy the admin's manual Kraken picks. These
-        # are CUSTOMER/PARTNER participation controls ONLY: the ADMIN account is the
+        # are CUSTOMER/MEMBER participation controls ONLY: the ADMIN account is the
         # SOURCE being copied, so it never renders a copy toggle / alloc / 1H
         # outside-wallet row (nothing to copy from itself). The admin instead drives
         # the GLOBAL Kraken reporting kill-switch from the web Admin panel. OFF by
-        # default. Payload: ``w_cfg:kraken:PARTNER:on``.
+        # default. Payload: ``w_cfg:kraken:SHIPMATE:on``.
         *(
             [
                 [
@@ -833,7 +805,7 @@ def console_keyboard(
         ),
         # ⚙️ SHARK CONTROLS — per-account asset/risk submenu (``shark_ctrl:``).
         # The account rides the payload so the operator can drive ANY account's
-        # Shark controls from the switch views (ADMIN / PARTNER / SHIPMATE /
+        # Shark controls from the switch views (ADMIN / SHIPMATE /
         # KAIDONNO), not just their own.
         [
             _btn("⚙️ Shark Controls", f"{SHARK_CTRL_PREFIX}menu:main:{key}"),
@@ -1184,7 +1156,7 @@ async def handle_paybot_callback(
     return True
 
 
-# --- identity + partner capture ---------------------------------------------
+# --- identity + member capture ----------------------------------------------
 
 
 def _as_int(value: Any) -> int | None:
@@ -1195,35 +1167,6 @@ def _as_int(value: Any) -> int | None:
         return int(float(value))
     except (TypeError, ValueError):
         return None
-
-
-def _bound_partner_identity(
-    user_id: Any, username: Any = None, chat_id: Any = None
-) -> rbac.Identity | None:
-    """A ``PARTNER`` identity for a numeric id ALREADY bound to the PARTNER row.
-
-    ``rbac.classify_identity`` authenticates the partner by username match. That
-    is the right fail-closed default, but once the numeric id has been captured
-    and persisted it becomes the stronger credential — a handle rename must not
-    lock the partner out of their own console.
-    """
-    uid = _as_int(user_id)
-    if uid is None or rbac.is_admin_user(uid):
-        return None
-    try:
-        row = get_wallet_config_store().by_telegram_user(uid)
-    except Exception as exc:  # noqa: BLE001 - lookup must never raise
-        logger.debug("partner id lookup failed: %s", exc)
-        return None
-    if row is None or str(row.account_key or "").upper() != PARTNER_ACCOUNT_KEY:
-        return None
-    return rbac.Identity(
-        role=rbac.ROLE_PARTNER,
-        user_id=uid,
-        username=username or row.telegram_username,
-        chat_id=_as_int(chat_id),
-        account_key=PARTNER_ACCOUNT_KEY,
-    )
 
 
 def _bound_kaidonno_identity(
@@ -1252,38 +1195,13 @@ def _bound_kaidonno_identity(
 def resolve_identity(
     user_id: Any, username: Any = None, chat_id: Any = None
 ) -> rbac.Identity:
-    """Classify a Telegram sender, honouring an already-bound Partner/Kaidonno id."""
+    """Classify a Telegram sender, honouring an already-bound Kaidonno id."""
     identity = rbac.classify_identity(user_id, username, chat_id)
     if identity.is_stranger:
-        bound = _bound_partner_identity(user_id, username, chat_id)
-        if bound is None:
-            bound = _bound_kaidonno_identity(user_id, username, chat_id)
+        bound = _bound_kaidonno_identity(user_id, username, chat_id)
         if bound is not None:
             return bound
     return identity
-
-
-def capture_partner_user_id(user_id: Any, username: Any = None) -> bool:
-    """Persist ``@knowthyself777``'s numeric id the first time it is observed.
-
-    Telegram forbids DMing a ``@username`` before the bot has seen that user's
-    numeric ``from_user.id``, so the very first message or button tap in
-    ``-1004487238478`` (or the ``?start=whale_setup`` deep link) is the capture
-    moment. Returns ``True`` when a bind was written.
-    """
-    uid = _as_int(user_id)
-    if uid is None or rbac.is_admin_user(uid):
-        return False
-    handle = str(username or "").lstrip("@")
-    if not rbac.is_partner_user(uid, handle):
-        return False
-    try:
-        get_wallet_config_store().bind_telegram(PARTNER_ACCOUNT_KEY, uid, handle)
-        logger.info("captured partner telegram_user_id=%s (@%s)", uid, handle)
-        return True
-    except Exception as exc:  # noqa: BLE001 - never break an update over a bind
-        logger.warning("partner id capture failed for %s: %s", uid, exc)
-        return False
 
 
 def capture_kaidonno_user_id(user_id: Any, username: Any = None) -> bool:
@@ -1315,7 +1233,7 @@ def capture_shipmate_full_user_id(user_id: Any, username: Any = None) -> bool:
     Auth is strictly on the immutable numeric id (``rbac.is_shipmate_full_user``);
     the username is display-only. The bind lands on ``USER_<id>`` so the tenant's
     personal console / Shark controls resolve to their own wallet row and never the
-    admin/partner/shipmate/kaidonno rows. Returns ``True`` when a bind was written.
+    admin/shipmate/kaidonno rows. Returns ``True`` when a bind was written.
     """
     uid = _as_int(user_id)
     if uid is None or rbac.is_admin_user(uid):
@@ -1355,7 +1273,6 @@ async def _live_balance(account_key: str) -> float | None:
 #: USER_6141174343`` text was far too long to read on a phone).
 _SHORT_ACCOUNT_NAMES: dict[str, str] = {
     ADMIN_ACCOUNT_KEY: "Admin",
-    PARTNER_ACCOUNT_KEY: "Partner",
     SHIPMATE_ACCOUNT_KEY: "Shipmate",
     KAIDONNO_ACCOUNT_KEY: "Kaidonno",
 }
@@ -1391,13 +1308,13 @@ def _short_account_name(account_key: str) -> str:
 def _switch_targets(account_key: str) -> tuple[str, ...]:
     """Wallets the operator may pivot between in the console switch view.
 
-    The ADMIN may pivot to PARTNER, KAIDONNO AND every full-tier tenant
+    The ADMIN may pivot to SHIPMATE, KAIDONNO AND every full-tier tenant
     (``USER_<id>`` — Calledtoclose, skubycx, …), so a new member is reachable
     from the switch buttons with zero per-user code. Non-admin accounts stay put.
     """
     key = str(account_key or "").strip().upper()
     if key == ADMIN_ACCOUNT_KEY:
-        targets = [PARTNER_ACCOUNT_KEY, SHIPMATE_ACCOUNT_KEY, KAIDONNO_ACCOUNT_KEY]
+        targets = [SHIPMATE_ACCOUNT_KEY, KAIDONNO_ACCOUNT_KEY]
         try:
             from btc_edge.kings_picks.tenants import ROLE_SHIPMATE_FULL, get_tenant_registry
 
@@ -1544,10 +1461,8 @@ async def startup_onboard(*, post_card: bool = True) -> dict[str, Any]:
     report: dict[str, Any] = {
         "commands": False,
         "admin": False,
-        "partner": False,
         "kaidonno": False,
         "card": False,
-        "partner_id": None,
         "kaidonno_id": None,
         "deep_link": None,
     }
@@ -1562,16 +1477,6 @@ async def startup_onboard(*, post_card: bool = True) -> dict[str, Any]:
         report["admin"] = await onboard_account(ADMIN_ACCOUNT_KEY, username="admin")
     except Exception as exc:  # noqa: BLE001
         logger.warning("personal_dm_console: admin onboarding failed: %s", exc)
-
-    partner_id = partner_chat_id()
-    report["partner_id"] = partner_id
-    if partner_id:
-        try:
-            report["partner"] = await onboard_account(
-                PARTNER_ACCOUNT_KEY, username=PARTNER_USERNAME
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("personal_dm_console: partner onboarding failed: %s", exc)
 
     kaidonno_id = kaidonno_chat_id()
     report["kaidonno_id"] = kaidonno_id
@@ -1775,7 +1680,6 @@ DASHBOARD_COMMANDS: frozenset[str] = frozenset(
     {
         "wallet",
         "wallet_admin",
-        "wallet_partner",
         "panel",
         "settings",
         "start",
@@ -2036,7 +1940,7 @@ async def handle_command(
     so per-user percentages are never broadcast.
 
     ``identity`` lets the caller pass an ALREADY-authorized
-    :class:`rbac.Identity` (the desk agent's partner-pinning firewall runs first),
+    :class:`rbac.Identity` (the desk agent's identity-pinning firewall runs first),
     so this module never has to re-litigate an identity the caller already vetted.
     """
     cmd, args = _parse_command(text)
@@ -2484,22 +2388,19 @@ async def handle_message(
         return False
 
     # Capture any known operator's numeric id on ANY message (not just /start),
-    # so the FIRST DM from @kaidonno (or @knowthyself777, or a full-tier tenant
-    # like @skubycx) binds their id and the console can reach them from then on.
+    # so the FIRST DM from @kaidonno (or a full-tier tenant like @skubycx) binds
+    # their id and the console can reach them from then on.
     # Idempotent — a stranger never matches.
-    capture_partner_user_id(user_id, username)
     capture_kaidonno_user_id(user_id, username)
     capture_shipmate_full_user_id(user_id, username)
     # Any message from this user proves their DM is reachable.
     if user_id is not None:
         set_dm_reachable(user_id, True)
 
-    # 1) Partner capture + deep-link claim. ``/start`` is also the claim path.
+    # 1) Member capture + deep-link claim. ``/start`` is also the claim path.
     cmd, args = _parse_command(raw)
     if cmd == "start":
-        captured = capture_partner_user_id(user_id, username)
-        if not captured:
-            captured = capture_kaidonno_user_id(user_id, username)
+        captured = capture_kaidonno_user_id(user_id, username)
         if not captured:
             captured = capture_shipmate_full_user_id(user_id, username)
         if captured:
@@ -2772,7 +2673,6 @@ __all__ = [
     "DASHBOARD_COMMANDS",
     "DEEP_LINK_PAYLOAD",
     "KAIDONNO_USERNAME",
-    "PARTNER_USERNAME",
     "SCORECARD_COMMANDS",
     "SECTION_SHARK",
     "SHARK_CALLBACK_PREFIX",
@@ -2781,7 +2681,6 @@ __all__ = [
     "answer_callback",
     "apply_natural_language",
     "build_console_message",
-    "capture_partner_user_id",
     "capture_kaidonno_user_id",
     "capture_shipmate_full_user_id",
     "chat_id_for",
@@ -2797,7 +2696,6 @@ __all__ = [
     "onboard_account",
     "parse_natural_language",
     "parse_natural_language_bot_state",
-    "partner_chat_id",
     "post_setup_card",
     "push_console",
     "render_dashboard",

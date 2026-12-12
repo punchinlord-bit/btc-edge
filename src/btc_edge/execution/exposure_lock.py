@@ -25,17 +25,15 @@ _EVENT_PREFIX_SEP = "-T"
 
 DEFAULT_LOCK_DB = Path("data/state_locks.db")
 
-# Stable account identifiers for the process-wide ticker leases. The primary
-# BTC-Edge account and the partner account hold their OWN lease on a ticker, so
-# both wallets can still fire the same whale signal in parallel while no single
-# account ever double-submits on the same contract.
+# Stable account identifiers for the process-wide ticker leases. Every wallet
+# holds its OWN lease on a ticker, so all wallets can still fire the same whale
+# signal in parallel while no single account ever double-submits on a contract.
 PRIMARY_ACCOUNT_ID = "kalshi-primary"
-PARTNER_ACCOUNT_ID = "kalshi-partner"
-#: Tier-3 SHIPMATE wallet (@l1lmanss). A SEPARATE lease namespace so the third
-#: wallet can hold its own ticker lease without colliding with ADMIN/PARTNER.
+#: SHIPMATE wallet (@l1lmanss). A SEPARATE lease namespace so this wallet can
+#: hold its own ticker lease without colliding with ADMIN.
 SHIPMATE_ACCOUNT_ID = "kalshi-shipmate"
-#: Tier-4 KAIDONNO wallet (@kaidonno). A SEPARATE lease namespace so the fourth
-#: wallet holds its own ticker lease without colliding with ADMIN/PARTNER/SHIPMATE.
+#: KAIDONNO wallet (@kaidonno). A SEPARATE lease namespace so this wallet holds
+#: its own ticker lease without colliding with ADMIN/SHIPMATE.
 KAIDONNO_ACCOUNT_ID = "kalshi-kaidonno"
 #: Full-access tenant @skubycx (6141174343). A SEPARATE lease namespace so the
 #: tenant's own wallet holds its ticker lease without colliding with the static

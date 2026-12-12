@@ -5,7 +5,7 @@ Feeds the exact production string through the REAL parser and the REAL
 network, zero money), then prints the per-wallet sell decisions.
 
 The Knight post says "Partly closed", but the Whale/Knight lane MUST liquidate
-100% of the held contracts (4 of 4 — never ceil(4/2) == 2) on ADMIN, PARTNER and
+100% of the held contracts (4 of 4 — never ceil(4/2) == 2) on ADMIN and
 SHIPMATE, as a ``reduce_only`` immediate-or-cancel sell. A repeat post of the
 SAME contract inside the 60s cooldown must be a no-op.
 
@@ -27,7 +27,6 @@ if str(ROOT / "src") not in sys.path:
 
 from btc_edge.kings_picks.dual_executor import (  # noqa: E402
     ADMIN_ACCOUNT_KEY,
-    PARTNER_ACCOUNT_KEY,
     SHIPMATE_ACCOUNT_KEY,
     DualKalshiExecutor,
 )
@@ -143,7 +142,6 @@ async def _run() -> int:
 
     clients = {
         ADMIN_ACCOUNT_KEY: _FakeClient("ADMIN"),
-        PARTNER_ACCOUNT_KEY: _FakeClient("PARTNER"),
         SHIPMATE_ACCOUNT_KEY: _FakeClient("SHIPMATE"),
     }
 
@@ -156,7 +154,7 @@ async def _run() -> int:
     print("\n=== 3-WALLET SELL PATH ===")
     print(f"ticker         : {result.get('ticker')}")
     print(f"exit_mode      : {result.get('exit_mode')}")
-    for account in (ADMIN_ACCOUNT_KEY, PARTNER_ACCOUNT_KEY, SHIPMATE_ACCOUNT_KEY):
+    for account in (ADMIN_ACCOUNT_KEY, SHIPMATE_ACCOUNT_KEY):
         leg = result.get(account.lower()) or result.get(account) or {}
         print(f"{account:<9}: {leg}")
 

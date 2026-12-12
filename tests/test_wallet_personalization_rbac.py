@@ -2,7 +2,7 @@
 RBAC/whale-channel firewall, and dual-account live scoring.
 
 Covers the SQLite WAL schema (``wallet_configs`` + ``whale_score_ledger``), the
-locked-reserve sizing math (high-water floor), the ADMIN/PARTNER role firewall,
+locked-reserve sizing math (high-water floor), the ADMIN/member role firewall,
 the whale-group scope lock, and the dual-executor integration.
 """
 
@@ -14,7 +14,6 @@ from btc_edge.kings_picks import rbac, wallet_panel
 from btc_edge.kings_picks.wallet_store import (
     ADMIN_ACCOUNT_KEY,
     KAIDONNO_ACCOUNT_KEY,
-    PARTNER_ACCOUNT_KEY,
     SHIPMATE_ACCOUNT_KEY,
     WalletConfigStore,
     WhaleScoreLedgerStore,
@@ -26,6 +25,9 @@ from btc_edge.kings_picks.wallet_store import (
     normalize_tier,
 )
 from btc_edge.telegram_routing import guard_outbound_chat, whale_scope_allowed
+
+#: The pre-bound static member wallet (@kaidonno), authenticated on its numeric id.
+MEMBER_ID = rbac.KAIDONNO_USER_ID
 
 
 @pytest.fixture()
@@ -57,12 +59,12 @@ def test_wallet_schema_and_wal(db_path):
     assert cfg.bot_enabled is True
     journal = store._conn.execute("PRAGMA journal_mode").fetchone()[0]
     assert str(journal).lower() == "wal"
-    # FOUR wallets are seeded: ADMIN, PARTNER, SHIPMATE and KAIDONNO.
+    # THREE static wallets are seeded: ADMIN, SHIPMATE and KAIDONNO. The retired
+    # singular PARTNER slot is never seeded again.
     seeded = ensure_wallet_configs(path=db_path)
-    assert len(seeded) == 4
+    assert len(seeded) == 3
     assert {cfg.account_key for cfg in seeded} == {
         ADMIN_ACCOUNT_KEY,
-        PARTNER_ACCOUNT_KEY,
         SHIPMATE_ACCOUNT_KEY,
         KAIDONNO_ACCOUNT_KEY,
     }
@@ -123,7 +125,7 @@ def test_high_water_floor_holds_when_balance_decays(db_path):
 def test_stranded_wallet_reanchors_floor(db_path):
     """A balance that decays BELOW the peak floor must not lock everything.
 
-    The PARTNER drew down from a $44.49 peak to $11.10 cash; the 25% peak floor
+    A member wallet drew down from a $44.49 peak to $11.10 cash; the 25% peak floor
     ($11.12) would have locked the entire balance and stranded the wallet at $0
     tradable, so an ON wallet holding real cash could never trade again. The
     guard re-anchors the floor to the CURRENT balance so it always keeps
@@ -159,7 +161,7 @@ def test_ledger_open_and_settle_dual_accounts(db_path):
     ledger.record_open(call_id=yes_cid, account_key=ADMIN_ACCOUNT_KEY,
                        ticker="KXBTCD-26NOV0723-T75500", tier="STANDARD",
                        contracts=10, entry_price_cents=55)
-    ledger.record_open(call_id=no_cid, account_key=PARTNER_ACCOUNT_KEY,
+    ledger.record_open(call_id=no_cid, account_key=KAIDONNO_ACCOUNT_KEY,
                        ticker="KXBTCD-26NOV0723-T75500", tier="BOMB",
                        contracts=4, entry_price_cents=45)
     assert len(ledger.open_entries(ADMIN_ACCOUNT_KEY)) == 1
@@ -170,8 +172,8 @@ def test_ledger_open_and_settle_dual_accounts(db_path):
     assert by_acct[ADMIN_ACCOUNT_KEY]["won"] is True
     assert by_acct[ADMIN_ACCOUNT_KEY]["pnl_cents"] == 450
     # NO buyer lost: -180c stake.
-    assert by_acct[PARTNER_ACCOUNT_KEY]["won"] is False
-    assert by_acct[PARTNER_ACCOUNT_KEY]["pnl_cents"] == -180
+    assert by_acct[KAIDONNO_ACCOUNT_KEY]["won"] is False
+    assert by_acct[KAIDONNO_ACCOUNT_KEY]["pnl_cents"] == -180
     sc = ledger.scorecard(ADMIN_ACCOUNT_KEY)
     assert sc.won_calls == 1 and sc.lost_calls == 0
     assert "WHALE SCORECARD" in dual_scorecard_text(db_path)
@@ -191,33 +193,36 @@ def test_tier_normalization_aliases():
 def test_rbac_identity_roles():
     admin_id = rbac.ADMIN_USER_ID
     admin = rbac.classify_identity(admin_id, "admin", admin_id)
-    partner = rbac.classify_identity(111, "knowthyself777", 111)
+    member = rbac.classify_identity(MEMBER_ID, "kaidonno", MEMBER_ID)
     stranger = rbac.classify_identity(999, "rando", 999)
-    impersonator = rbac.classify_identity(222, "notknowthyself", 222)
-    assert admin.is_admin and not admin.is_partner
-    assert partner.is_partner
+    retired = rbac.classify_identity(111, "knowthyself777", 111)
+    assert admin.is_admin and not admin.is_kaidonno
+    assert member.is_kaidonno and member.account_key == KAIDONNO_ACCOUNT_KEY
     assert stranger.is_stranger
-    assert impersonator.is_stranger
+    # The retired singular partner handle no longer maps to any role.
+    assert retired.is_stranger and retired.account_key is None
+    assert not hasattr(rbac, "is_partner_user")
 
 
 def test_rbac_standard_system_is_admin_only():
     admin = rbac.classify_identity(rbac.ADMIN_USER_ID, "admin", rbac.ADMIN_USER_ID)
-    partner = rbac.classify_identity(111, "knowthyself777", 111)
+    member = rbac.classify_identity(MEMBER_ID, "kaidonno", MEMBER_ID)
     assert rbac.can_manage_standard_system(admin) is True
-    assert rbac.can_manage_standard_system(partner) is False
-    # Standard commands denied to the partner, whale commands allowed.
-    assert rbac.allows_command(partner, "/kings_off") is False
-    assert rbac.allows_command(partner, "/wallet") is True
+    assert rbac.can_manage_standard_system(member) is False
+    # Standard commands denied to a member, whale commands allowed.
+    assert rbac.allows_command(member, "/kings_off") is False
+    assert rbac.allows_command(member, "/wallet") is True
     assert rbac.allows_command(admin, "/kings_off") is True
 
 
 def test_rbac_wallet_personalization_scope():
     admin = rbac.classify_identity(rbac.ADMIN_USER_ID, "admin", rbac.ADMIN_USER_ID)
-    partner = rbac.classify_identity(111, "knowthyself777", 111)
+    member = rbac.classify_identity(MEMBER_ID, "kaidonno", MEMBER_ID)
     assert rbac.can_personalize_wallet(admin, ADMIN_ACCOUNT_KEY) is True
-    assert rbac.can_personalize_wallet(admin, PARTNER_ACCOUNT_KEY) is True
-    assert rbac.can_personalize_wallet(partner, PARTNER_ACCOUNT_KEY) is True
-    assert rbac.can_personalize_wallet(partner, ADMIN_ACCOUNT_KEY) is False
+    assert rbac.can_personalize_wallet(admin, KAIDONNO_ACCOUNT_KEY) is True
+    assert rbac.can_personalize_wallet(member, KAIDONNO_ACCOUNT_KEY) is True
+    assert rbac.can_personalize_wallet(member, ADMIN_ACCOUNT_KEY) is False
+    assert rbac.can_personalize_wallet(member, SHIPMATE_ACCOUNT_KEY) is False
 
 
 def test_rbac_command_scope():
@@ -257,26 +262,26 @@ def test_wallet_panel_scope_and_callbacks(db_path):
     assert whale_scope_allowed(text) is True
     assert "inline_keyboard" in keyboard
     assert wallet_panel.callback_account("w_cfg:on:ADMIN") == "ADMIN"
-    assert wallet_panel.callback_account("w_cfg:lock:PARTNER:40") == "PARTNER"
+    assert wallet_panel.callback_account("w_cfg:lock:KAIDONNO:40") == "KAIDONNO"
     assert wallet_panel.callback_account("junk") == ""
     assert wallet_panel.wallet_scope_text("✅ ADMIN: x").startswith("🐋 Whale personalization")
 
 
-def test_wallet_panel_partner_cannot_edit_admin(db_path):
-    partner = rbac.classify_identity(111, "knowthyself777", 111)
+def test_wallet_panel_member_cannot_edit_admin(db_path):
+    member = rbac.classify_identity(MEMBER_ID, "kaidonno", MEMBER_ID)
     denial = wallet_panel.set_wallet_field(
-        partner, ADMIN_ACCOUNT_KEY, "locked_reserve_pct", "40"
+        member, ADMIN_ACCOUNT_KEY, "locked_reserve_pct", "40"
     )
     assert "✅" not in denial
     allowed = wallet_panel.set_wallet_field(
-        partner, PARTNER_ACCOUNT_KEY, "base_unit_pct", "15"
+        member, KAIDONNO_ACCOUNT_KEY, "base_unit_pct", "15"
     )
     assert "✅" in allowed and "Whale personalization" in allowed
-    # Target resolution: partner may never reach ADMIN, admin may reach PARTNER.
-    assert wallet_panel.wallet_command_target(partner, "ADMIN") == PARTNER_ACCOUNT_KEY
+    # Target resolution: a member may never reach ADMIN, admin may reach the member.
+    assert wallet_panel.wallet_command_target(member, "ADMIN") == KAIDONNO_ACCOUNT_KEY
     assert wallet_panel.wallet_command_target(
-        rbac.classify_identity(rbac.ADMIN_USER_ID, "admin", rbac.ADMIN_USER_ID), "PARTNER"
-    ) == PARTNER_ACCOUNT_KEY
+        rbac.classify_identity(rbac.ADMIN_USER_ID, "admin", rbac.ADMIN_USER_ID), "KAIDONNO"
+    ) == KAIDONNO_ACCOUNT_KEY
 
 
 # --- dual executor locked sizing + ledger write -----------------------------
@@ -349,20 +354,16 @@ def _build_agent(db_path, monkeypatch):
         "btc_edge.kings_picks.wallet_panel.account_balance",
         _no_balance,
     )
-    # Hermetic partner pinning. The live ``data/partner_state.json`` legitimately
-    # pins the REAL partner's Telegram id, captured when ``@knowthyself777``
-    # claimed the deep link. ``_is_partner_sender`` therefore rejects this test's
-    # synthetic sender id as an impersonator — correct in production, but it makes
-    # the test read mutable production state. Point the singleton at a temp file so
-    # there is no pin and the partner username alone authorizes.
+    # Hermetic member pinning: point the KAIDONNO state singleton at a temp file
+    # so the test never reads (or writes) the live ``data/kaidonno_state.json``.
     from pathlib import Path
 
-    import btc_edge.kings_picks.partner_state as _partner_state
+    import btc_edge.kings_picks.kaidonno_state as _kaidonno_state
 
     monkeypatch.setattr(
-        _partner_state,
+        _kaidonno_state,
         "_state_store",
-        _partner_state.PartnerStateStore(Path(db_path).parent / "partner_state.json"),
+        _kaidonno_state.KaidonnoStateStore(Path(db_path).parent / "kaidonno_state.json"),
     )
     from btc_edge.ml.ollama_telegram_agent import AutonomousDeskAgent
 
@@ -396,14 +397,14 @@ def test_agent_wallet_command_routes_for_admin(db_path, monkeypatch):
     assert any("Whale personalization" in text for text, _ in sent)
 
 
-def test_agent_partner_standard_command_blocked_in_group(db_path, monkeypatch):
+def test_agent_member_standard_command_blocked_in_group(db_path, monkeypatch):
     agent, sent = _build_agent(db_path, monkeypatch)
     msg = {
-        "from": {"id": 111, "username": "knowthyself777"},
+        "from": {"id": MEMBER_ID, "username": "kaidonno"},
         "chat": {"id": rbac.WHALE_GROUP_CHAT_ID, "type": "supergroup"},
     }
     _run(agent._handle_command("/kings_off", msg))
-    # Standard-System command from the partner is silently ignored in the group.
+    # Standard-System command from a member is silently ignored in the group.
     assert sent == []
 
 
@@ -418,10 +419,10 @@ def test_agent_standard_command_ignored_in_group_even_for_admin(db_path, monkeyp
     assert sent == []
 
 
-def test_agent_partner_wallet_command_allowed_in_group(db_path, monkeypatch):
+def test_agent_member_wallet_command_allowed_in_group(db_path, monkeypatch):
     agent, sent = _build_agent(db_path, monkeypatch)
     msg = {
-        "from": {"id": 111, "username": "knowthyself777"},
+        "from": {"id": MEMBER_ID, "username": "kaidonno"},
         "chat": {"id": rbac.WHALE_GROUP_CHAT_ID, "type": "supergroup"},
     }
     _run(agent._handle_command("/wallet", msg))
@@ -431,7 +432,7 @@ def test_agent_partner_wallet_command_allowed_in_group(db_path, monkeypatch):
 def test_agent_whale_group_assistant_refuses_offtopic(db_path, monkeypatch):
     agent, sent = _build_agent(db_path, monkeypatch)
     msg = {
-        "from": {"id": 111, "username": "knowthyself777"},
+        "from": {"id": MEMBER_ID, "username": "kaidonno"},
         "chat": {"id": rbac.WHALE_GROUP_CHAT_ID, "type": "supergroup"},
     }
     _run(agent._handle_user_message("what's the weather like today?", msg))

@@ -9,15 +9,15 @@ This module locks down the three things that can silently break the
    Ed25519 (64-byte signature) vs RSA-PSS (256-byte signature) without ever
    applying RSA padding to an Ed25519 key.
 
-2. **Three-wallet fan-out.** ``DualKalshiExecutor._execute_whale_signal_locked``
-   must transmit ADMIN first, then fire PARTNER + SHIPMATE concurrently under
-   ONE ``asyncio.gather(..., return_exceptions=True)``. A shipmate failure must
-   be fault-isolated: the ADMIN and PARTNER legs keep their real statuses.
+2. **Multi-wallet fan-out.** ``DualKalshiExecutor._execute_whale_signal_locked``
+   must transmit ADMIN first, then fire every member lane (here KAIDONNO +
+   SHIPMATE) concurrently under ONE ``asyncio.gather(..., return_exceptions=True)``.
+   A shipmate failure must be fault-isolated: the ADMIN and KAIDONNO legs keep
+   their real statuses.
 
 3. **@l1lmanss authorization + ``/shipmate`` command routing.** The third wallet
-   is gated exactly like the partner lane (private DM + pinned user id + admin),
-   and ``/shipmate`` dispatches to the shipmate panel — never to the partner
-   panel — while a stranger is refused.
+   is gated by private DM + pinned user id + admin, and ``/shipmate`` dispatches
+   to the shipmate panel while a stranger is refused.
 
 Nothing here is mocked "of the code under test": the PEM path uses the real
 ``KalshiSigner``, the fan-out drives the real ``_execute_whale_signal_locked``
@@ -36,10 +36,10 @@ import pytest
 from btc_edge.connectors.kalshi_client import KalshiSigner, _normalize_pem_text
 from btc_edge.kings_picks.dual_executor import (
     ADMIN_ACCOUNT_KEY,
-    PARTNER_ACCOUNT_KEY,
+    KAIDONNO_ACCOUNT_KEY,
     SHIPMATE_ACCOUNT_KEY,
     DualKalshiExecutor,
-    PartnerConfig,
+    KaidonnoConfig,
     ShipmateConfig,
 )
 from btc_edge.kings_picks.longshot_arbiter import (
@@ -198,7 +198,7 @@ class _FakeLane:
         self.filled = filled
         self.exc = exc
         self.calls: list[dict[str, Any]] = []
-        # Lowercase lane tag keeps the timeline readable (``partner:start``).
+        # Lowercase lane tag keeps the timeline readable (``kaidonno:start``).
         self.tag = label.lower()
 
     async def execute_dunecalls_signal(self, signal: Any, **kwargs: Any) -> dict[str, Any]:
@@ -244,19 +244,19 @@ def _build_executor(
     monkeypatch: pytest.MonkeyPatch,
     timeline: list[str],
     *,
-    partner: _FakeLane,
+    peer: _FakeLane,
     shipmate: _FakeLane,
 ) -> DualKalshiExecutor:
     """A real ``DualKalshiExecutor`` with both mirror lanes replaced by doubles."""
     executor = DualKalshiExecutor(
         primary_client=None,
-        partner_config=PartnerConfig(enabled=True, alloc_pct=0.10),
-        partner_client=None,
         wallet_config_store=None,
         score_store=None,
         grader_store=None,
         shipmate_config=ShipmateConfig(enabled=True, alloc_pct=0.10),
         shipmate_client=None,
+        kaidonno_config=KaidonnoConfig(enabled=True, alloc_pct=0.10),
+        kaidonno_client=None,
     )
 
     async def _fake_plan_order(
@@ -292,7 +292,8 @@ def _build_executor(
     monkeypatch.setattr(executor.primary_executor, "_plan_order", _fake_plan_order)
     monkeypatch.setattr(executor, "_submit_primary", _fake_submit_primary)
     monkeypatch.setattr(executor, "_arbitrate", _verdict)
-    monkeypatch.setattr(executor, "_get_partner_executor", lambda: partner)
+    monkeypatch.setattr(executor, "_get_kaidonno_executor", lambda: peer)
+    monkeypatch.setattr(executor, "_get_tenant_executors", lambda: [])
     monkeypatch.setattr(executor, "_get_shipmate_executor", lambda: shipmate)
     _install_fanout_stub(monkeypatch)
     return executor
@@ -305,54 +306,54 @@ def _run_fanout(executor: DualKalshiExecutor) -> dict[str, Any]:
 
 
 def test_three_wallet_fanout_all_succeed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """ADMIN fills first, then PARTNER + SHIPMATE fire CONCURRENTLY and fill."""
+    """ADMIN fills first, then KAIDONNO + SHIPMATE fire CONCURRENTLY and fill."""
     timeline: list[str] = []
-    partner = _FakeLane(PARTNER_ACCOUNT_KEY, timeline, filled=4)
+    peer = _FakeLane(KAIDONNO_ACCOUNT_KEY, timeline, filled=4)
     shipmate = _FakeLane(SHIPMATE_ACCOUNT_KEY, timeline, filled=3)
-    executor = _build_executor(monkeypatch, timeline, partner=partner, shipmate=shipmate)
+    executor = _build_executor(monkeypatch, timeline, peer=peer, shipmate=shipmate)
 
     result = _run_fanout(executor)
 
     # --- every lane produced a real fill -----------------------------------
     assert result["primary"]["status"] == "filled", result["primary"]
     assert result["primary"]["filled"] == 5
-    assert result["partner"]["status"] == "filled", result["partner"]
-    assert result["partner"]["filled"] == 4
+    assert result["kaidonno"]["status"] == "filled", result["kaidonno"]
+    assert result["kaidonno"]["filled"] == 4
     assert result["shipmate"]["status"] == "filled", result["shipmate"]
     assert result["shipmate"]["filled"] == 3
 
     # --- each lane received the SAME resolved contract ---------------------
-    assert partner.calls[0]["ticker"] == TICKER
+    assert peer.calls[0]["ticker"] == TICKER
     assert shipmate.calls[0]["ticker"] == TICKER
-    assert partner.calls[0]["price"] == shipmate.calls[0]["price"] == 0.63
-    assert partner.calls[0]["hard_max_price_cents"] == shipmate.calls[0]["hard_max_price_cents"]
+    assert peer.calls[0]["price"] == shipmate.calls[0]["price"] == 0.63
+    assert peer.calls[0]["hard_max_price_cents"] == shipmate.calls[0]["hard_max_price_cents"]
 
     # --- PRIMARY-FIRST sequencing ------------------------------------------
-    assert timeline.index("primary:end") < timeline.index("partner:start")
+    assert timeline.index("primary:end") < timeline.index("kaidonno:start")
     assert timeline.index("primary:end") < timeline.index("shipmate:start")
 
-    # --- PARTNER and SHIPMATE overlapped (one gather, not two awaits) -------
-    assert "shipmate:start" in timeline[: timeline.index("partner:end")], (
+    # --- KAIDONNO and SHIPMATE overlapped (one gather, not two awaits) ------
+    assert "shipmate:start" in timeline[: timeline.index("kaidonno:end")], (
         f"mirror lanes did not run concurrently: {timeline}"
     )
 
 
 def test_shipmate_failure_is_fault_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A raising SHIPMATE lane must not change the ADMIN or PARTNER result."""
+    """A raising SHIPMATE lane must not change the ADMIN or KAIDONNO result."""
     timeline: list[str] = []
-    partner = _FakeLane(PARTNER_ACCOUNT_KEY, timeline, filled=4)
+    peer = _FakeLane(KAIDONNO_ACCOUNT_KEY, timeline, filled=4)
     shipmate = _FakeLane(
         SHIPMATE_ACCOUNT_KEY, timeline, exc=RuntimeError("shipmate 401 unauthorized")
     )
-    executor = _build_executor(monkeypatch, timeline, partner=partner, shipmate=shipmate)
+    executor = _build_executor(monkeypatch, timeline, peer=peer, shipmate=shipmate)
 
     result = _run_fanout(executor)
 
-    # ADMIN and PARTNER keep their REAL statuses.
+    # ADMIN and KAIDONNO keep their REAL statuses.
     assert result["primary"]["status"] == "filled"
     assert result["primary"]["filled"] == 5
-    assert result["partner"]["status"] == "filled"
-    assert result["partner"]["filled"] == 4
+    assert result["kaidonno"]["status"] == "filled"
+    assert result["kaidonno"]["filled"] == 4
 
     # The shipmate exception is contained as a diagnosable error dict.
     assert result["shipmate"]["status"] == "error"
@@ -360,18 +361,18 @@ def test_shipmate_failure_is_fault_isolated(monkeypatch: pytest.MonkeyPatch) -> 
     assert "401" in result["shipmate"]["error"]
 
 
-def test_shipmate_disabled_does_not_block_partner(monkeypatch: pytest.MonkeyPatch) -> None:
-    """With the shipmate lane OFF, PARTNER still fires and shipmate is explicit."""
+def test_shipmate_disabled_does_not_block_other_members(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With the shipmate lane OFF, KAIDONNO still fires and shipmate is explicit."""
     timeline: list[str] = []
-    partner = _FakeLane(PARTNER_ACCOUNT_KEY, timeline, filled=4)
+    peer = _FakeLane(KAIDONNO_ACCOUNT_KEY, timeline, filled=4)
     executor = _build_executor(
-        monkeypatch, timeline, partner=partner, shipmate=_FakeLane("unused", timeline)
+        monkeypatch, timeline, peer=peer, shipmate=_FakeLane("unused", timeline)
     )
     monkeypatch.setattr(executor, "_get_shipmate_executor", lambda: None)
 
     result = _run_fanout(executor)
 
-    assert result["partner"]["status"] == "filled"
+    assert result["kaidonno"]["status"] == "filled"
     assert result["shipmate"]["status"] == "disabled"
     assert result["shipmate"]["reason"] == "shipmate_not_configured"
 
@@ -499,11 +500,7 @@ def test_shipmate_command_routes_to_shipmate_panel(monkeypatch: pytest.MonkeyPat
     async def _fake_panel(msg: Any = None) -> None:
         calls.append("shipmate_panel")
 
-    async def _partner_panel(msg: Any = None) -> None:  # pragma: no cover - guard
-        calls.append("partner_panel")
-
     monkeypatch.setattr(agent, "_shipmate_panel", _fake_panel)
-    monkeypatch.setattr(agent, "_partner_panel", _partner_panel)
 
     asyncio.run(agent._handle_command("/shipmate", _dm(555000111, "l1lmanss")))
 
@@ -526,8 +523,8 @@ def test_shipmate_command_denied_for_stranger(monkeypatch: pytest.MonkeyPatch) -
     assert calls == [], "a stranger must never open the shipmate panel"
 
 
-def test_partner_cannot_open_shipmate_panel(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A partner tap/command must never reach Wallet 3."""
+def test_retired_partner_handle_cannot_open_shipmate_panel(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The retired partner handle is a plain stranger: it never reaches Wallet 3."""
     _install_state(monkeypatch)
     _install_empty_vault(monkeypatch)
     agent = _new_agent()
@@ -540,7 +537,7 @@ def test_partner_cannot_open_shipmate_panel(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(agent, "_shipmate_panel", _fake_panel)
 
     asyncio.run(agent._handle_command("/shipmate", _dm(444000555, "knowthyself777")))
-    assert calls == [], "the PARTNER must never open the SHIPMATE panel"
+    assert calls == [], "a retired handle must never open the SHIPMATE panel"
 
 
 def test_account_balance_routes_shipmate_to_its_own_client(monkeypatch: pytest.MonkeyPatch):
@@ -621,13 +618,13 @@ def test_admin_can_inspect_shipmate_panel(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 def test_shipmate_callback_prefix_is_distinct() -> None:
-    from btc_edge.kings_picks.partner_control_panel import P_CALLBACK_PREFIX
+    from btc_edge.kings_picks.kaidonno_control_panel import K_CALLBACK_PREFIX
     from btc_edge.kings_picks.shipmate_control_panel import S_CALLBACK_PREFIX
 
     assert S_CALLBACK_PREFIX == "s_ctl:"
-    assert S_CALLBACK_PREFIX != P_CALLBACK_PREFIX
-    assert not S_CALLBACK_PREFIX.startswith(P_CALLBACK_PREFIX)
-    assert not P_CALLBACK_PREFIX.startswith(S_CALLBACK_PREFIX)
+    assert S_CALLBACK_PREFIX != K_CALLBACK_PREFIX
+    assert not S_CALLBACK_PREFIX.startswith(K_CALLBACK_PREFIX)
+    assert not K_CALLBACK_PREFIX.startswith(S_CALLBACK_PREFIX)
 
 
 def test_shipmate_callback_toggle_updates_only_shipmate_state(
@@ -664,18 +661,18 @@ def test_shipmate_callback_rejects_non_shipmate(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_account_keys_are_distinct() -> None:
-    assert len({ADMIN_ACCOUNT_KEY, PARTNER_ACCOUNT_KEY, SHIPMATE_ACCOUNT_KEY}) == 3
+    assert len({ADMIN_ACCOUNT_KEY, KAIDONNO_ACCOUNT_KEY, SHIPMATE_ACCOUNT_KEY}) == 3
     assert SHIPMATE_ACCOUNT_KEY == "SHIPMATE"
 
 
 def test_shipmate_state_file_is_separate(tmp_path: Path) -> None:
-    """The static shipmate state must never share the partner state file."""
-    from btc_edge.kings_picks.partner_state import PARTNER_STATE_PATH
+    """The static shipmate state must never share another wallet's state file."""
+    from btc_edge.kings_picks.kaidonno_state import KAIDONNO_STATE_PATH
     from btc_edge.kings_picks.shipmate_state import SHIPMATE_STATE_PATH
 
-    assert SHIPMATE_STATE_PATH != PARTNER_STATE_PATH
+    assert SHIPMATE_STATE_PATH != KAIDONNO_STATE_PATH
     assert "shipmate" in str(SHIPMATE_STATE_PATH).lower()
-    assert "partner" not in str(SHIPMATE_STATE_PATH).lower()
+    assert "kaidonno" not in str(SHIPMATE_STATE_PATH).lower()
 
     # A real store round-trips through its own JSON file.
     path = tmp_path / "shipmate_state.json"

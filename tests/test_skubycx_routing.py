@@ -182,7 +182,7 @@ def test_execution_receipt_reports_skubycx():
     skubycx = {"status": "filled", "contracts": 1, "side": "yes", "price": 0.60}
 
     receipt = dual_execution_receipt(
-        primary, partner=None, shipmate=None, kaidonno=None, skubycx=skubycx
+        primary, shipmate=None, kaidonno=None, skubycx=skubycx
     )
     assert "SKUBYCX" in receipt
     assert "@skubycx" in receipt

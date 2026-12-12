@@ -4,7 +4,7 @@ Two tables live in ``data/wallet_configs.db`` (WAL journalled so the Telegram bo
 process and the engine process can read/write concurrently without blocking):
 
 ``wallet_configs``
-    One row per Kalshi account (``ADMIN`` / ``PARTNER``). Holds the operator's
+    One row per Kalshi account (``ADMIN`` / ``SHIPMATE`` / ``USER_<id>`` …). Holds the operator's
     personalization knobs — bot on/off, the locked reserve percentage, the tier
     allocations and the base unit — plus ``high_water_bankroll_cents`` which
     powers *floor locking* (the locked reserve never shrinks back below the
@@ -16,7 +16,7 @@ process and the engine process can read/write concurrently without blocking):
     settles, so the group scorecard always reflects real fills for BOTH wallets.
 
 All bankroll math lives in :meth:`WalletConfigStore.compute_sizing` so the bot
-menus, the dual executor and the partner executor all size identically.
+menus, the dual executor and every member executor all size identically.
 """
 
 from __future__ import annotations
@@ -39,18 +39,20 @@ DEFAULT_WALLET_DB_PATH = "data/wallet_configs.db"
 
 # --- account keys -----------------------------------------------------------
 ADMIN_ACCOUNT_KEY = "ADMIN"
+#: RETIRED account key of the removed singular partner slot. Never seeded, never
+#: in :data:`ACCOUNT_KEYS` and absent from the tenant tree, so no fan-out, cashout
+#: or alert can select it. Kept only so the burn-in-frozen trading loop's import
+#: still resolves (its partner path short-circuits on the disabled wallet row).
 PARTNER_ACCOUNT_KEY = "PARTNER"
-#: Tier-3 third execution wallet (@l1lmanss). First-class account key so it gets
-#: its own seeded row, locked-bankroll sizing, ledger rows and scorecard — exactly
-#: like ADMIN and PARTNER.
+#: Static execution wallet (@l1lmanss). First-class account key so it gets its
+#: own seeded row, locked-bankroll sizing, ledger rows and scorecard.
 SHIPMATE_ACCOUNT_KEY = "SHIPMATE"
 #: Fourth execution wallet (@kaidonno). First-class account key so it gets its
 #: own seeded row, locked-bankroll sizing, ledger rows and scorecard — exactly
-#: like ADMIN, PARTNER and SHIPMATE.
+#: like ADMIN and SHIPMATE.
 KAIDONNO_ACCOUNT_KEY = "KAIDONNO"
 ACCOUNT_KEYS: tuple[str, ...] = (
     ADMIN_ACCOUNT_KEY,
-    PARTNER_ACCOUNT_KEY,
     SHIPMATE_ACCOUNT_KEY,
     KAIDONNO_ACCOUNT_KEY,
 )
@@ -126,7 +128,7 @@ SHARK_HOURLY_MICRO_STAKE_USD = 0.50
 # locked math against an unintended 0% reserve.
 #
 # ADMIN  : fully deployed whale follower — no locked vault, full Standard band.
-# PARTNER: conservative — 40% of equity fenced off in the vault, half-size bands.
+# Members: conservative — 40% of equity fenced off in the vault, half-size bands.
 ACCOUNT_DEFAULTS: dict[str, dict[str, Any]] = {
     ADMIN_ACCOUNT_KEY: {
         "bot_enabled": 1,
@@ -135,7 +137,7 @@ ACCOUNT_DEFAULTS: dict[str, dict[str, Any]] = {
         "experimental_alloc_pct": 1.0,
         "longshot_alloc_pct": 0.15,
         # 100% REBUILD MODE: the ADMIN whale wallet compounds its FULL available
-        # cash into each Regular 50-60c Whale Call. PARTNER stays at the
+        # cash into each Regular 50-60c Whale Call. members stay at the
         # conservative 10% unit below.
         "base_unit_pct": 1.0,
         # 🕒 WHALE 1H CALLS: OFF by default. The whale lane only snipes
@@ -149,22 +151,8 @@ ACCOUNT_DEFAULTS: dict[str, dict[str, Any]] = {
         "shark_scale_pct": DEFAULT_SHARK_SCALE_PCT,
         "shark_hourly_scale_pct": DEFAULT_SHARK_HOURLY_SCALE_PCT,
     },
-    PARTNER_ACCOUNT_KEY: {
-        "bot_enabled": 0,
-        "locked_reserve_pct": 0.40,
-        "standard_alloc_pct": 0.50,
-        "experimental_alloc_pct": 0.25,
-        "longshot_alloc_pct": 0.15,
-        "base_unit_pct": 0.10,
-        "whale_hourly_enabled": 0,
-        "shark_bot_enabled": SHARK_BOT_DEFAULT_ENABLED,
-        "shark_hourly_enabled": SHARK_HOURLY_DEFAULT_ENABLED,
-        "shark_scale_pct": DEFAULT_SHARK_SCALE_PCT,
-        "shark_hourly_scale_pct": DEFAULT_SHARK_HOURLY_SCALE_PCT,
-    },
-    # SHIPMATE seeds IDENTICAL to PARTNER (conservative: 40% vault floor,
-    # half-size bands, 10% base unit). A fresh deploy therefore treats the third
-    # wallet exactly like the second unless the operator dials it independently.
+    # SHIPMATE seeds conservatively (40% vault floor, half-size bands, 10% base
+    # unit) unless the operator dials it independently.
     SHIPMATE_ACCOUNT_KEY: {
         "bot_enabled": 1,
         "locked_reserve_pct": 0.40,
@@ -178,7 +166,7 @@ ACCOUNT_DEFAULTS: dict[str, dict[str, Any]] = {
         "shark_scale_pct": DEFAULT_SHARK_SCALE_PCT,
         "shark_hourly_scale_pct": DEFAULT_SHARK_HOURLY_SCALE_PCT,
     },
-    # KAIDONNO seeds IDENTICAL to PARTNER/SHIPMATE (conservative: 40% vault
+    # KAIDONNO seeds IDENTICAL to SHIPMATE (conservative: 40% vault
     # floor, half-size bands, 10% base unit) so the fourth wallet is treated
     # exactly like the second/third unless the operator dials it independently.
     KAIDONNO_ACCOUNT_KEY: {
@@ -1174,7 +1162,7 @@ class WalletConfigStore:
         # STRANDED-WALLET GUARD. When the balance has decayed BELOW the peak floor
         # (locked >= total), the floor would lock the ENTIRE remaining balance and
         # strand the wallet at $0 tradable — an ON wallet holding real cash could
-        # never trade again (the PARTNER's 25% reserve of a stale $44.49 peak locked
+        # never trade again (a member's 25% reserve of a stale $44.49 peak locked
         # its whole $11.10). Re-anchor the floor to the CURRENT balance in that case,
         # so it always leaves (1 - pct) tradable. The peak floor still holds for
         # normal drawdowns where the balance stays above it.
@@ -1879,7 +1867,7 @@ def ensure_wallet_configs(
 
     Called once at engine startup (and by the Telegram wallet menu) so both
     accounts always have a persisted personalization row with the documented
-    defaults: ADMIN ``bot_enabled=1, locked=0.0, std=1.0, exp=0.5`` and PARTNER
+    defaults: ADMIN ``bot_enabled=1, locked=0.0, std=1.0, exp=0.5`` and members
     ``bot_enabled=1, locked=0.40, std=0.50, exp=0.25``. Idempotent — existing rows
     are returned untouched, so an operator's personalization is never clobbered.
     """
@@ -2170,7 +2158,7 @@ def dual_scorecard_text(
     path: str | Path = DEFAULT_WALLET_DB_PATH,
     account_keys: tuple[str, ...] = ACCOUNT_KEYS,
 ) -> str:
-    """Combined ADMIN + PARTNER whale scorecard block (whale-group safe)."""
+    """Combined multi-wallet whale scorecard block (whale-group safe)."""
     store = get_whale_score_store(path)
     blocks = [store.scorecard(key).text() for key in account_keys]
     return "\n\n".join(blocks)

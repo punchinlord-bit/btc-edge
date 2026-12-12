@@ -3,7 +3,7 @@
 Covers the proactive onboarding card, the instruction guide, the full inline
 button grid (all ``callback_data`` under 64 bytes), slash-command + button
 handlers writing ``wallet_configs``, the plain-English settings parser, the
-deep-link Partner capture, and the group-safe claim card.
+deep-link member capture, and the group-safe claim card.
 
 Every Telegram call is intercepted by :class:`FakeTelegram`, so no network is
 touched and production DMs are never sent from the test suite.
@@ -16,15 +16,17 @@ import pytest
 from btc_edge.kings_picks import personal_dm_console as console
 from btc_edge.kings_picks.wallet_store import (
     ADMIN_ACCOUNT_KEY,
-    PARTNER_ACCOUNT_KEY,
+    KAIDONNO_ACCOUNT_KEY,
     get_wallet_config_store,
     reset_wallet_stores,
 )
 
 ADMIN_ID = 8462870321
-PARTNER_ID = 555000111
+#: The static member wallet (@kaidonno): its numeric id is PRE-BOUND in rbac, so
+#: it authenticates on the immutable id before any username capture.
+MEMBER_ID = 8276577597
 GROUP_ID = -1004487238478
-PARTNER_HANDLE = "knowthyself777"
+MEMBER_HANDLE = "kaidonno"
 
 
 class FakeTelegram:
@@ -62,7 +64,7 @@ class FakeTelegram:
 
 
 async def _fake_balance(account_key: str) -> float:
-    """Deterministic live equity: ADMIN $1,000.00, PARTNER $500.00."""
+    """Deterministic live equity: ADMIN $1,000.00, every member $500.00."""
     return 1000.0 if str(account_key).upper() == ADMIN_ACCOUNT_KEY else 500.0
 
 
@@ -96,8 +98,8 @@ def telegram(db_path, monkeypatch):
     """Patch the transport + env so every send is captured, not delivered."""
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-token")
     monkeypatch.setenv("TELEGRAM_ADMIN_ID", str(ADMIN_ID))
-    monkeypatch.delenv("PARTNER_TELEGRAM_ID", raising=False)
-    monkeypatch.delenv("PARTNER_CHAT_ID", raising=False)
+    monkeypatch.delenv("KAIDONNO_TELEGRAM_ID", raising=False)
+    monkeypatch.delenv("KAIDONNO_CHAT_ID", raising=False)
     fake = FakeTelegram()
     monkeypatch.setattr(console, "_api", fake)
     # Seeding + balance lookups must never reach production paths in tests.
@@ -117,7 +119,7 @@ def telegram(db_path, monkeypatch):
 
 
 def test_dashboard_renders_every_required_section_for_both_accounts(telegram):
-    for key in (ADMIN_ACCOUNT_KEY, PARTNER_ACCOUNT_KEY):
+    for key in (ADMIN_ACCOUNT_KEY, KAIDONNO_ACCOUNT_KEY):
         cfg = _row(key)
         text = console.render_dashboard(cfg, balance_usd=1000.0, username="operator")
         assert "THE BLACK PEARL PERSONAL WHALE CONTROL CENTER" in text
@@ -137,8 +139,8 @@ def test_dashboard_renders_every_required_section_for_both_accounts(telegram):
 
 
 def test_dashboard_stakes_follow_the_locked_bankroll_math(telegram):
-    """PARTNER: 40% lock on $1000 -> $400 locked, $600 tradable, 10% unit."""
-    cfg = _row(PARTNER_ACCOUNT_KEY)
+    """KAIDONNO: 40% lock on $1000 -> $400 locked, $600 tradable, 10% unit."""
+    cfg = _row(KAIDONNO_ACCOUNT_KEY)
     text = console.render_dashboard(cfg, balance_usd=1000.0)
     assert "40% UNTOUCHABLE" in text
     assert "($400.00 Floor Protected)" in text
@@ -199,7 +201,7 @@ def test_keyboard_has_organised_rows_for_one_account(telegram):
     The ``🕒 Whale 1H Calls`` row is also isolated: arming the hourly lane must
     always be a deliberate second tap, never adjacent to a sizing button.
     """
-    kb = console.console_keyboard(PARTNER_ACCOUNT_KEY)
+    kb = console.console_keyboard(KAIDONNO_ACCOUNT_KEY)
     rows = kb["inline_keyboard"]
     assert len(rows) == 19
     labels = [b["text"] for row in rows for b in row]
@@ -231,8 +233,8 @@ def test_keyboard_has_organised_rows_for_one_account(telegram):
 
 
 def test_every_callback_data_is_under_telegram_64_byte_limit(telegram):
-    for key in (ADMIN_ACCOUNT_KEY, PARTNER_ACCOUNT_KEY):
-        kb = console.console_keyboard(key, switch_targets=(PARTNER_ACCOUNT_KEY,))
+    for key in (ADMIN_ACCOUNT_KEY, KAIDONNO_ACCOUNT_KEY):
+        kb = console.console_keyboard(key, switch_targets=(KAIDONNO_ACCOUNT_KEY,))
         for row in kb["inline_keyboard"]:
             for button in row:
                 payload = button["callback_data"]
@@ -251,30 +253,30 @@ def test_every_callback_data_is_under_telegram_64_byte_limit(telegram):
                 assert len(payload.encode("utf-8")) < 64, payload
 
 
-def test_admin_gets_the_switch_view_row_and_partner_does_not(telegram):
-    admin_kb = console.console_keyboard(ADMIN_ACCOUNT_KEY, switch_targets=("PARTNER",))
+def test_admin_gets_the_switch_view_row_and_member_does_not(telegram):
+    admin_kb = console.console_keyboard(ADMIN_ACCOUNT_KEY, switch_targets=("KAIDONNO",))
     # 15 settings rows + 1 ⚓ Quartermaster row (defaults OFF → master toggle only)
     # + the 🚀 Switch View row. The admin is the Kraken SOURCE, so the three 🐙
     # Kraken COPY rows (copy bot / alloc % / 1H outside wallet) are NOT rendered.
     assert len(admin_kb["inline_keyboard"]) == 17
     admin_labels = [b["text"] for row in admin_kb["inline_keyboard"] for b in row]
-    # The switch button shows a SHORT name ("🔀 Partner"), not the long
-    # "🔀 Switch View: PARTNER" text.
-    assert "🔀 Partner" in admin_labels
-    # No customer/partner Kraken copy controls leak onto the admin's own row.
+    # The switch button shows a SHORT name, not the long
+    # "🔀 Switch View: KAIDONNO" text.
+    assert any(label.startswith("🔀 ") and "Switch View" not in label for label in admin_labels)
+    # No member Kraken copy controls leak onto the admin's own row.
     assert not any("Kraken Copy Bot" in label for label in admin_labels)
     assert not any("Kraken 1H Outside Wallet" in label for label in admin_labels)
 
-    partner_kb = console.console_keyboard(PARTNER_ACCOUNT_KEY, switch_targets=("PARTNER",))
-    assert len(partner_kb["inline_keyboard"]) == 19
-    partner_labels = [b["text"] for row in partner_kb["inline_keyboard"] for b in row]
-    # Customer/partner accounts KEEP their Kraken copy controls.
-    assert any("Kraken Copy Bot" in label for label in partner_labels)
-    assert any("Kraken 1H Outside Wallet" in label for label in partner_labels)
+    member_kb = console.console_keyboard(KAIDONNO_ACCOUNT_KEY, switch_targets=("KAIDONNO",))
+    assert len(member_kb["inline_keyboard"]) == 19
+    member_labels = [b["text"] for row in member_kb["inline_keyboard"] for b in row]
+    # Member accounts KEEP their Kraken copy controls.
+    assert any("Kraken Copy Bot" in label for label in member_labels)
+    assert any("Kraken 1H Outside Wallet" in label for label in member_labels)
 
 
 def test_full_console_message_contains_dashboard_and_guide(telegram):
-    cfg = _row(PARTNER_ACCOUNT_KEY)
+    cfg = _row(KAIDONNO_ACCOUNT_KEY)
     text, markup = console.build_console_message(cfg, balance_usd=1000.0)
     assert "WHALE CONTROL CENTER" in text
     assert "HOW TO ADJUST" in text
@@ -282,7 +284,7 @@ def test_full_console_message_contains_dashboard_and_guide(telegram):
 
 
 def test_console_message_can_omit_the_guide_for_refreshes(telegram):
-    cfg = _row(PARTNER_ACCOUNT_KEY)
+    cfg = _row(KAIDONNO_ACCOUNT_KEY)
     text, _markup = console.build_console_message(
         cfg, balance_usd=1000.0, include_guide=False
     )
@@ -381,24 +383,24 @@ def test_stranger_command_is_refused_without_any_send(telegram):
     assert telegram.methods() == []
 
 
-def test_partner_cannot_target_the_admin_wallet(telegram):
-    """The partner's ``/wallet`` opens PARTNER — never ADMIN."""
+def test_member_cannot_target_the_admin_wallet(telegram):
+    """A member's ``/wallet ADMIN`` opens the member's OWN wallet — never ADMIN."""
     import asyncio
 
     from btc_edge.kings_picks.wallet_store import get_wallet_config_store
 
-    get_wallet_config_store().bind_telegram(PARTNER_ACCOUNT_KEY, PARTNER_ID, PARTNER_HANDLE)
+    get_wallet_config_store().bind_telegram(KAIDONNO_ACCOUNT_KEY, MEMBER_ID, MEMBER_HANDLE)
 
     async def run():
-        return await console.handle_command("/wallet ADMIN", PARTNER_ID, PARTNER_HANDLE, PARTNER_ID)
+        return await console.handle_command("/wallet ADMIN", MEMBER_ID, MEMBER_HANDLE, MEMBER_ID)
 
     assert asyncio.run(run()) is True
     sends = telegram.payloads("sendMessage")
     assert sends
-    # PARTNER defaults: 40% lock / 50% std / 25% exp / 15% longshot.
+    # KAIDONNO defaults: 40% lock / 50% std / 25% exp / 15% longshot.
     text = sends[-1]["text"]
     assert "40% UNTOUCHABLE" in text
-    assert "PARTNER WALLET" in text
+    assert "KAIDONNO" in text
 
 
 # --- inline buttons -----------------------------------------------------------
@@ -457,14 +459,14 @@ def test_button_press_refreshes_the_dashboard_with_live_dollars(telegram):
 
     async def run():
         return await console.handle_callback(
-            "cb-4", "w_cfg:sync:PARTNER", PARTNER_ID, PARTNER_HANDLE, PARTNER_ID, 9
+            "cb-4", "w_cfg:sync:KAIDONNO", MEMBER_ID, MEMBER_HANDLE, MEMBER_ID, 9
         )
 
     assert asyncio.run(run()) is True
     edits = telegram.payloads("editMessageText")
     assert edits
     text = edits[-1]["text"]
-    # PARTNER live equity is stubbed at $500 -> 40% lock = $200 floor.
+    # Member live equity is stubbed at $500 -> 40% lock = $200 floor.
     assert "($200.00 Floor Protected)" in text
     assert "($300.00 Available to Bet)" in text
 
@@ -480,7 +482,7 @@ def test_grader_button_posts_the_showcase_card(telegram):
     assert asyncio.run(run()) is True
     sends = telegram.payloads("sendMessage")
     assert sends
-    assert "Whale Grader" in sends[-1]["text"] or "DUAL-ACCOUNT" in sends[-1]["text"]
+    assert "Whale Grader" in sends[-1]["text"] or "MULTI-ACCOUNT" in sends[-1]["text"]
 
 
 def test_stranger_button_press_is_not_acknowledged(telegram):
@@ -726,45 +728,48 @@ def test_apply_natural_language_returns_none_for_chatter(telegram):
     assert receipt is None
 
 
-# --- Partner deep-link capture -------------------------------------------------
+# --- Member deep-link capture --------------------------------------------------
 
 
-def test_capture_partner_user_id_binds_the_numeric_id(telegram):
-    assert console.capture_partner_user_id(PARTNER_ID, PARTNER_HANDLE) is True
-    cfg = _row(PARTNER_ACCOUNT_KEY)
-    assert cfg.telegram_user_id == PARTNER_ID
-    assert cfg.telegram_username == PARTNER_HANDLE
+def test_capture_kaidonno_user_id_binds_the_numeric_id(telegram):
+    assert console.capture_kaidonno_user_id(MEMBER_ID, MEMBER_HANDLE) is True
+    cfg = _row(KAIDONNO_ACCOUNT_KEY)
+    assert cfg.telegram_user_id == MEMBER_ID
+    assert cfg.telegram_username == MEMBER_HANDLE
     # A repeat capture is idempotent.
-    assert console.capture_partner_user_id(PARTNER_ID, PARTNER_HANDLE) is True
-    assert _row(PARTNER_ACCOUNT_KEY).telegram_user_id == PARTNER_ID
+    assert console.capture_kaidonno_user_id(MEMBER_ID, MEMBER_HANDLE) is True
+    assert _row(KAIDONNO_ACCOUNT_KEY).telegram_user_id == MEMBER_ID
 
 
 def test_capture_refuses_the_admin_and_unknown_handles(telegram):
-    assert console.capture_partner_user_id(ADMIN_ID, "admin") is False
-    assert console.capture_partner_user_id(999, "not_the_partner") is False
-    assert _row(PARTNER_ACCOUNT_KEY).telegram_user_id is None
+    assert console.capture_kaidonno_user_id(ADMIN_ID, "admin") is False
+    assert console.capture_kaidonno_user_id(999, "not_the_member") is False
+    # The retired partner handle is a plain stranger now: it can bind nothing.
+    assert console.capture_kaidonno_user_id(555000111, "knowthyself777") is False
+    assert _row(KAIDONNO_ACCOUNT_KEY).telegram_user_id is None
 
 
-def test_resolve_identity_honours_the_bound_partner_id(telegram):
-    console.capture_partner_user_id(PARTNER_ID, PARTNER_HANDLE)
+def test_resolve_identity_honours_the_bound_member_id(telegram):
+    console.capture_kaidonno_user_id(MEMBER_ID, MEMBER_HANDLE)
     # Even after a handle rename, the captured numeric id still authenticates.
-    identity = console.resolve_identity(PARTNER_ID, "renamed_handle", PARTNER_ID)
-    assert identity.is_partner
-    assert identity.account_key == PARTNER_ACCOUNT_KEY
+    identity = console.resolve_identity(MEMBER_ID, "renamed_handle", MEMBER_ID)
+    assert identity.account_key == KAIDONNO_ACCOUNT_KEY
+    assert not identity.is_admin
 
     admin_identity = console.resolve_identity(ADMIN_ID, "admin", ADMIN_ID)
     assert admin_identity.is_admin
 
     stranger = console.resolve_identity(424242, "nobody", 424242)
     assert stranger.is_stranger
+    retired = console.resolve_identity(555000111, "knowthyself777", 555000111)
+    assert retired.is_stranger, "the retired partner handle must not resolve to any wallet"
 
 
-def test_partner_chat_id_resolves_from_the_wallet_row(telegram):
-    assert console.partner_chat_id() is None
-    console.capture_partner_user_id(PARTNER_ID, PARTNER_HANDLE)
-    assert console.partner_chat_id() == str(PARTNER_ID)
-    assert console.chat_id_for(PARTNER_ACCOUNT_KEY) == str(PARTNER_ID)
+def test_member_chat_id_resolves_from_the_prebound_id(telegram):
+    assert console.kaidonno_chat_id() == str(MEMBER_ID)
+    assert console.chat_id_for(KAIDONNO_ACCOUNT_KEY) == str(MEMBER_ID)
     assert console.chat_id_for(ADMIN_ACCOUNT_KEY) == str(ADMIN_ID)
+    assert not hasattr(console, "partner_chat_id")
 
 
 # --- the group claim card ------------------------------------------------------
@@ -869,9 +874,10 @@ def test_startup_onboard_delivers_the_admin_dm_and_posts_the_card(telegram):
     report = asyncio.run(console.startup_onboard())
     assert report["commands"] is True
     assert report["admin"] is True
-    # No Partner id captured yet -> no Partner DM, but the claim card still posts.
-    assert report["partner"] is False
-    assert report["partner_id"] is None
+    # The retired partner slot is gone from the boot report entirely.
+    assert "partner" not in report and "partner_id" not in report
+    # The pre-bound member wallet receives its console on boot.
+    assert report["kaidonno_id"] == str(MEMBER_ID)
     assert report["card"] is True
     assert report["deep_link"] == "https://t.me/dunecalls_bot?start=whale_setup"
 
@@ -887,20 +893,19 @@ def test_startup_onboard_delivers_the_admin_dm_and_posts_the_card(telegram):
     assert "start=whale_setup" in str(group_sends[0]["reply_markup"])
 
 
-def test_startup_onboard_delivers_the_partner_dm_once_captured(telegram):
+def test_startup_onboard_delivers_the_member_dm(telegram):
     import asyncio
 
-    console.capture_partner_user_id(PARTNER_ID, PARTNER_HANDLE)
     report = asyncio.run(console.startup_onboard(post_card=False))
     assert report["admin"] is True
-    assert report["partner"] is True
-    assert report["partner_id"] == str(PARTNER_ID)
+    assert report["kaidonno"] is True
+    assert report["kaidonno_id"] == str(MEMBER_ID)
     assert report["card"] is False
 
     sends = telegram.payloads("sendMessage")
-    partner_sends = [s for s in sends if str(s["chat_id"]) == str(PARTNER_ID)]
-    assert partner_sends, "the Partner DM must receive the console"
-    assert "PARTNER WALLET" in partner_sends[0]["text"]
+    member_sends = [s for s in sends if str(s["chat_id"]) == str(MEMBER_ID)]
+    assert member_sends, "the member DM must receive the console"
+    assert "KAIDONNO" in member_sends[0]["text"]
 
 
 # --- message dispatch -----------------------------------------------------------
@@ -910,13 +915,13 @@ def test_start_deep_link_captures_and_delivers_the_console(telegram):
     import asyncio
 
     consumed = asyncio.run(
-        console.handle_message(PARTNER_ID, PARTNER_HANDLE, PARTNER_ID, "/start whale_setup")
+        console.handle_message(MEMBER_ID, MEMBER_HANDLE, MEMBER_ID, "/start whale_setup")
     )
     assert consumed is True
-    assert _row(PARTNER_ACCOUNT_KEY).telegram_user_id == PARTNER_ID
+    assert _row(KAIDONNO_ACCOUNT_KEY).telegram_user_id == MEMBER_ID
     sends = telegram.payloads("sendMessage")
     assert sends
-    assert "PARTNER WALLET" in sends[-1]["text"]
+    assert "KAIDONNO" in sends[-1]["text"]
 
 
 def test_message_router_handles_commands_and_declines_strangers(telegram):
@@ -948,21 +953,21 @@ def test_message_router_applies_plain_english_in_a_dm(telegram):
 
 def test_kraken_hourly_outside_wallet_toggle_persists_and_renders_once(telegram):
     store = get_wallet_config_store()
-    cfg = store.get_or_create(PARTNER_ACCOUNT_KEY)
+    cfg = store.get_or_create(KAIDONNO_ACCOUNT_KEY)
     assert cfg.kraken_hourly_outside_wallet is False
 
-    toggled = store.toggle_kraken_hourly_outside_wallet(PARTNER_ACCOUNT_KEY)
+    toggled = store.toggle_kraken_hourly_outside_wallet(KAIDONNO_ACCOUNT_KEY)
     assert toggled.kraken_hourly_outside_wallet is True
 
     # Re-read from a fresh store bound to the same DB to prove persistence.
-    assert _row(PARTNER_ACCOUNT_KEY).kraken_hourly_outside_wallet is True
+    assert _row(KAIDONNO_ACCOUNT_KEY).kraken_hourly_outside_wallet is True
 
     # Label updates in place + exactly ONE Kraken 1H-outside-wallet toggle renders
-    # on the customer/partner console (the admin is the SOURCE, so it renders none).
-    kb = console.console_keyboard(PARTNER_ACCOUNT_KEY)
+    # on the member console (the admin is the SOURCE, so it renders none).
+    kb = console.console_keyboard(KAIDONNO_ACCOUNT_KEY)
     cb = [b["callback_data"] for row in kb["inline_keyboard"] for b in row]
     toggles = [d for d in cb if d.startswith(console.KRAKEN_CALLBACK_PREFIX)]
     assert len(toggles) == 1
-    assert toggles[0] == "kraken:toggle_hourly_outside_wallet:PARTNER"
+    assert toggles[0] == "kraken:toggle_hourly_outside_wallet:KAIDONNO"
     labels = [b["text"] for row in kb["inline_keyboard"] for b in row]
     assert any("Kraken 1H Outside Wallet: 🟢 ON" in label for label in labels)

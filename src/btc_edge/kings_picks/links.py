@@ -335,7 +335,7 @@ REASON_LABELS: dict[str, str] = {
     "ticker_lease_held": "ticker lease held by another engine",
     "locked_bankroll_insufficient": "locked vault floor leaves no spendable cash",
     "contract_unresolved": "contract reference unresolved",
-    "standard_tier_primary_only": "standard tier — PARTNER only takes bombs",
+    "standard_tier_primary_only": "standard tier — primary wallet only",
     "hourly_whale_disabled": "1H Whale toggle is OFF (15m only)",
     "insufficient_cash": "insufficient unlocked cash",
     "zero_contracts": "sizing produced 0 contracts",
@@ -364,8 +364,8 @@ def human_reason(reason: Any) -> str:
 def short_order_id(order_id: Any, limit: int = 16) -> str:
     """A display-safe Kalshi order id: verbatim when short, ellipsised when long.
 
-    A blind ``str(order_id)[:12]`` chopped ``PARTNER-oid-1`` down to
-    ``PARTNER-oid-`` — a dangling hyphen the operator cannot look up. Short ids
+    A blind ``str(order_id)[:12]`` chopped ``SHIPMATE-oid-1`` down to
+    ``SHIPMATE-oid`` — a truncated id the operator cannot look up. Short ids
     are therefore kept whole and only genuinely long ids (Kalshi's UUIDs) are
     truncated, with an explicit ellipsis so nobody mistakes it for the full id.
     """
@@ -492,7 +492,7 @@ def shipmate_summary_line(shipmates: Any) -> str:
 
     Accepts the ``result["shipmates"]`` block the dual executor produces (a dict
     with ``summary``/``outcomes``) or a pre-rendered string. Returns ``""`` when
-    the Tier-3 pool is empty so the card is byte-identical for Admin/Partner-only
+    the Tier-3 pool is empty so the card is byte-identical for static-wallet-only
     runs — no extra message, no spam.
     """
     if not shipmates:
@@ -526,7 +526,6 @@ def shipmate_summary_line(shipmates: Any) -> str:
 
 def dual_execution_receipt(
     primary: Any,
-    partner: Any = None,
     vault_pct: float = 40.0,
     shipmates: Any = None,
     shipmate: Any = None,
@@ -543,11 +542,11 @@ def dual_execution_receipt(
     a byte-identical card. ``shipmates`` is the DYNAMIC Tier-3 pool and renders as
     one consolidated ``🚢 Shipmates: …`` line (never one message per member).
     ``skubycx`` (single outcome, legacy) and ``tenants`` (``{account_key: outcome}``
-    for every full-tier tenant) are rendered like every other partner lane so the
+    for every full-tier tenant) are rendered like every other member lane so the
     operator sees each tenant's outcome on the same card.
     """
     vault = f" [🔒 {vault_pct:.0f}% Vault Protected]" if vault_pct > 0 else ""
-    lines = [_receipt_line("ADMIN", primary), _receipt_line("PARTNER", partner, vault)]
+    lines = [_receipt_line("ADMIN", primary)]
     if isinstance(shipmate, dict):
         lines.append(_receipt_line("SHIPMATE", shipmate, vault))
     if isinstance(kaidonno, dict):
@@ -668,7 +667,7 @@ def format_exit_receipt(result: Any, signal: Any = None) -> str:
     status = str(result.get("status") or "").strip().lower()
     if status in ("skipped", "error"):
         lines.append(f"⚠️ Exit not executed: {human_reason(result.get('reason') or status)}")
-    for account in ("ADMIN", "PARTNER", "SHIPMATE", "KAIDONNO"):
+    for account in ("ADMIN", "SHIPMATE", "KAIDONNO"):
         leg = result.get(account.lower())
         if leg is None:
             continue
@@ -687,7 +686,6 @@ def format_exit_receipt(result: Any, signal: Any = None) -> str:
 
 def format_group_roster(
     primary: Any,
-    partner: Any = None,
     *,
     shipmate: Any = None,
     kaidonno: Any = None,
@@ -700,7 +698,7 @@ def format_group_roster(
     The group feed gets a single scannable block per Whale Call instead of a wall
     of per-wallet receipt lines::
 
-        ✅ Entered: @Admin ($1.20 @ 75¢), @Partner ($0.80 @ 75¢)
+        ✅ Entered: @Admin ($1.20 @ 75¢), @Shipmate ($0.80 @ 75¢)
         ⏳ Needs Manual Pick (Sent to DM): @User (Ambiguous Strike)
 
     ``ambiguous_user`` is only set when the strike could not be resolved to ONE
@@ -734,7 +732,6 @@ def format_group_roster(
         entered.append(f"{handle} (${wager:.2f} @ {price_cents}¢)")
 
     _add("@Admin", primary)
-    _add("@Partner", partner)
     _add("@Shipmate", shipmate)
     _add("@Kaidonno", kaidonno)
     _add("@Skubycx", skubycx)
@@ -759,7 +756,6 @@ def format_group_roster(
 #: OFF) is deliberately ABSENT: a configured-but-paused wallet is a real failure.
 _NOT_FAILURE_REASONS = frozenset(
     {
-        "partner_not_configured",
         "shipmate_not_configured",
         "kaidonno_not_configured",
         "skubycx_not_configured",
@@ -770,7 +766,6 @@ _NOT_FAILURE_REASONS = frozenset(
 
 def execution_failures(
     primary: Any,
-    partner: Any = None,
     shipmate: Any = None,
     kaidonno: Any = None,
     skubycx: Any = None,
@@ -798,7 +793,6 @@ def execution_failures(
         out.append(f"{account}: {reason}")
 
     _check("ADMIN", primary)
-    _check("PARTNER", partner)
     _check("SHIPMATE", shipmate)
     _check("KAIDONNO", kaidonno)
     _check("SKUBYCX", skubycx)
@@ -816,7 +810,6 @@ def royal_whale_alert(
     fill_price: float,
     order_status: str,
     order_id: str | None = None,
-    partner: Any = None,
     *,
     call_family: str | None = None,
     shipmates: Any = None,
@@ -851,7 +844,7 @@ def royal_whale_alert(
         else "⏸️ NO ORDER SUBMITTED — sizing produced 0 contracts (reason below)"
     )
     # Reconstruct the primary outcome dict so the SAME receipt formatter renders
-    # both wallets identically (ADMIN from the primary args, PARTNER as passed).
+    # every wallet identically (ADMIN from the primary args, members as passed).
     outcome_primary = {
         "status": order_status,
         "contracts": contracts,
@@ -887,7 +880,6 @@ def royal_whale_alert(
         "🏦 Live Execution Receipt:",
         dual_execution_receipt(
             primary=outcome_primary,
-            partner=partner,
             shipmates=shipmates,
             shipmate=shipmate,
             kaidonno=kaidonno,

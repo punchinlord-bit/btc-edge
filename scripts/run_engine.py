@@ -445,7 +445,6 @@ async def _maker_sweeper_loop(kalshi_client, tracker) -> None:
     # account lease id -> wallet-config account key
     account_map = {
         "kalshi-primary": "ADMIN",
-        "kalshi-partner": "PARTNER",
         "kalshi-shipmate": "SHIPMATE",
         "kalshi-kaidonno": "KAIDONNO",
     }
@@ -1262,9 +1261,9 @@ def main() -> int:
         from btc_edge.kings_picks.state import KINGS_PICKS_ACTIVE
 
         # Production wallet database: create + seed ``data/wallet_configs.db`` (WAL)
-        # with BOTH account rows on startup so the locked-bankroll math is always
-        # armed and production is never missing the database. ADMIN seeds at
-        # 0% lock / 100% standard / 50% experimental; PARTNER at 40% / 50% / 25%.
+        # with every static account row on startup so the locked-bankroll math is
+        # always armed and production is never missing the database. ADMIN seeds at
+        # 0% lock / 100% standard / 50% experimental; members at 40% / 50% / 25%.
         from btc_edge.kings_picks.wallet_store import (
             ensure_wallet_configs,
             get_wallet_config_store,
@@ -1291,9 +1290,9 @@ def main() -> int:
         if _kings_config.has_credentials and not KINGS_PICKS_ACTIVE.active:
             KINGS_PICKS_ACTIVE.set_active(True)
             _kings_config.set("active", True)
-        # Dual-wallet routing: the primary wallet always fires; the partner wallet
-        # (@knowthyself777) additionally fires on EXPERIMENTAL / bomb DUNECALLS.
-        # Partner faults are isolated and can never block primary execution.
+        # Multi-wallet routing: the primary wallet always fires; every member that
+        # the unified tenant tree marks eligible mirrors each whale call. Member
+        # faults are isolated and can never block primary execution.
         # The dual executor MUST receive the shared SQLite stores, otherwise the
         # locked-bankroll math and the whale_score_ledger are silently no-ops in
         # production (the historical "alerts posted, zero orders" failure mode).
@@ -1303,15 +1302,8 @@ def main() -> int:
             score_store=_score_store,
             grader_store=_grader_store,
         )
-        if _dual_executor.partner_config.enabled:
-            print(
-                "Partner lane ENABLED (alloc "
-                f"{_dual_executor.partner_config.alloc_pct:.0%} per bomb call)"
-            )
-        else:
-            print("Partner lane disabled (KALSHI_PARTNER_ENABLED not set)")
-        # Tier-3 SHIPMATE lane (@l1lmanss). Fires CONCURRENTLY with the PARTNER
-        # lane, so an enabled third wallet adds zero serial latency to execution.
+        # Static SHIPMATE lane (@l1lmanss). Fires CONCURRENTLY with every other
+        # member lane, so an enabled wallet adds zero serial latency to execution.
         if _dual_executor.shipmate_config.enabled:
             _sm = _dual_executor._get_shipmate_executor()
             if _sm is not None:
@@ -1576,17 +1568,6 @@ def main() -> int:
                         return None
                     bal = await client.get_balance()
                     return (bal.get("balance") or 0) / 100.0 if isinstance(bal, dict) else None
-                if key == "PARTNER":
-                    from btc_edge.kings_picks.partner_executor import (
-                        build_partner_client,
-                        partner_fetch_balance,
-                    )
-
-                    client = build_partner_client()
-                    if client is None:
-                        return None
-                    equity, _cash = await partner_fetch_balance(client)
-                    return float(equity)
                 if key == "SHIPMATE":
                     from btc_edge.kings_picks.shipmate_wallet import (
                         build_shipmate_client,
@@ -1630,11 +1611,7 @@ def main() -> int:
                     )
 
                 client = None
-                if key == "PARTNER":
-                    from btc_edge.kings_picks.partner_executor import build_partner_client
-
-                    client = build_partner_client()
-                elif key == "SHIPMATE":
+                if key == "SHIPMATE":
                     from btc_edge.kings_picks.shipmate_wallet import build_shipmate_client
 
                     client = build_shipmate_client()

@@ -8,12 +8,8 @@ Sections:
   2. ``KalshiClient.submit_guaranteed_order`` — 25s TTL, hard cap, exact reconciliation.
   3. ``KingsExecutor`` — maker-first 25s lifecycle + after-fee EV retry gate.
   4. Brain lane — ledger dedupe, Wilson buckets, OFF/CONVICTION_FILTER/STANDALONE_LANE.
-  5. Whale dual-account routing (primary + partner) with 50% / 25% tier sizing.
   6. ``get_verified_liquid_cash`` — settled cash minus resting collateral.
-  7. Telegram partner-DM routing + main-group outbound firewall.
-  8. End-to-end: Discord whale message -> BOTH wallets -> one Telegram card.
-  9. Passive bridge (port 4555): zero discord.com calls, stale replay blocked,
-     fresh call executes on both wallets and posts the DUNECALLS card.
+  7. Telegram member-DM routing + main-group outbound firewall.
  10. Hourly 1H fixes: Kalshi V2 order-ack normalization + ``client_order_id``
      reconciliation (no "missing order_id"), strict ``-T`` threshold / ATM
      strike selection (never ``-B`` brackets or 0.98 legs), and DOWN/NO edge
@@ -354,120 +350,6 @@ def section_brain() -> None:
     check(not evaluate_signal(sig, "BOGUS").allow, "unknown mode is rejected")
 
 
-class _PartnerStub:
-    """Minimal partner-wallet exchange stub (verified cash + order submit)."""
-
-    def __init__(self, cash: float = 500.0, *, fail: bool = False) -> None:
-        self.cash = cash
-        self.fail = fail
-        self.submitted: list[dict] = []
-
-    async def get_verified_liquid_cash(self) -> float:
-        return self.cash
-
-    async def submit_guaranteed_order(self, **kwargs):
-        if self.fail:
-            raise RuntimeError("partner exchange 502")
-        self.submitted.append(kwargs)
-        count = kwargs["count"]
-        return {"order": {"order_id": "p1", "filled_count": count,
-                          "remaining_count": 0, "avg_price": kwargs["price"]}}
-
-
-def section_dual_routing() -> None:
-    print("\n[5] Whale dual-account routing: BOTH wallets fire on a Discord whale call")
-    from btc_edge.kings_picks.dual_executor import (
-        DualKalshiExecutor,
-        PartnerConfig,
-        _is_whale_signal,
-        call_tier_of,
-    )
-    from btc_edge.kings_picks.partner_executor import PartnerExecutor
-    from btc_edge.kings_picks.partner_state import PartnerStateStore
-    from btc_edge.kings_picks.signal_parser import KingsSignal
-
-    # A plain (STANDARD) whale call must reach BOTH wallets. Previously the
-    # partner lane only fired for EXPERIMENTAL calls, so a standard whale post
-    # executed on one account and silently skipped the other.
-    sig = KingsSignal(ticker="KXBTC15M-T", side="yes", max_entry_price=0.55,
-                      raw_text="BTC 15m YES above 75,500")
-    check(call_tier_of(sig) == "STANDARD", "plain whale call resolves to STANDARD")
-    check(_is_whale_signal(sig), "STANDARD call is eligible for the partner lane")
-
-    bomb = KingsSignal(ticker="KXBTC15M-T", side="yes", max_entry_price=0.55,
-                       raw_text="Dropped Bomb degen lotto BTC")
-    check(call_tier_of(bomb) == "EXPERIMENTAL", "bomb call resolves to EXPERIMENTAL")
-    check(_is_whale_signal(bomb), "bomb call is eligible for the partner lane")
-
-    tmp = Path(tempfile.mkdtemp())
-    store = PartnerStateStore(path=tmp / "partner_state.json")
-    store.update(enabled=True, normal_alloc_pct=0.50,
-                 experimental_alloc_pct=0.25, max_bet_usd=250.0)
-
-    def _build_dual(partner_stub: _PartnerStub):
-        primary = _ExecStub(ask=0.50, bid=0.49, cash_cents=50_000)
-        dual = DualKalshiExecutor(
-            primary_client=primary,
-            partner_config=PartnerConfig(enabled=True),
-        )
-        partner_exec = PartnerExecutor(client=partner_stub)
-        partner_exec._state_store = store
-        dual._partner_executor = partner_exec
-        return dual, primary
-
-    partner_stub = _PartnerStub(cash=500.0)
-    dual, primary_stub = _build_dual(partner_stub)
-    combo = asyncio.run(dual.execute_whale_signal(sig))
-
-    primary_out = combo.get("primary") or {}
-    partner_out = combo.get("partner") or {}
-    check(primary_out.get("status") == "executed",
-          "primary wallet executed the whale call")
-    check(partner_out.get("status") == "filled",
-          "partner wallet executed the SAME whale call")
-    check(len(primary_stub.submitted) == 1, "primary transmitted exactly one order")
-    check(len(partner_stub.submitted) == 1, "partner transmitted exactly one order")
-
-    p = primary_stub.submitted[0]
-    q = partner_stub.submitted[0]
-    check(p["ticker"] == q["ticker"] == "KXBTC15M-T",
-          "both wallets hit the same contract")
-    check(float(p["price"]) == float(q["price"]) == 0.50,
-          "both wallets used the same reference price")
-    check(p["side"] == q["side"] == "yes", "both wallets used the same side")
-    check(int(q["count"]) == 500,
-          "partner sized at the 50% STANDARD tier ($250 cap / $0.50)")
-    check(q["maker_first"] is False and q["hard_max_price_cents"] == 50,
-          "partner order capped at the planned price")
-
-
-    # EXPERIMENTAL tier uses the 25% allocation.
-    exp_stub = _PartnerStub(cash=500.0)
-    dual_exp, _ = _build_dual(exp_stub)
-    asyncio.run(dual_exp.execute_whale_signal(bomb))
-    check(len(exp_stub.submitted) == 1, "partner fired on the bomb call")
-    check(int(exp_stub.submitted[0]["count"]) == 250,
-          "partner sized at the 25% EXPERIMENTAL tier ($125 / $0.50)")
-
-    # Fault isolation: a partner exchange failure must not block the primary.
-    broken_stub = _PartnerStub(cash=500.0, fail=True)
-    dual_broken, _ = _build_dual(broken_stub)
-    combo_broken = asyncio.run(dual_broken.execute_whale_signal(sig))
-    check((combo_broken.get("primary") or {}).get("status") == "executed",
-          "primary still executes when the partner exchange fails")
-    check((combo_broken.get("partner") or {}).get("status") == "unfilled",
-          "partner failure is reported (fault-isolated)")
-
-    # A disabled partner lane is reported explicitly, never silent.
-    disabled = DualKalshiExecutor(
-        primary_client=_ExecStub(ask=0.50, bid=0.49, cash_cents=50_000),
-        partner_config=PartnerConfig(enabled=False),
-    )
-    combo_off = asyncio.run(disabled.execute_whale_signal(sig))
-    check((combo_off.get("partner") or {}).get("status") == "disabled",
-          "disabled partner lane is reported explicitly")
-
-
 class _CashStub:
     """Balance/order stub for ``get_verified_liquid_cash``."""
 
@@ -529,7 +411,7 @@ def section_verified_cash() -> None:
 
 
 def section_telegram_guard() -> None:
-    print("\n[7] Telegram zero-leakage routing (partner DM + main-group firewall)")
+    print("\n[7] Telegram zero-leakage routing (member DM + main-group firewall)")
     from btc_edge.telegram_routing import (
         DEFAULT_ADMIN_USER_ID,
         DEFAULT_GROUP_CHAT_ID,
@@ -601,441 +483,6 @@ class _StoreStub:
 
     def set(self, key, value):
         return None
-
-
-def section_end_to_end() -> None:
-    print("\n[8] End-to-end: Discord whale message -> BOTH wallets -> Telegram group")
-    import httpx
-
-    from btc_edge.execution.alerts import TelegramAlerter
-    from btc_edge.kings_picks.discord_listener import DiscordKingsListener
-    from btc_edge.kings_picks.dual_executor import DualKalshiExecutor, PartnerConfig
-    from btc_edge.kings_picks.partner_executor import PartnerExecutor
-    from btc_edge.kings_picks.partner_state import PartnerStateStore
-    from btc_edge.kings_picks.state import KingsPicksConfig
-    from btc_edge.telegram_routing import DEFAULT_GROUP_CHAT_ID
-
-    tmp = Path(tempfile.mkdtemp())
-    store = PartnerStateStore(path=tmp / "partner_state.json")
-    store.update(enabled=True, normal_alloc_pct=0.50,
-                 experimental_alloc_pct=0.25, max_bet_usd=250.0)
-
-    primary_stub = _ExecStub(ask=0.50, bid=0.49, cash_cents=50_000)
-    partner_stub = _PartnerStub(cash=500.0)
-
-    dual = DualKalshiExecutor(primary_client=primary_stub,
-                              partner_config=PartnerConfig(enabled=True))
-    partner_exec = PartnerExecutor(client=partner_stub)
-    partner_exec._state_store = store
-    dual._partner_executor = partner_exec
-
-    real_async_client = httpx.AsyncClient
-    _FakeTelegramClient.calls = []
-    httpx.AsyncClient = _FakeTelegramClient
-    try:
-        alerter = TelegramAlerter(bot_token="offline-token",
-                                  chat_id=DEFAULT_GROUP_CHAT_ID,
-                                  store=_StoreStub())
-        config = KingsPicksConfig(path=tmp / "kings_picks_config.json")
-        config.data["sound_enabled"] = False
-        listener = DiscordKingsListener(
-            config,
-            executor=dual,
-            logger=_QuietLog(),
-            grader=_QuietGrader(),
-            send_telegram=alerter.send,
-            kalshi_client=None,
-            get_spot=lambda: None,
-            active_flag=_ActiveFlag(),
-        )
-        whale_msg = {
-            "id": "1",
-            "content": "# UP\nMarket `KXBTC15M-T`\nEntry **50c**\nBTC above 75,500",
-        }
-        asyncio.run(listener.handle_message(whale_msg))
-    finally:
-        httpx.AsyncClient = real_async_client
-
-    check(len(primary_stub.submitted) == 1,
-          "Discord whale message placed a PRIMARY order")
-    check(len(partner_stub.submitted) == 1,
-          "Discord whale message placed a PARTNER order")
-    p = primary_stub.submitted[0]
-    q = partner_stub.submitted[0]
-    check(p["ticker"] == q["ticker"] == "KXBTC15M-T",
-          "both wallets executed the whale's exact contract")
-
-    calls = _FakeTelegramClient.calls
-    check(len(calls) == 1, "exactly one Telegram message was emitted")
-    if calls:
-        sent = calls[0]["json"] or {}
-        check(str(sent.get("chat_id")) == str(DEFAULT_GROUP_CHAT_ID),
-              "DUNECALLS whale alert reached the MAIN GROUP (not the admin DM)")
-        body = str(sent.get("text") or "")
-        check("DUNECALLS" in body, "alert carries the DUNECALLS brand")
-        check("KXBTC15M-T" in body, "alert names the executed contract")
-        check(sent.get("reply_markup") is not None,
-              "alert carries the Kalshi match-rate button")
-
-
-def _pick_bridge_port() -> int:
-    """Prefer the real 4555 bridge port; fall back to a free port if it is taken."""
-    import socket as _socket
-
-    for candidate in (4555, 0):
-        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
-        try:
-            sock.bind(("127.0.0.1", candidate))
-            return int(sock.getsockname()[1])
-        except OSError:
-            continue
-        finally:
-            sock.close()
-    return 4555
-
-
-class _DiscordTripwire:
-    """Fail-hard tripwire proving Python never touches discord.com.
-
-    Wraps DNS resolution, ``aiohttp.ClientSession._request`` and
-    ``websockets.connect``; any attempt to reach Discord raises immediately and is
-    recorded, so "zero outbound Discord calls" is asserted, not assumed.
-    """
-
-    targets: list[str] = []
-
-    def __enter__(self):
-        _DiscordTripwire.targets = []
-        self._orig_gai = socket.getaddrinfo
-        self._orig_request = aiohttp.ClientSession._request
-        self._orig_ws = None
-        outer = self
-
-        def _gai(host, *args, **kwargs):
-            _DiscordTripwire.targets.append(f"dns:{host}")
-            if "discord" in str(host).lower():
-                raise AssertionError(f"DNS lookup attempted for Discord host: {host}")
-            return outer._orig_gai(host, *args, **kwargs)
-
-        async def _request(session, method, url, *args, **kwargs):
-            _DiscordTripwire.targets.append(f"http:{url}")
-            if "discord" in str(url).lower():
-                raise AssertionError(f"discord.com HTTP request attempted: {url}")
-            return await outer._orig_request(session, method, url, *args, **kwargs)
-
-        socket.getaddrinfo = _gai
-        aiohttp.ClientSession._request = _request
-        try:
-            import websockets
-
-            outer._orig_ws = websockets.connect
-
-            async def _ws_connect(*args, **kwargs):
-                _DiscordTripwire.targets.append(f"ws:{args}")
-                raise AssertionError(f"Discord gateway WebSocket attempted: {args}")
-
-            websockets.connect = _ws_connect
-        except Exception:  # noqa: BLE001 - websockets is optional
-            pass
-        return self
-
-    def __exit__(self, *exc):
-        socket.getaddrinfo = self._orig_gai
-        aiohttp.ClientSession._request = self._orig_request
-        if self._orig_ws is not None:
-            try:
-                import websockets
-
-                websockets.connect = self._orig_ws
-            except Exception:  # noqa: BLE001
-                pass
-        return False
-
-
-def _userscript_code_lines(text: str) -> str:
-    """Return only executable userscript lines (comments + metadata stripped)."""
-    keep = []
-    in_block = False
-    for raw in text.splitlines():
-        line = raw.strip()
-        if in_block:
-            if "*/" in line:
-                in_block = False
-            continue
-        if line.startswith("/*"):
-            if "*/" not in line:
-                in_block = True
-            continue
-        if line.startswith("//") or line.startswith("*") or not line:
-            continue
-        keep.append(raw)
-    return "\n".join(keep)
-
-
-
-def section_bridge_passive() -> None:
-    print("\n[9] Passive bridge: ZERO discord.com calls, stale replay blocked, fresh calls execute")
-    import json
-    import time
-    import urllib.error
-    import urllib.request
-
-    from btc_edge.execution.alerts import TelegramAlerter
-    from btc_edge.kings_picks.discord_listener import (
-        BRIDGE_STATUS,
-        DiscordKingsListener,
-        make_snowflake,
-    )
-    from btc_edge.kings_picks.dual_executor import DualKalshiExecutor, PartnerConfig
-    from btc_edge.kings_picks.partner_executor import PartnerExecutor
-    from btc_edge.kings_picks.partner_state import PartnerStateStore
-    from btc_edge.kings_picks.state import KingsPicksConfig
-    from btc_edge.telegram_routing import DEFAULT_GROUP_CHAT_ID
-
-    root = Path(__file__).resolve().parents[1]
-
-    # --- 1. Shipped config must be BRIDGE-ONLY (zero direct Discord API) ------
-    raw = json.loads((root / "data" / "kings_picks_config.json").read_text(encoding="utf-8"))
-    check(raw.get("use_direct_discord_token") is False,
-          "kings_picks_config.json has use_direct_discord_token=false (no direct API)")
-    check(str(raw.get("channel_id")) == "1561735559616012338",
-          "shipped channel_id is the whale channel 1561735559616012338")
-    check(str(raw.get("guild_id")) == "1561726909103079455",
-          "shipped guild_id is 1561726909103079455")
-    check(float(raw.get("bridge_max_age_seconds") or 0) >= 90.0,
-          "shipped bridge_max_age_seconds is >= 90s (stale-replay gate)")
-
-    # --- 2. Userscript must never call discord.com ---------------------------
-    js = _userscript_code_lines((root / "firefox_discord_bridge.user.js").read_text(encoding="utf-8"))
-    check("GM_xmlhttpRequest" in js, "userscript uses GM_xmlhttpRequest (no page fetch)")
-    check("127.0.0.1:4555" in js, "userscript forwards ONLY to the local bridge 127.0.0.1:4555")
-    check("/discord-signal" in js and "/health" in js,
-          "userscript posts to /discord-signal and heartbeats /health")
-    check("discord.com" not in js and "discord.gg" not in js,
-          "userscript executable code never references discord.com / gateway")
-    check("fetch(" not in js and "XMLHttpRequest(" not in js,
-          "userscript executable code has no fetch()/XMLHttpRequest to Discord")
-
-    # --- 3. Live passive round-trip on 127.0.0.1:<port> -----------------------
-    port = _pick_bridge_port()
-    print(f"  .. passive bridge bound to 127.0.0.1:{port}"
-          + ("" if port == 4555 else " (4555 held by the live engine -> ephemeral)"))
-    tmp = Path(tempfile.mkdtemp())
-    store = PartnerStateStore(path=tmp / "partner_state.json")
-    store.update(enabled=True, normal_alloc_pct=0.50,
-                 experimental_alloc_pct=0.25, max_bet_usd=250.0)
-
-    primary_stub = _ExecStub(ask=0.50, bid=0.49, cash_cents=50_000)
-    partner_stub = _PartnerStub(cash=500.0)
-    dual = DualKalshiExecutor(primary_client=primary_stub,
-                              partner_config=PartnerConfig(enabled=True))
-    partner_exec = PartnerExecutor(client=partner_stub)
-    partner_exec._state_store = store
-    dual._partner_executor = partner_exec
-
-    cfg = KingsPicksConfig(path=tmp / "kings_picks_config.json")
-    cfg.data.update({
-        "use_direct_discord_token": False,
-        "channel_id": 1561735559616012338,
-        "guild_id": 1561726909103079455,
-        "allowed_channel_ids": [1561735559616012338, 1561735555895656494],
-        "bridge_max_age_seconds": 90.0,
-        "discord_token": "offline-token-never-used",
-        "sound_enabled": False,
-    })
-    # Start 120s in the past so max_age_seconds (90s) governs the stale gate.
-    listener = DiscordKingsListener(
-        cfg,
-        executor=dual,
-        logger=_QuietLog(),
-        grader=_QuietGrader(),
-        send_telegram=None,
-        kalshi_client=None,
-        get_spot=lambda: None,
-        active_flag=_ActiveFlag(),
-        port=port,
-        listener_start_epoch=time.time() - 120.0,
-        last_seen_path=tmp / "last_seen.json",
-    )
-    check(listener.bridge_mode is True, "listener reports bridge_mode=True")
-    check(listener.direct_polling_enabled is False, "direct Discord polling is DISABLED")
-
-    rep = listener.status_report()
-    check(rep.get("status") == BRIDGE_STATUS,
-          "status_report() reports BRIDGE_LISTENING (PORT 4555 - SAFE PASSIVE MODE)")
-    check("BRIDGE_LISTENING" in str(rep.get("status")) and "SAFE PASSIVE MODE" in str(rep.get("status")),
-          "status string names safe passive bridge mode")
-    check(rep.get("auth_ok") is True, "bridge mode reports auth_ok=True (no false AUTH_FAILED)")
-    check(rep.get("auth_error") == "", "bridge mode reports no auth_error")
-    check("bridge-only" in str(rep.get("ingestion")), "ingestion is reported as bridge-only")
-
-
-
-    # --- 4. Live round-trip through the passive bridge (real localhost HTTP) --
-    import httpx
-
-    _FakeTelegramClient.calls = []
-    real_async_client = httpx.AsyncClient
-    httpx.AsyncClient = _FakeTelegramClient
-
-    alerter = TelegramAlerter(bot_token="offline-token",
-                              chat_id=DEFAULT_GROUP_CHAT_ID,
-                              store=_StoreStub())
-    listener.send_telegram = alerter.send
-
-    def _post(url: str, payload: dict) -> tuple[int, str]:
-        body = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            url, data=body, headers={"Content-Type": "application/json"}, method="POST"
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                return resp.status, resp.read().decode("utf-8", "replace")
-        except urllib.error.HTTPError as exc:
-            return exc.code, exc.read().decode("utf-8", "replace")
-
-    def _get(url: str) -> tuple[int, str]:
-        try:
-            with urllib.request.urlopen(url, timeout=15) as resp:
-                return resp.status, resp.read().decode("utf-8", "replace")
-        except urllib.error.HTTPError as exc:
-            return exc.code, exc.read().decode("utf-8", "replace")
-
-    base = f"http://127.0.0.1:{port}"
-    whale_text = "# UP\nMarket `KXBTC15M-T`\nEntry **50c**\nBTC above 75,500"
-
-    def _payload(mid: str, channel: str = "1561735559616012338") -> dict:
-        return {
-            "message_id": mid,
-            "guild_id": "1561726909103079455",
-            "channel_id": channel,
-            "author": "whale_king",
-            "content": whale_text,
-            "embeds": [],
-        }
-
-    stale_payload = _payload(make_snowflake(int((time.time() - 600) * 1000)))
-    fresh_payload = _payload(make_snowflake(int(time.time() * 1000)))
-    wrong_payload = _payload(make_snowflake(int(time.time() * 1000)), channel="999999999")
-
-    async def _run_bridge() -> dict:
-        await listener._start_http_server()
-        snap: dict = {}
-        try:
-            snap["stale"] = await asyncio.to_thread(_post, f"{base}/discord-signal", stale_payload)
-            await listener.drain_bridge()
-            snap["primary_after_stale"] = len(primary_stub.submitted)
-            snap["partner_after_stale"] = len(partner_stub.submitted)
-            snap["telegram_after_stale"] = len(_FakeTelegramClient.calls)
-
-            snap["fresh"] = await asyncio.to_thread(_post, f"{base}/discord-signal", fresh_payload)
-            await listener.drain_bridge()
-            snap["primary_after_fresh"] = len(primary_stub.submitted)
-            snap["partner_after_fresh"] = len(partner_stub.submitted)
-            snap["telegram_after_fresh"] = len(_FakeTelegramClient.calls)
-
-            snap["dup"] = await asyncio.to_thread(_post, f"{base}/discord-signal", fresh_payload)
-            await listener.drain_bridge()
-            snap["primary_after_dup"] = len(primary_stub.submitted)
-            snap["partner_after_dup"] = len(partner_stub.submitted)
-            snap["telegram_after_dup"] = len(_FakeTelegramClient.calls)
-
-            snap["wrong"] = await asyncio.to_thread(_post, f"{base}/ingest", wrong_payload)
-            await listener.drain_bridge()
-
-            snap["health"] = await asyncio.to_thread(_get, f"{base}/health")
-            snap["heartbeat"] = await asyncio.to_thread(
-                _post, f"{base}/heartbeat", {"ts": time.time()}
-            )
-            snap["stale_rejected"] = listener._stale_rejected
-            snap["fresh_processed"] = listener._fresh_processed
-            snap["last_seen"] = listener._last_message_id
-        finally:
-            await listener._stop_http_server()
-        return snap
-
-    try:
-        with _DiscordTripwire():
-            snap = asyncio.run(_run_bridge())
-        tripwire_targets = list(_DiscordTripwire.targets)
-    finally:
-        httpx.AsyncClient = real_async_client
-
-    def _status_of(key: str) -> str:
-        raw_pair = snap.get(key) or (0, "")
-        try:
-            return str(json.loads(raw_pair[1]).get("status", ""))
-        except Exception:  # noqa: BLE001
-            return ""
-
-
-
-    # 4a. ZERO outbound Discord calls.
-    discord_hits = [t for t in tripwire_targets if "discord" in str(t).lower()]
-    check(not discord_hits, "ZERO outbound requests to discord.com (tripwire clean)")
-    check(listener.bridge_mode and not listener.direct_polling_enabled,
-          "no direct Discord REST/gateway loop was ever started")
-
-    # 4b. Stale replay on tab load is ignored.
-    check(snap.get("stale", (0, ""))[0] == 200 and _status_of("stale") == "stale",
-          "stale (>90s old) bridge message is REJECTED as stale")
-    check(snap.get("primary_after_stale") == 0, "stale message placed NO primary order")
-    check(snap.get("partner_after_stale") == 0, "stale message placed NO partner order")
-    check(snap.get("telegram_after_stale") == 0, "stale message sent NO Telegram alert")
-
-    # 4c. A brand-new message executes on BOTH wallets and posts one card.
-    check(snap.get("fresh", (0, ""))[0] == 200 and _status_of("fresh") == "ok",
-          "fresh bridge message is ACCEPTED (status ok)")
-    check(snap.get("primary_after_fresh") == 1, "fresh message placed a PRIMARY order")
-    check(snap.get("partner_after_fresh") == 1, "fresh message placed a PARTNER order")
-    if primary_stub.submitted and partner_stub.submitted:
-        p = primary_stub.submitted[0]
-        q = partner_stub.submitted[0]
-        check(p["ticker"] == q["ticker"] == "KXBTC15M-T",
-              "both wallets executed the whale's exact contract")
-        check(float(p["price"]) == float(q["price"]) == 0.50,
-              "both wallets used the same reference price")
-        check(int(q["count"]) == 500, "partner sized at the 50% STANDARD tier")
-    else:
-        check(False, "both wallets executed the whale's exact contract")
-        check(False, "both wallets used the same reference price")
-        check(False, "partner sized at the 50% STANDARD tier")
-
-    check(snap.get("telegram_after_fresh") == 1,
-          "exactly ONE Telegram message emitted for the fresh call")
-    tg = _FakeTelegramClient.calls[0]["json"] if _FakeTelegramClient.calls else {}
-    check(str(tg.get("chat_id")) == str(DEFAULT_GROUP_CHAT_ID),
-          "DUNECALLS card reached the MAIN GROUP (-1004487238478), not the admin DM")
-    tg_body = str(tg.get("text") or "")
-    check("DUNECALLS" in tg_body, "card carries the DUNECALLS brand")
-    check("KXBTC15M-T" in tg_body, "card names the executed contract")
-    check(tg.get("reply_markup") is not None, "card carries the Kalshi one-tap button")
-
-    # 4d. Re-delivery (tab refresh replay) is deduped.
-    check(_status_of("dup") == "duplicate", "re-delivered message is DEDUPED as duplicate")
-    check(snap.get("primary_after_dup") == 1 and snap.get("partner_after_dup") == 1,
-          "duplicate message placed NO additional orders")
-    check(snap.get("telegram_after_dup") == 1,
-          "duplicate message sent NO additional Telegram alert")
-
-    # 4e. Channel allow-list + heartbeat telemetry.
-    check(_status_of("wrong") == "ignore", "message from a non-allowed channel is IGNORED")
-    health = snap.get("health") or (0, "")
-    try:
-        health_body = json.loads(health[1])
-    except Exception:  # noqa: BLE001
-        health_body = {}
-    check(health[0] == 200 and health_body.get("status") == "ok", "GET /health responds ok")
-    check(health_body.get("bridge_mode") is True, "/health confirms bridge-only mode")
-    check(health_body.get("bridge_connected") is True, "/health confirms Firefox tab connected")
-    check(int(health_body.get("stale_rejected", 0)) >= 1, "/health counts stale rejections")
-    check(int(health_body.get("fresh_processed", 0)) == 1, "/health counts exactly one fresh call")
-    check((snap.get("heartbeat") or (0, ""))[0] == 200, "POST /heartbeat acknowledges the tab")
-    check(snap.get("last_seen") == fresh_payload["message_id"],
-          "last-seen watermark advanced to the fresh message id")
-    check((tmp / "last_seen.json").exists(),
-          "last-seen watermark persisted to disk (survives restarts)")
-
 
 
 # ---------------------------------------------------------------------------
@@ -1310,7 +757,7 @@ def section_dual_horizon_critic_leases() -> None:
     from datetime import datetime, timezone
 
     from btc_edge.execution.exposure_lock import (
-        PARTNER_ACCOUNT_ID,
+        SHIPMATE_ACCOUNT_ID,
         PRIMARY_ACCOUNT_ID,
         StateCoordinator,
     )
@@ -1389,7 +836,7 @@ def section_dual_horizon_critic_leases() -> None:
     gate.record_loss("BTC")
     check(gate.is_cooling_down("BTC"), "2 consecutive losses arm the 60m cooldown")
 
-    # ---- 11c. Zero-leakage ticker leases (primary vs partner accounts) -------
+    # ---- 11c. Zero-leakage ticker leases (primary vs member accounts) --------
     import tempfile
     from pathlib import Path as _Path
 
@@ -1402,8 +849,8 @@ def section_dual_horizon_critic_leases() -> None:
             coordinator.try_acquire_ticker_lock(PRIMARY_ACCOUNT_ID, "KXBTC-TEST") is None,
             "second primary submitter is blocked while the lease is held",
         )
-        partner_owner = coordinator.try_acquire_ticker_lock(PARTNER_ACCOUNT_ID, "KXBTC-TEST")
-        check(partner_owner is not None, "partner account holds its OWN independent lease")
+        member_owner = coordinator.try_acquire_ticker_lock(SHIPMATE_ACCOUNT_ID, "KXBTC-TEST")
+        check(member_owner is not None, "member account holds its OWN independent lease")
         check(
             not coordinator.release_ticker_lock(PRIMARY_ACCOUNT_ID, "KXBTC-TEST", "wrong"),
             "a foreign owner cannot release the lease",
@@ -1416,7 +863,7 @@ def section_dual_horizon_critic_leases() -> None:
             coordinator.try_acquire_ticker_lock(PRIMARY_ACCOUNT_ID, "KXBTC-TEST") is not None,
             "released lease is immediately reusable (no leak)",
         )
-        coordinator.release_ticker_lock(PARTNER_ACCOUNT_ID, "KXBTC-TEST", partner_owner)
+        coordinator.release_ticker_lock(SHIPMATE_ACCOUNT_ID, "KXBTC-TEST", member_owner)
 
     # ---- 11d. Telegram guard coverage on every outbound path ----------------
     from btc_edge.execution.alerts import TelegramAlerter
@@ -1464,7 +911,7 @@ def section_wallet_rbac_scoring() -> None:
     from btc_edge.kings_picks import rbac, wallet_panel
     from btc_edge.kings_picks.wallet_store import (
         ADMIN_ACCOUNT_KEY,
-        PARTNER_ACCOUNT_KEY,
+        SHIPMATE_ACCOUNT_KEY,
         WhaleScoreLedgerStore,
         WalletConfigStore,
         call_id_side,
@@ -1484,7 +931,7 @@ def section_wallet_rbac_scoring() -> None:
     try:
         # ---- 12a. SQLite WAL schema + default personalization ---------------
         cfg_admin = store.get_or_create(ADMIN_ACCOUNT_KEY)
-        cfg_partner = store.get_or_create(PARTNER_ACCOUNT_KEY)
+        cfg_member = store.get_or_create(SHIPMATE_ACCOUNT_KEY)
         check(abs(cfg_admin.base_unit_pct - 0.10) < 1e-9, "admin default base unit 10%")
         check(abs(cfg_admin.standard_alloc_pct - 0.50) < 1e-9, "admin default std alloc 50%")
         check(
@@ -1492,7 +939,7 @@ def section_wallet_rbac_scoring() -> None:
             "admin default exp alloc 25%",
         )
         check(cfg_admin.locked_reserve_pct == 0.0, "admin default locked reserve 0%")
-        check(cfg_partner.account_key == PARTNER_ACCOUNT_KEY, "partner row auto-created")
+        check(cfg_member.account_key == SHIPMATE_ACCOUNT_KEY, "member row auto-created")
         journal = store._conn.execute("PRAGMA journal_mode").fetchone()[0]
         check(str(journal).lower() == "wal", "wallet DB runs in WAL mode")
         check(
@@ -1546,7 +993,7 @@ def section_wallet_rbac_scoring() -> None:
         )
         ledger.record_open(
             call_id=no_cid,
-            account_key=PARTNER_ACCOUNT_KEY,
+            account_key=SHIPMATE_ACCOUNT_KEY,
             ticker="KXBTCD-26NOV0723-T75500",
             tier="BOMB",
             contracts=4,
@@ -1562,19 +1009,19 @@ def section_wallet_rbac_scoring() -> None:
             "ADMIN YES won +$4.50",
         )
         check(
-            (not by_acct[PARTNER_ACCOUNT_KEY]["won"])
-            and by_acct[PARTNER_ACCOUNT_KEY]["pnl_cents"] == -180,
-            "PARTNER NO lost -$1.80",
+            (not by_acct[SHIPMATE_ACCOUNT_KEY]["won"])
+            and by_acct[SHIPMATE_ACCOUNT_KEY]["pnl_cents"] == -180,
+            "SHIPMATE NO lost -$1.80",
         )
         sc_admin = ledger.scorecard(ADMIN_ACCOUNT_KEY)
-        sc_partner = ledger.scorecard(PARTNER_ACCOUNT_KEY)
+        sc_member = ledger.scorecard(SHIPMATE_ACCOUNT_KEY)
         check(
             sc_admin.won_calls == 1 and sc_admin.lost_calls == 0,
             "admin scorecard 1W/0L",
         )
         check(
-            sc_partner.won_calls == 0 and sc_partner.lost_calls == 1,
-            "partner scorecard 0W/1L",
+            sc_member.won_calls == 0 and sc_member.lost_calls == 1,
+            "member scorecard 0W/1L",
         )
         check(
             "WHALE SCORECARD" in dual_scorecard_text(_db),
@@ -1586,45 +1033,45 @@ def section_wallet_rbac_scoring() -> None:
         admin_uid = rbac.ADMIN_USER_ID
         group_chat = rbac.WHALE_GROUP_CHAT_ID
         id_admin = rbac.classify_identity(admin_uid, "admin", admin_uid)
-        id_partner = rbac.classify_identity(111, "knowthyself777", 111)
+        id_member = rbac.classify_identity(111, "l1lmanss", 111)
         id_stranger = rbac.classify_identity(999, "rando", 999)
-        id_imp = rbac.classify_identity(222, "notknowthyself", 222)
+        id_imp = rbac.classify_identity(222, "notl1lmanss", 222)
         check(id_admin.is_admin, "admin identity classified")
-        check(id_partner.is_partner, "partner identity classified")
+        check(id_member.is_shipmate, "member identity classified")
         check(id_stranger.is_stranger, "stranger identity classified")
-        check(id_imp.is_stranger, "username lookalike is not partner")
+        check(id_imp.is_stranger, "username lookalike is not a member")
         check(rbac.can_manage_standard_system(id_admin), "admin may manage Standard System")
         check(
-            not rbac.can_manage_standard_system(id_partner),
-            "partner blocked from Standard System",
+            not rbac.can_manage_standard_system(id_member),
+            "member blocked from Standard System",
         )
         check(
             not rbac.can_manage_standard_system(id_stranger),
             "stranger blocked from Standard System",
         )
-        check(rbac.can_use_whale(id_partner), "partner may use whale features")
+        check(rbac.can_use_whale(id_member), "member may use whale features")
         check(not rbac.can_use_whale(id_stranger), "stranger cannot use whale features")
         check(rbac.command_scope("/kings_off") == "standard", "/kings_off is a standard command")
         check(rbac.command_scope("/wallet") == "whale", "/wallet is a whale command")
         check(rbac.command_scope("/scorecard") == "whale", "/scorecard is a whale command")
-        check(rbac.allows_command(id_partner, "/wallet"), "partner allowed /wallet")
-        check(not rbac.allows_command(id_partner, "/kings_off"), "partner denied /kings_off")
+        check(rbac.allows_command(id_member, "/wallet"), "member allowed /wallet")
+        check(not rbac.allows_command(id_member, "/kings_off"), "member denied /kings_off")
         check(rbac.is_whale_group(group_chat), "whale group id recognised")
         check(not rbac.is_whale_group(admin_uid), "admin DM is not the whale group")
 
         # ---- 12e. Wallet personalization scope ------------------------------
         check(rbac.can_personalize_wallet(id_admin, "ADMIN"), "admin edits ADMIN wallet")
-        check(rbac.can_personalize_wallet(id_admin, "PARTNER"), "admin edits PARTNER wallet")
+        check(rbac.can_personalize_wallet(id_admin, "SHIPMATE"), "admin edits SHIPMATE wallet")
         check(
-            rbac.can_personalize_wallet(id_partner, "PARTNER"),
-            "partner edits PARTNER wallet",
+            rbac.can_personalize_wallet(id_member, "SHIPMATE"),
+            "member edits own wallet",
         )
         check(
-            not rbac.can_personalize_wallet(id_partner, "ADMIN"),
-            "partner blocked from ADMIN wallet",
+            not rbac.can_personalize_wallet(id_member, "ADMIN"),
+            "member blocked from ADMIN wallet",
         )
         check(
-            not rbac.can_personalize_wallet(id_stranger, "PARTNER"),
+            not rbac.can_personalize_wallet(id_stranger, "SHIPMATE"),
             "stranger blocked from wallets",
         )
 
@@ -1645,16 +1092,16 @@ def section_wallet_rbac_scoring() -> None:
             "admin set_wallet_field returns a scoped receipt",
         )
         denied = wallet_panel.set_wallet_field(
-            id_partner, ADMIN_ACCOUNT_KEY, "base_unit_pct", "20"
+            id_member, ADMIN_ACCOUNT_KEY, "base_unit_pct", "20"
         )
         check(
             "denied" in denied.lower() or "cannot" in denied.lower(),
-            "partner edit of ADMIN denied",
+            "member edit of ADMIN denied",
         )
-        allowed_p = wallet_panel.set_wallet_field(
-            id_partner, PARTNER_ACCOUNT_KEY, "base_unit_pct", "15"
+        allowed_m = wallet_panel.set_wallet_field(
+            id_member, SHIPMATE_ACCOUNT_KEY, "base_unit_pct", "15"
         )
-        check("Whale personalization" in allowed_p, "partner edit of PARTNER allowed")
+        check("Whale personalization" in allowed_m, "member edit of own wallet allowed")
 
         # ---- 12g. Whale-group scope lock -----------------------------------
         check(
@@ -1702,11 +1149,8 @@ def main() -> int:
         ("section_submitter", section_submitter),
         ("section_executor", section_executor),
         ("section_brain", section_brain),
-        ("section_dual_routing", section_dual_routing),
         ("section_verified_cash", section_verified_cash),
         ("section_telegram_guard", section_telegram_guard),
-        ("section_end_to_end", section_end_to_end),
-        ("section_bridge_passive", section_bridge_passive),
         ("section_hourly_fixes", section_hourly_fixes),
         ("section_dual_horizon_critic_leases", section_dual_horizon_critic_leases),
         ("section_wallet_rbac_scoring", section_wallet_rbac_scoring),

@@ -477,9 +477,9 @@ def test_shipmate_summary_in_receipt():
 
     assert shipmate_summary_line(None) == ""
     assert shipmate_summary_line({}) == ""
-    # No Shipmates -> the receipt is byte-identical to the Admin/Partner card.
+    # No Shipmates -> the receipt is byte-identical to the plain Admin card.
     primary = {"status": "filled", "contracts": 12, "side": "yes", "price": 0.54}
-    assert "Shipmates" not in dual_execution_receipt(primary, None, 40.0, None)
+    assert "Shipmates" not in dual_execution_receipt(primary, 40.0, None)
 
     block = {
         "outcomes": [
@@ -499,7 +499,7 @@ def test_shipmate_summary_in_receipt():
     assert "@Mike (SKIPPED: Low Bal)" in line
     assert "@Ghost (ERROR: TimeoutError" in line
     # And it is appended to the real receipt, not sent as its own message.
-    receipt = dual_execution_receipt(primary, None, 40.0, block)
+    receipt = dual_execution_receipt(primary, 40.0, block)
     assert receipt.count("🚢 Shipmates:") == 1
 
 

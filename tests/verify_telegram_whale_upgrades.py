@@ -7,7 +7,7 @@ Five acceptance gates are asserted end-to-end against the REAL production code
    Standard buys exactly 60 contracts at 50c ($30 stake) and the $400 reserve is
    never touched, even when cash is drawn down to $410 (the stake clamps to $10
    / 20 contracts).
-2. **RBAC firewall** — the partner (@knowthyself777) may toggle their own bot and
+2. **RBAC firewall** — a member (@kaidonno) may toggle their own bot and
    set 40% lock / 50% standard / 25% experimental, but is rejected on the ADMIN
    wallet and on every Standard Sniper command.
 3. **Scoped Ollama parser** — "turn off my bot and lock 40% of my bankroll, set
@@ -66,9 +66,12 @@ from btc_edge.kings_picks.opsec_formatter import (
     sanitize_outbound_text,
     should_show_caution,
 )
-from btc_edge.kings_picks.wallet_store import (
+#: The pre-bound static member wallet (@kaidonno), authenticated on its numeric id.
+_MEMBER_ID = rbac.KAIDONNO_USER_ID
+
+from btc_edge.kings_picks.wallet_store import (  # noqa: E402
     ADMIN_ACCOUNT_KEY,
-    PARTNER_ACCOUNT_KEY,
+    KAIDONNO_ACCOUNT_KEY,
     TIER_LONGSHOT,
     WalletConfigStore,
     WhaleScoreLedgerStore,
@@ -191,22 +194,22 @@ def _section_rbac_firewall() -> None:
         admin_cfg = store.get_or_create(ADMIN_ACCOUNT_KEY)
         _check(admin_cfg.locked_reserve_pct == 0.0, "ADMIN wallet starts at the default 0% lock")
 
-        partner = rbac.classify_identity(111, "knowthyself777", 111)
-        _check(partner.is_partner is True, "partner identity resolves from @knowthyself777")
-        _check(rbac.can_use_whale(partner) is True, "partner may use whale features")
-        _check(rbac.can_manage_standard_system(partner) is False, "partner cannot manage the Standard System")
+        member = rbac.classify_identity(_MEMBER_ID, "kaidonno", _MEMBER_ID)
+        _check(member.is_kaidonno is True, "member identity resolves from @kaidonno")
+        _check(rbac.can_use_whale(member) is True, "member may use whale features")
+        _check(rbac.can_manage_standard_system(member) is False, "member cannot manage the Standard System")
 
-        # The partner toggles their OWN bot through the inline callback path.
+        # The member toggles their OWN bot through the inline callback path.
         off = asyncio.run(
-            wallet_panel.handle_wallet_callback("w_cfg:off:PARTNER", 111, "knowthyself777", 111)
+            wallet_panel.handle_wallet_callback("w_cfg:off:KAIDONNO", _MEMBER_ID, "kaidonno", _MEMBER_ID)
         )
-        _check("Whale personalization" in off, "partner toggle OFF returns a scoped receipt")
-        _check(store.get(PARTNER_ACCOUNT_KEY).bot_enabled is False, "partner bot is now OFF")
+        _check("Whale personalization" in off, "member toggle OFF returns a scoped receipt")
+        _check(store.get(KAIDONNO_ACCOUNT_KEY).bot_enabled is False, "member bot is now OFF")
         on = asyncio.run(
-            wallet_panel.handle_wallet_callback("w_cfg:on:PARTNER", 111, "knowthyself777", 111)
+            wallet_panel.handle_wallet_callback("w_cfg:on:KAIDONNO", _MEMBER_ID, "kaidonno", _MEMBER_ID)
         )
-        _check("Whale personalization" in on, "partner toggle ON returns a scoped receipt")
-        _check(store.get(PARTNER_ACCOUNT_KEY).bot_enabled is True, "partner bot is now ON")
+        _check("Whale personalization" in on, "member toggle ON returns a scoped receipt")
+        _check(store.get(KAIDONNO_ACCOUNT_KEY).bot_enabled is True, "member bot is now ON")
 
         # 40% lock / 50% standard / 25% experimental on their own wallet.
         for field, raw in (
@@ -214,31 +217,31 @@ def _section_rbac_firewall() -> None:
             ("standard_alloc_pct", "50"),
             ("experimental_alloc_pct", "25"),
         ):
-            receipt = wallet_panel.set_wallet_field(partner, PARTNER_ACCOUNT_KEY, field, raw)
+            receipt = wallet_panel.set_wallet_field(member, KAIDONNO_ACCOUNT_KEY, field, raw)
             _check(
                 "✅" in receipt and "Whale personalization" in receipt,
-                f"partner sets {field} on PARTNER",
+                f"member sets {field} on KAIDONNO",
             )
-        partner_cfg = store.get(PARTNER_ACCOUNT_KEY)
-        _check(partner_cfg.locked_reserve_pct == 0.40, "partner locked reserve = 40%")
-        _check(partner_cfg.standard_alloc_pct == 0.50, "partner standard allocation = 50%")
-        _check(partner_cfg.experimental_alloc_pct == 0.25, "partner experimental allocation = 25%")
+        member_cfg = store.get(KAIDONNO_ACCOUNT_KEY)
+        _check(member_cfg.locked_reserve_pct == 0.40, "member locked reserve = 40%")
+        _check(member_cfg.standard_alloc_pct == 0.50, "member standard allocation = 50%")
+        _check(member_cfg.experimental_alloc_pct == 0.25, "member experimental allocation = 25%")
 
         # ...but the ADMIN wallet is off-limits, on both the command and button paths.
-        denial = wallet_panel.set_wallet_field(partner, ADMIN_ACCOUNT_KEY, "locked_reserve_pct", "40")
-        _check("✅" not in denial and "cannot" in denial.lower(), "partner cannot set ADMIN lock")
+        denial = wallet_panel.set_wallet_field(member, ADMIN_ACCOUNT_KEY, "locked_reserve_pct", "40")
+        _check("✅" not in denial and "cannot" in denial.lower(), "member cannot set ADMIN lock")
         cb_denial = asyncio.run(
-            wallet_panel.handle_wallet_callback("w_cfg:lock:ADMIN:40", 111, "knowthyself777", 111)
+            wallet_panel.handle_wallet_callback("w_cfg:lock:ADMIN:40", _MEMBER_ID, "kaidonno", _MEMBER_ID)
         )
-        _check("✅" not in cb_denial, "partner ADMIN button press is denied")
+        _check("✅" not in cb_denial, "member ADMIN button press is denied")
         _check(store.get(ADMIN_ACCOUNT_KEY).locked_reserve_pct == 0.0, "ADMIN wallet left untouched")
 
         # Standard Sniper commands are rejected outright.
         for cmd in ("/sniper", "/kings_off", "/diag", "/kill_switch"):
             _check(rbac.command_scope(cmd) == "standard", f"{cmd} classified as Standard")
-            _check(rbac.allows_command(partner, cmd) is False, f"partner denied {cmd}")
+            _check(rbac.allows_command(member, cmd) is False, f"member denied {cmd}")
         _check("Admin-only" in rbac.standard_denial_text(), "standard denial names the Admin-only gate")
-        _check(rbac.allows_command(partner, "/wallet") is True, "partner may still run /wallet")
+        _check(rbac.allows_command(member, "/wallet") is True, "member may still run /wallet")
 
 
 # --- 3. scoped Ollama parser -------------------------------------------------
@@ -263,7 +266,7 @@ def _section_scoped_parser() -> None:
     with _IsolatedWallet() as wallet:
         store = wallet.store
         store.get_or_create(ADMIN_ACCOUNT_KEY)
-        store.get_or_create(PARTNER_ACCOUNT_KEY)
+        store.get_or_create(KAIDONNO_ACCOUNT_KEY)
 
         intent = wallet_intent.parse_wallet_intent(_SCOPE_PROMPT)
         _check(intent.intent == wallet_intent.INTENT_UPDATE, "in-scope prompt -> UPDATE_CONFIG")
@@ -326,12 +329,12 @@ def _section_scoped_parser() -> None:
         _check(garbage.intent == "REJECT", "non-JSON blob is rejected")
 
         # apply_wallet_intent binds the account from the authenticated identity.
-        partner = rbac.classify_identity(111, "knowthyself777", 111)
-        receipt = wallet_intent.apply_wallet_intent(partner, intent)
+        member = rbac.classify_identity(_MEMBER_ID, "kaidonno", _MEMBER_ID)
+        receipt = wallet_intent.apply_wallet_intent(member, intent)
         _check("Whale personalization" in receipt, "apply returns a whale-scoped receipt")
-        partner_cfg = store.get(PARTNER_ACCOUNT_KEY)
-        _check(partner_cfg.locked_reserve_pct == 0.40, "apply commits the 40% lock to PARTNER")
-        _check(partner_cfg.bot_enabled is False, "apply pauses the PARTNER bot")
+        member_cfg = store.get(KAIDONNO_ACCOUNT_KEY)
+        _check(member_cfg.locked_reserve_pct == 0.40, "apply commits the 40% lock to KAIDONNO")
+        _check(member_cfg.bot_enabled is False, "apply pauses the KAIDONNO bot")
         _check(
             store.get(ADMIN_ACCOUNT_KEY).locked_reserve_pct == 0.0,
             "apply leaves the ADMIN wallet untouched",
@@ -339,16 +342,16 @@ def _section_scoped_parser() -> None:
 
         # Rejected intents never touch the store.
         rejected_receipt = wallet_intent.apply_wallet_intent(
-            partner, wallet_intent.parse_wallet_intent("turn off the kill switch")
+            member, wallet_intent.parse_wallet_intent("turn off the kill switch")
         )
         _check("Rejected" in rejected_receipt, "apply refuses an out-of-scope intent")
 
-        # Even when the text claims ADMIN, the identity binds PARTNER.
+        # Even when the text claims ADMIN, the identity binds KAIDONNO.
         escalated = wallet_intent.apply_wallet_intent(
-            partner,
+            member,
             wallet_intent.parse_wallet_intent("turn on my bot and lock 25% of my bankroll"),
         )
-        _check("PARTNER" in escalated and "ADMIN" not in escalated, "escalation binds PARTNER only")
+        _check("KAIDONNO" in escalated and "ADMIN" not in escalated, "escalation binds KAIDONNO only")
         _check(
             store.get(ADMIN_ACCOUNT_KEY).locked_reserve_pct == 0.0,
             "ADMIN wallet still untouched after escalation attempt",
@@ -370,7 +373,7 @@ _SPEC_CARD_ROWS = {
         "losses": 2,
         "cum_pnl_cents": 34_200,
     },
-    "PARTNER": {
+    "KAIDONNO": {
         "net_pnl_cents": 3_000,
         "contracts": 60,
         "lock_pct": 0.40,
@@ -387,8 +390,8 @@ def _section_settlement_card() -> None:
     with _IsolatedWallet() as wallet:
         store, ledger = wallet.store, wallet.ledger
         store.update(ADMIN_ACCOUNT_KEY, locked_reserve_pct=0.0)
-        store.update(PARTNER_ACCOUNT_KEY, locked_reserve_pct=0.40)
-        store.record_high_water(PARTNER_ACCOUNT_KEY, 103_000)
+        store.update(KAIDONNO_ACCOUNT_KEY, locked_reserve_pct=0.40)
+        store.record_high_water(KAIDONNO_ACCOUNT_KEY, 103_000)
 
         # --- real ledger path: both accounts settle the same ticker ----------
         ledger.record_open(
@@ -401,7 +404,7 @@ def _section_settlement_card() -> None:
         )
         ledger.record_open(
             call_id=make_call_id(_TICKER, "yes"),
-            account_key=PARTNER_ACCOUNT_KEY,
+            account_key=KAIDONNO_ACCOUNT_KEY,
             ticker=_TICKER,
             tier="BOMB",
             contracts=60,
@@ -413,21 +416,21 @@ def _section_settlement_card() -> None:
         card = format_dual_settlement_card(
             "KXBTC-26NOV08-T95000 (YES)",
             settled,
-            bankroll_by_account={"ADMIN": 156_400, "PARTNER": 103_000},
+            bankroll_by_account={"ADMIN": 156_400, "KAIDONNO": 103_000},
             config_store=store,
             ledger=ledger,
         )
         _check("🔥" in card, "card carries the fire emoji")
         _check("💰" in card, "card carries the money emoji")
         _check("THE BLACK PEARL" in card, "card carries the DUNECALLS header")
-        _check("ADMIN" in card and "PARTNER" in card, "card shows BOTH accounts")
+        _check("ADMIN" in card and "KAIDONNO" in card, "card shows BOTH accounts")
         _check("+$64.00" in card, "ADMIN P&L renders +$64.00")
-        _check("+$30.00" in card, "PARTNER P&L renders +$30.00")
+        _check("+$30.00" in card, "KAIDONNO P&L renders +$30.00")
         _check("(128x)" in card and "(60x)" in card, "both contract counts render")
         _check("1W-0L" in card, "W-L record renders from the live ledger")
         _check("🔒 Vault Lock" in card, "vault lock line renders")
-        _check("$412.00" in card, "PARTNER locked vault renders $412.00")
-        _check("Tradable: $618.00" in card, "PARTNER tradable renders $618.00")
+        _check("$412.00" in card, "KAIDONNO locked vault renders $412.00")
+        _check("Tradable: $618.00" in card, "KAIDONNO tradable renders $618.00")
         _check("Tradable: $1,564.00" in card, "ADMIN tradable renders $1,564.00")
 
         # --- explicit mapping form (the documented payload shape) ------------
@@ -435,7 +438,7 @@ def _section_settlement_card() -> None:
         _check("8W-2L" in explicit, "explicit W-L record renders 8W-2L")
         _check("7W-2L" in explicit, "explicit W-L record renders 7W-2L")
         _check("+$342.00" in explicit, "ADMIN session P&L renders +$342.00")
-        _check("+$148.00" in explicit, "PARTNER session P&L renders +$148.00")
+        _check("+$148.00" in explicit, "KAIDONNO session P&L renders +$148.00")
         _check(
             "🔥🔥🔥 💰💰💰 THE BLACK PEARL WHALE SMASH!" in explicit,
             "a $50+ win renders the WHALE SMASH header",
@@ -839,9 +842,9 @@ def _check_longshot_sizing() -> None:
         # Production seeds the account rows at engine startup; a bare
         # WalletConfigStore would fall back to the schema defaults (0% lock), so
         # seed the documented PARTNER personalization first.
-        seed_account_defaults(store, PARTNER_ACCOUNT_KEY)
+        seed_account_defaults(store, KAIDONNO_ACCOUNT_KEY)
         longshot = store.compute_sizing(
-            PARTNER_ACCOUNT_KEY,
+            KAIDONNO_ACCOUNT_KEY,
             100_000,
             tier="STANDARD",
             cash_cents=100_000,
@@ -862,7 +865,7 @@ def _check_longshot_sizing() -> None:
         )
 
         regular = store.compute_sizing(
-            PARTNER_ACCOUNT_KEY, 100_000, tier="STANDARD", cash_cents=100_000
+            KAIDONNO_ACCOUNT_KEY, 100_000, tier="STANDARD", cash_cents=100_000
         )
         _check(regular.tier != TIER_LONGSHOT, "a 55c call keeps the STANDARD tier")
         _check(
@@ -872,7 +875,7 @@ def _check_longshot_sizing() -> None:
 
         # The locked floor stays untouchable even on a longshot-sized bankroll.
         clamped = store.compute_sizing(
-            PARTNER_ACCOUNT_KEY, 100_000, tier="STANDARD", cash_cents=41_000
+            KAIDONNO_ACCOUNT_KEY, 100_000, tier="STANDARD", cash_cents=41_000
         )
         _check(
             clamped.wager_cents == 1_000,

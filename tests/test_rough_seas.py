@@ -224,15 +224,15 @@ def test_quartermaster_profit_lock_exit_regression():
 def test_admin_copy_toggle_suppression_regression(monkeypatch):
     """The admin (source) account still renders NO Kraken copy controls."""
     from btc_edge.kings_picks import personal_dm_console as console
-    from btc_edge.kings_picks.wallet_store import ADMIN_ACCOUNT_KEY, PARTNER_ACCOUNT_KEY
+    from btc_edge.kings_picks.wallet_store import ADMIN_ACCOUNT_KEY, KAIDONNO_ACCOUNT_KEY
 
     admin_labels = [
         b["text"] for row in console.console_keyboard(ADMIN_ACCOUNT_KEY)["inline_keyboard"]
         for b in row
     ]
-    partner_labels = [
-        b["text"] for row in console.console_keyboard(PARTNER_ACCOUNT_KEY)["inline_keyboard"]
+    member_labels = [
+        b["text"] for row in console.console_keyboard(KAIDONNO_ACCOUNT_KEY)["inline_keyboard"]
         for b in row
     ]
     assert not any("Kraken Copy Bot" in label for label in admin_labels)
-    assert any("Kraken Copy Bot" in label for label in partner_labels)
+    assert any("Kraken Copy Bot" in label for label in member_labels)

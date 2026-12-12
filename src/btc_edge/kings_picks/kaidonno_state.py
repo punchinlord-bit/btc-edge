@@ -1,8 +1,8 @@
 """Thread-safe persistent state for the KAIDONNO wallet (@kaidonno, Wallet 3).
 
 This is the STATIC third Kalshi execution wallet. It is deliberately a 1:1
-mirror of :mod:`btc_edge.kings_picks.partner_state` so the KAIDONNO lane has
-exactly the same operator controls as the PARTNER lane:
+twin of the other static-wallet state stores so the KAIDONNO lane has
+exactly the same operator controls as every static member lane:
 
 * auto-capture of ``chat_id`` on the first ``/start`` message,
 * an ON/OFF autonomous-trading switch,
@@ -65,8 +65,7 @@ class KaidonnoState:
 class KaidonnoStateStore:
     """Thread-safe persistent state manager for the KAIDONNO wallet.
 
-    Mirrors :class:`~btc_edge.kings_picks.partner_state.PartnerStateStore`
-    exactly: same JSON layout, same cross-process :class:`StateCoordinator`
+    Same layout as every static-wallet state store: same JSON layout, same cross-process :class:`StateCoordinator`
     transaction guard, same ``replace``-based copy-on-write semantics.
     """
 

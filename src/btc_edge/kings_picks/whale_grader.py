@@ -935,7 +935,6 @@ def format_whale_grader_showcase_card(
     family_stats: Mapping[str, Any] | None = None,
     overall: Any = None,
     admin_payout: Mapping[str, Any] | None = None,
-    partner_payout: Mapping[str, Any] | None = None,
     shipmate_payout: Mapping[str, Any] | None = None,
     kaidonno_payout: Mapping[str, Any] | None = None,
     skubycx_payout: Mapping[str, Any] | None = None,
@@ -944,7 +943,7 @@ def format_whale_grader_showcase_card(
 
     ``entry`` is one ``whale_grader_ledger`` row (a dict). ``family_stats`` maps
     family name -> :class:`FamilyStats`, ``overall`` is an :class:`OverallStats`,
-    and ``admin_payout`` / ``partner_payout`` carry the live per-account payout
+    and ``admin_payout`` / ``shipmate_payout`` / … carry the live per-account payout
     dicts (``pnl_cents``, ``locked_cents``, ``tradable_cents``, ``wins``,
     ``losses``, ``cum_pnl_cents``).
 
@@ -960,9 +959,8 @@ def format_whale_grader_showcase_card(
     lines.append(HRULE)
 
     # --- Section B: dual-account live vault payouts ---
-    lines.append("\U0001f3e6\u2728 <b><u>DUAL-ACCOUNT LIVE VAULT PAYOUTS</u></b> \u2728\U0001f3e6")
+    lines.append("\U0001f3e6\u2728 <b><u>MULTI-ACCOUNT LIVE VAULT PAYOUTS</u></b> \u2728\U0001f3e6")
     lines.extend(_payout_block("ADMIN", admin_payout))
-    lines.extend(_payout_block("PARTNER", partner_payout))
     lines.extend(_payout_block("SHIPMATE", shipmate_payout))
     lines.extend(_payout_block("KAIDONNO", kaidonno_payout))
     lines.extend(_payout_block("SKUBYCX", skubycx_payout))
@@ -980,7 +978,6 @@ def format_showcase_only(
     family_stats: Mapping[str, Any] | None = None,
     overall: Any = None,
     admin_payout: Mapping[str, Any] | None = None,
-    partner_payout: Mapping[str, Any] | None = None,
     shipmate_payout: Mapping[str, Any] | None = None,
     kaidonno_payout: Mapping[str, Any] | None = None,
     skubycx_payout: Mapping[str, Any] | None = None,
@@ -988,9 +985,8 @@ def format_showcase_only(
     """The on-demand ``/showcase`` card: Sections B + C only (no call verdict)."""
     stats = family_stats or {}
     lines: list[str] = []
-    lines.append("\U0001f3e6\u2728 <b><u>DUAL-ACCOUNT LIVE VAULT PAYOUTS</u></b> \u2728\U0001f3e6")
+    lines.append("\U0001f3e6\u2728 <b><u>MULTI-ACCOUNT LIVE VAULT PAYOUTS</u></b> \u2728\U0001f3e6")
     lines.extend(_payout_block("ADMIN", admin_payout))
-    lines.extend(_payout_block("PARTNER", partner_payout))
     lines.extend(_payout_block("SHIPMATE", shipmate_payout))
     lines.extend(_payout_block("KAIDONNO", kaidonno_payout))
     lines.extend(_payout_block("SKUBYCX", skubycx_payout))

@@ -567,13 +567,8 @@ class Settings(BaseSettings):
     # ``gusto_mode_timeout_seconds`` so it can never leak indefinitely.
     gusto_mode_keyword: str = Field(default="", alias="GUSTO_MODE_KEYWORD")
     gusto_mode_timeout_seconds: int = Field(default=900, alias="GUSTO_MODE_TIMEOUT_SECONDS")
-    # Kalshi Partner Account (@knowthyself777) configuration
-    kalshi_partner_enabled: bool = Field(default=False, alias="KALSHI_PARTNER_ENABLED")
-    kalshi_partner_api_key_id: str = Field(default="", alias="KALSHI_PARTNER_API_KEY_ID")
-    kalshi_partner_private_key: str = Field(default="", alias="KALSHI_PARTNER_PRIVATE_KEY")
-    kalshi_partner_alloc_pct: float = Field(default=0.10, alias="KALSHI_PARTNER_ALLOC_PCT")
     # Kalshi SHIPMATE Account (3rd execution wallet, @l1lmanss). 1:1 feature
-    # parity with the PARTNER lane: its own credentials, sizing state, ledger
+    # parity with every member lane: its own credentials, sizing state, ledger
     # rows, settlement grading and Telegram controls. The key type is detected
     # from the PEM by ``KalshiSigner`` (Ed25519 PKCS#8 or legacy RSA-PSS).
     kalshi_shipmate_enabled: bool = Field(default=False, alias="KALSHI_SHIPMATE_ENABLED")
@@ -581,7 +576,7 @@ class Settings(BaseSettings):
     kalshi_shipmate_private_key: str = Field(default="", alias="KALSHI_SHIPMATE_PRIVATE_KEY")
     kalshi_shipmate_alloc_pct: float = Field(default=0.10, alias="KALSHI_SHIPMATE_ALLOC_PCT")
     # Kalshi KAIDONNO Account (4th execution wallet, @kaidonno). 1:1 feature
-    # parity with the PARTNER lane: its own credentials, sizing state, ledger
+    # parity with every member lane: its own credentials, sizing state, ledger
     # rows, settlement grading and Telegram controls. The key type is detected
     # from the PEM by ``KalshiSigner`` (Ed25519 PKCS#8 or legacy RSA-PSS).
     kalshi_kaidonno_enabled: bool = Field(default=False, alias="KALSHI_KAIDONNO_ENABLED")

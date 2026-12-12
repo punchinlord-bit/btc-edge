@@ -95,20 +95,19 @@ SENSITIVE_COMMANDS = {
     "/set_bankroll_band",
     # Forensic audit of the whale provider's published call tape. Admin-only:
     # the report names regime economics and guard-rejection reasons, which must
-    # never reach the partner or the whale group.
+    # never reach a member or the whale group.
     "/angel_audit",
 }
 
 # Wallet personalization commands (whale scope): per-account locked-bankroll
-# settings + the dual-account live scorecard. Admin may target either wallet;
-# the partner is scoped to PARTNER by ``btc_edge.kings_picks.rbac``. These are
+# settings + the live scorecard. Admin may target any wallet; every member is
+# scoped to its OWN account by ``btc_edge.kings_picks.rbac``. These are
 # dispatched before the Standard-System scaler guard so they work even when the
 # wallet scaler is offline.
 WALLET_COMMANDS = frozenset({
     "/wallet",
     "/wallet_help",
     "/wallet_admin",
-    "/wallet_partner",
     "/wallet_reset",
     "/wallet_lock",
     "/wallet_std",
@@ -981,18 +980,8 @@ class AutonomousDeskAgent:
                     logger.warning("answerCallbackQuery failed: %s", exc2)
             return
 
-        # Partner control-panel buttons (toggle / allocations / refresh).
-        if data.startswith("p_ctl:"):
-            try:
-                if self._telegram_enabled and cb_id:
-                    await self._answer_callback(cb_id)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("answerCallbackQuery failed: %s", exc)
-            await self._handle_partner_callback(cbq, data)
-            return
-
         # SHIPMATE (Wallet 3) control-panel buttons. A separate prefix (``s_ctl:``)
-        # so a partner tap can never mutate the third wallet, or vice versa.
+        # so one wallet's tap can never mutate another wallet.
         if data.startswith("s_ctl:"):
             try:
                 if self._telegram_enabled and cb_id:
@@ -1103,40 +1092,6 @@ class AutonomousDeskAgent:
         logger.info("order action routed: %r", result)
         await self._dispatch_telegram(result["message"])
 
-    async def _handle_partner_callback(self, cbq: dict[str, Any], data: str) -> None:
-        """Route a partner control-panel button press, then re-render the panel."""
-        from btc_edge.kings_picks.partner_control_panel import (
-            build_live_partner_panel,
-            handle_partner_callback,
-        )
-
-        frm = cbq.get("from") or {}
-        try:
-            user_id = int(frm.get("id"))
-        except (TypeError, ValueError):
-            user_id = 0
-        chat = (cbq.get("message") or {}).get("chat") or {}
-        chat_id = str(chat.get("id") or "")
-        identity_msg = {"from": frm, "chat": chat}
-        if not self._is_partner_msg(identity_msg):
-            return
-
-        try:
-            result = await handle_partner_callback(
-                data, user_id, "knowthyself777", chat_id, self._dispatch_telegram
-            )
-        except Exception as exc:  # noqa: BLE001 - never break the poll loop
-            logger.warning("Partner callback failed (%r): %s", data, exc)
-            result = "❌ Partner panel error — try /panel"
-        await self._dispatch_telegram(result, recipient_chat_id=chat_id)
-
-        if result.startswith("✅"):
-            try:
-                text, keyboard = await build_live_partner_panel()
-                await self._dispatch_telegram(text, reply_markup=keyboard, recipient_chat_id=chat_id)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Partner panel refresh failed: %s", exc)
-
     async def _handle_shipmate_callback(self, cbq: dict[str, Any], data: str) -> None:
         """Route a SHIPMATE control-panel button press, then re-render the panel."""
         from btc_edge.kings_picks.shipmate_control_panel import (
@@ -1197,33 +1152,10 @@ class AutonomousDeskAgent:
         uid, username, chat_id = self._msg_parts(msg)
         return _rbac.classify_identity(uid, username, chat_id)
 
-    def _is_partner_sender(self, user_id: Any, username: Any) -> bool:
-        """True when the sender is the *pinned* partner (DM or group callback).
-
-        The username must match ``@knowthyself777`` AND — once the partner has
-        pinned their Telegram id via ``/panel`` — the user id must match that pin.
-        This blocks an impersonator who re-registers the handle from a new account.
-        """
-        if not _rbac.is_partner_user(user_id, username):
-            return False
-        try:
-            from btc_edge.kings_picks.partner_state import get_partner_state_store
-
-            state = get_partner_state_store().get()
-        except Exception:  # noqa: BLE001 - never block on a state read failure
-            return True
-        pinned = getattr(state, "user_id", None)
-        if pinned is None:
-            return True
-        try:
-            return int(pinned) == int(user_id)
-        except (TypeError, ValueError):
-            return False
-
     def _is_shipmate_sender(self, user_id: Any, username: Any) -> bool:
         """True when the sender is the *pinned* SHIPMATE (DM or group callback).
 
-        1:1 mirror of :meth:`_is_partner_sender`: the username must match
+        The username must match
         ``@l1lmanss`` AND — once the shipmate has pinned their Telegram id via
         ``/shipmate`` — the user id must match that pin. An impersonator who
         re-registers the handle from a new account is rejected.
@@ -1249,7 +1181,7 @@ class AutonomousDeskAgent:
     def _is_kaidonno_sender(self, user_id: Any, username: Any) -> bool:
         """True when the sender is the *pinned* KAIDONNO (DM or group callback).
 
-        1:1 mirror of :meth:`_is_partner_sender` / :meth:`_is_shipmate_sender`: the
+        Mirror of :meth:`_is_shipmate_sender`: the
         username must match ``@kaidonno`` AND — once the kaidonno has pinned their
         Telegram id — the user id must match that pin. An impersonator who
         re-registers the handle from a new account is rejected.
@@ -1273,7 +1205,7 @@ class AutonomousDeskAgent:
     def _authorized_identity(
         self, user_id: Any = None, username: Any = None, chat_id: Any = None
     ) -> _rbac.Identity:
-        """Role classification with partner-pinning enforcement applied."""
+        """Role classification with static-wallet identity pinning applied."""
         base = _rbac.classify_identity(user_id, username, chat_id)
         if base.is_admin:
             return base
@@ -1282,8 +1214,6 @@ class AutonomousDeskAgent:
             # numeric id (``rbac.SHIPMATE_FULL_USER_IDS``); the username is
             # display-only. No pinning step is required — the numeric id IS the
             # identity — so pass it straight through.
-            return base
-        if base.is_partner and self._is_partner_sender(user_id, username):
             return base
         if base.is_shipmate and self._is_shipmate_sender(user_id, username):
             return base
@@ -1489,8 +1419,6 @@ class AutonomousDeskAgent:
         raw = None
         if cmd == "/wallet_admin":
             raw = "ADMIN"
-        elif cmd == "/wallet_partner":
-            raw = "PARTNER"
         elif len(parts) > 1:
             raw = parts[1]
         account = wallet_ui.wallet_command_target(identity, raw)
@@ -1519,7 +1447,7 @@ class AutonomousDeskAgent:
                 wallet_ui.wallet_scope_text(receipt), recipient_chat_id=recipient
             )
             return
-        # /wallet, /wallet_admin, /wallet_partner -> open the menu.
+        # /wallet, /wallet_admin -> open the menu.
         balance = await wallet_ui.account_balance(account)
         text, keyboard = wallet_ui.build_wallet_panel(
             account, balance_usd=balance, identity=identity
@@ -1597,10 +1525,9 @@ class AutonomousDeskAgent:
                     msg = upd.get("message") or {}
                     chat_id = str((msg.get("chat") or {}).get("id") or "")
                     # Accept messages from the broadcast group OR the admin DM,
-                    # plus partner, kaidonno and registered Tier-3 Shipmate DMs
+                    # plus shipmate, kaidonno and registered tenant DMs
                     # (including full-access tenants like @skubycx).
                     if (chat_id not in (str(self.chat_id), str(self.admin_user_id))
-                            and not self._is_partner_msg(msg)
                             and not self._is_shipmate_msg(msg)
                             and not self._is_kaidonno_msg(msg)
                             and not self._is_shipmate_full_msg(msg)):
@@ -1677,7 +1604,7 @@ class AutonomousDeskAgent:
         identity = self._authorized_identity(*self._msg_parts(msg))
         in_group = self._is_whale_group_msg(msg)
 
-        # --- Wallet personalization commands (whale scope; admin + partner) ---
+        # --- Wallet personalization commands (whale scope; admin + members) ---
         # Dispatched BEFORE the Standard-System scaler guard so the whale menus
         # keep working even when the 15m wallet scaler is offline.
         if cmd in WALLET_COMMANDS or cmd.startswith("/wallet"):
@@ -1692,24 +1619,11 @@ class AutonomousDeskAgent:
             await self._handle_angel_audit(msg)
             return
 
-        # --- Partner control panel commands (whale scope; partner + admin) ------
-        if cmd in ("/panel", "/partner", "/settings", "/start", "/status", "/on", "/off",
-                   "/set_normal", "/set_exp"):
-            if not self._is_partner_msg(msg):
-                return
-            if cmd in ("/panel", "/partner", "/settings", "/start", "/status"):
-                await self._partner_panel(msg)
-            elif cmd in ("/on", "/off"):
-                await self._partner_toggle(cmd == "/on", msg)
-            else:
-                await self._partner_set_alloc(cmd, parts, msg)
-            return
-
         # --- SHIPMATE (Wallet 3) control panel commands (shipmate + admin) ------
         # Dispatched BEFORE the Standard-System firewall so the third wallet's
         # operator keeps its own panel while every engine command stays admin-only.
         # ``/shipmate`` is the only ``whale``-scoped command that must not fall
-        # through to the partner lane, so it is matched explicitly here.
+        # through to another lane, so it is matched explicitly here.
         if cmd in (
             "/shipmate",
             "/shipmate_panel",
@@ -1857,19 +1771,9 @@ class AutonomousDeskAgent:
         if cmd == "/set_bankroll_band" and len(parts) >= 3:
             await self._set_bankroll_band(parts[1], parts[2])
             return
-        # --- Partner (@knowthyself777) autonomous-trading control panel -----
-        if cmd in ("/panel", "/partner", "/settings", "/start"):
-            await self._partner_panel(msg)
-            return
-        if cmd in ("/on", "/off"):
-            await self._partner_toggle(cmd == "/on", msg)
-            return
-        if cmd in ("/set_normal", "/set_exp"):
-            await self._partner_set_alloc(cmd, parts, msg)
-            return
         await self._dispatch_telegram(f"unknown command: {text}")
 
-    # -- Partner control panel ------------------------------------------------
+    # -- Static wallet identity helpers ---------------------------------------
 
     @staticmethod
     def _sender_username(msg: Any) -> str | None:
@@ -1877,34 +1781,10 @@ class AutonomousDeskAgent:
             return None
         return (msg.get("from") or {}).get("username")
 
-    def _is_partner_msg(self, msg: Any) -> bool:
-        from btc_edge.kings_picks.partner_control_panel import is_partner_user
-        from btc_edge.kings_picks.partner_state import get_partner_state_store
-
-        if not isinstance(msg, dict):
-            return False
-        uid = self._sender_user_id(msg)
-        chat = msg.get("chat") or {}
-        try:
-            chat_id = int(chat.get("id"))
-        except (TypeError, ValueError):
-            return False
-        if uid is None or chat.get("type") != "private" or chat_id != uid:
-            return False
-        store = get_partner_state_store()
-        state = store.get()
-        if state.user_id is not None:
-            return uid == state.user_id and chat_id == state.chat_id
-        if state.chat_id is not None and chat_id != state.chat_id:
-            return False
-        if not is_partner_user(uid, self._sender_username(msg)) or self._is_admin_msg(msg):
-            return False
-        return store.pin_identity(uid, chat_id)
-
     def _is_shipmate_static_msg(self, msg: Any) -> bool:
         """True for the STATIC Wallet-3 lane (``KALSHI_SHIPMATE_*``).
 
-        Mirrors :meth:`_is_partner_msg`: only a private DM from the pinned
+        Only a private DM from the pinned
         ``@l1lmanss`` identity (pinned in ``shipmate_state``) qualifies, plus the
         admin — who may INSPECT the third wallet but never BINDS it (the admin
         is filtered out before ``pin_identity`` is called).
@@ -1979,7 +1859,7 @@ class AutonomousDeskAgent:
     def _is_kaidonno_msg(self, msg: Any) -> bool:
         """True when a private DM comes from the KAIDONNO wallet (@kaidonno).
 
-        1:1 mirror of :meth:`_is_partner_msg`: only a private DM from the pinned
+        Only a private DM from the pinned
         (or pre-bound) ``@kaidonno`` identity qualifies, and the FIRST such DM
         pins ``chat_id`` in ``kaidonno_state`` so the bot can reply reliably from
         then on. The pre-bound numeric id (``rbac.KAIDONNO_USER_ID``) is accepted
@@ -2058,57 +1938,6 @@ class AutonomousDeskAgent:
             logger.warning("shipmate command dispatch failed: %s", exc)
             return False
 
-    async def _partner_panel(self, msg: Any = None) -> None:
-        """Send the partner's live control panel (partner + admin only)."""
-        if not self._is_partner_msg(msg):
-            logger.warning(
-                "Partner panel denied for user %r", self._sender_user_id(msg)
-            )
-            return
-        from btc_edge.kings_picks.partner_control_panel import build_live_partner_panel
-
-        text, keyboard = await build_live_partner_panel()
-        chat_id = str(msg["chat"]["id"])
-        await self._dispatch_telegram(text, reply_markup=keyboard, recipient_chat_id=chat_id)
-
-    async def _partner_toggle(self, enabled: bool, msg: Any = None) -> None:
-        if not self._is_partner_msg(msg):
-            logger.warning("Partner toggle denied for user %r", self._sender_user_id(msg))
-            return
-        from btc_edge.kings_picks.partner_state import update_partner_state
-
-        state = update_partner_state(enabled=enabled)
-        status = "🟢 AUTO-TRADING: ON" if state.enabled else "🔴 AUTO-TRADING: OFF"
-        await self._dispatch_telegram(status, recipient_chat_id=str(msg["chat"]["id"]))
-
-    async def _partner_set_alloc(self, cmd: str, parts: list[str], msg: Any = None) -> None:
-        if not self._is_partner_msg(msg):
-            logger.warning("Partner alloc denied for user %r", self._sender_user_id(msg))
-            return
-        recipient = str(msg["chat"]["id"])
-        if len(parts) < 2:
-            await self._dispatch_telegram(f"usage: {cmd} <pct 1-100>", recipient_chat_id=recipient)
-            return
-        try:
-            pct = float(parts[1].strip().rstrip("%"))
-        except ValueError:
-            await self._dispatch_telegram(f"usage: {cmd} <pct 1-100>", recipient_chat_id=recipient)
-            return
-        if pct > 1.0:  # accept 40 as 40%
-            pct /= 100.0
-        if not (0.01 <= pct <= 1.0):
-            await self._dispatch_telegram(f"usage: {cmd} <pct 1-100>", recipient_chat_id=recipient)
-            return
-        from btc_edge.kings_picks.partner_state import update_partner_state
-
-        if cmd == "/set_normal":
-            update_partner_state(normal_alloc_pct=pct)
-            label = "Normal / Bomb"
-        else:
-            update_partner_state(experimental_alloc_pct=pct)
-            label = "Experimental"
-        await self._dispatch_telegram(f"✅ {label} allocation: {pct * 100:.0f}%", recipient_chat_id=recipient)
-
     async def _shipmate_panel(self, msg: Any = None) -> None:
         """Send the SHIPMATE wallet's live control panel (shipmate + admin).
 
@@ -2145,7 +1974,7 @@ class AutonomousDeskAgent:
 
         ``/shipmate_set_normal`` and ``/shipmate_set_exp`` are the canonical
         spellings; the shorter ``/shipmate_normal`` / ``/shipmate_exp`` aliases
-        are accepted so the third wallet mirrors the partner's ergonomics.
+        are accepted for convenience.
         """
         if not self._is_shipmate_static_msg(msg):
             logger.warning("Shipmate alloc denied for user %r", self._sender_user_id(msg))
@@ -2577,7 +2406,7 @@ class AutonomousDeskAgent:
         narrator so a personal DM never falls through to the Standard-System
         reply path. Returns ``True`` when the console consumed the message.
 
-        Identity is resolved by the agent first (so the partner-pinning firewall
+        Identity is resolved by the agent first (so the identity-pinning firewall
         in :meth:`_authorized_identity` always runs) and passed down, which means
         the console never widens access on its own.
         """

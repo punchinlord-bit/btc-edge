@@ -1,14 +1,14 @@
 """Hot-reloadable, encrypted multi-tenant "Shipmate" Kalshi account vault.
 
 A Shipmate is a Tier-3 trading wallet that rides alongside the untouched Tier-1
-ADMIN and Tier-2 PARTNER lanes. Each Shipmate owns its own Kalshi key pair, its
+ADMIN lane and the static member wallets. Each Shipmate owns its own Kalshi key pair, its
 own sizing scale and its own 15m / 1h / whale toggles, all persisted in an
 encrypted SQLite row and mirrored into an in-memory registry so a live 15m whale
 gate NEVER blocks on disk I/O or decryption.
 
 DESIGN GUARDRAILS
 -----------------
-* **Zero impact on ADMIN/PARTNER.** Nothing here touches their ``.env`` loading
+* **Zero impact on ADMIN/static wallets.** Nothing here touches their ``.env`` loading
   or execution loops. Callers opt in and every call is fault-isolated.
 * **Encrypted at rest.** The PEM is sealed with ``cryptography.fernet`` using a
   key derived from ``SHIPMATE_MASTER_KEY`` when set, else a deterministic
@@ -204,8 +204,8 @@ def normalize_kalshi_pem(raw: Any) -> str:
             ) from exc
         return alt_pem
 
-#: Kalshi base URLs — mirrored verbatim from ``partner_executor`` so a Shipmate
-#: signs against the exact same host the ADMIN and PARTNER lanes use.
+#: Kalshi base URLs — the exact hosts the ADMIN and static member lanes sign
+#: against, so a Shipmate never talks to a different environment.
 DEMO_BASE_URL = "https://external-api.demo.kalshi.co/trade-api/v2"
 LIVE_BASE_URL = "https://external-api.kalshi.com/trade-api/v2"
 
@@ -213,7 +213,7 @@ MIN_SCALE_PCT = 0.0
 
 
 def kalshi_base_url() -> str:
-    """Mirror the primary account's environment (demo vs live), like PARTNER."""
+    """Mirror the primary account's environment (demo vs live)."""
     raw = os.getenv("KALSHI_USE_DEMO")
     if raw is None:
         try:

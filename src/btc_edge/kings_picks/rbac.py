@@ -13,10 +13,12 @@ Roles
 -----
 ``admin``
     ``8462870321``. Full access to the Standard System AND whale calls / wallet
-    personalization for BOTH accounts (``ADMIN`` + ``PARTNER``).
-``partner``
-    ``@knowthyself777``. Whale calls + wallet personalization for the ``PARTNER``
-    account ONLY. Any Standard System command is rejected.
+    personalization for every account.
+``shipmate`` / ``kaidonno`` / ``shipmate_full``
+    Paying members. Whale calls + wallet personalization for their OWN account
+    ONLY (the unified tenant tree in :mod:`btc_edge.accounts` is authoritative
+    for tier, lifecycle and lane entitlements). Any Standard System command is
+    rejected.
 ``stranger``
     Everyone else. No access at all.
 
@@ -39,7 +41,6 @@ from btc_edge.telegram_routing import (
 
 # --- canonical identities ---------------------------------------------------
 ADMIN_USER_ID = DEFAULT_ADMIN_USER_ID  # 8462870321
-PARTNER_USERNAME = "knowthyself777"
 #: Third execution wallet. Stored WITHOUT the leading ``@`` so both ``l1lmanss``
 #: and ``@l1lmanss`` match (Telegram strips the ``@`` from update payloads).
 SHIPMATE_USERNAME = "l1lmanss"
@@ -58,7 +59,6 @@ WHALE_GROUP_CHAT_ID = DEFAULT_GROUP_CHAT_ID  # -1004487238478
 
 # --- roles ------------------------------------------------------------------
 ROLE_ADMIN = "admin"
-ROLE_PARTNER = "partner"
 ROLE_SHIPMATE = "shipmate"
 ROLE_KAIDONNO = "kaidonno"
 ROLE_SHIPMATE_FULL = "shipmate_full"
@@ -66,12 +66,11 @@ ROLE_STRANGER = "stranger"
 
 # --- account keys (mirror ``wallet_store.ACCOUNT_KEYS``) ---------------------
 ADMIN_ACCOUNT = "ADMIN"
-PARTNER_ACCOUNT = "PARTNER"
 SHIPMATE_ACCOUNT = "SHIPMATE"
 KAIDONNO_ACCOUNT = "KAIDONNO"
 
 # Standard System commands: engine overrides, diagnostics, bankroll bands and
-# the 15m/1h crypto sniper controls. ADMIN ONLY — never reachable by the partner
+# the 15m/1h crypto sniper controls. ADMIN ONLY — never reachable by a member
 # and never emitted into the whale group.
 STANDARD_SYSTEM_COMMANDS: frozenset[str] = frozenset({
     "/mode",
@@ -105,12 +104,11 @@ STANDARD_SYSTEM_COMMANDS: frozenset[str] = frozenset({
 })
 
 # Whale-channel commands: THE BLACK PEARL signals, live scorecards and per-account
-# wallet personalization. Reachable by the admin, the partner AND the shipmate —
+# wallet personalization. Reachable by the admin and every member —
 # each non-admin role is scoped to its own account by
 # :func:`can_personalize_wallet`.
 WHALE_COMMANDS: frozenset[str] = frozenset({
     "/panel",
-    "/partner",
     "/shipmate",
     "/settings",
     "/start",
@@ -121,7 +119,6 @@ WHALE_COMMANDS: frozenset[str] = frozenset({
     "/wallet",
     "/wallet_help",
     "/wallet_admin",
-    "/wallet_partner",
     "/wallet_lock",
     "/wallet_unit",
     "/wallet_std",
@@ -157,10 +154,6 @@ class Identity:
         return self.role == ROLE_ADMIN
 
     @property
-    def is_partner(self) -> bool:
-        return self.role == ROLE_PARTNER
-
-    @property
     def is_stranger(self) -> bool:
         return self.role == ROLE_STRANGER
 
@@ -178,17 +171,16 @@ class Identity:
 
     @property
     def is_whale_owner(self) -> bool:
-        """True for anyone allowed to touch whale calls (admin + partner + shipmate + kaidonno)."""
+        """True for anyone allowed to touch whale calls (admin + members)."""
         return self.role in (
             ROLE_ADMIN,
-            ROLE_PARTNER,
             ROLE_SHIPMATE,
             ROLE_KAIDONNO,
             ROLE_SHIPMATE_FULL,
         )
 
 
-def _username_matches(username: Any, target: str = PARTNER_USERNAME) -> bool:
+def _username_matches(username: Any, target: str) -> bool:
     """Case-insensitive username match against a canonical handle.
 
     Telegram usernames arrive WITHOUT the leading ``@`` while the constants are
@@ -261,20 +253,6 @@ def is_admin_user(user_id: Any, username: Any = None) -> bool:
     return _to_int(user_id) == ADMIN_USER_ID
 
 
-def is_partner_user(user_id: Any, username: Any = None) -> bool:
-    """True when the sender is the whale partner (@knowthyself777).
-
-    A username match requires a real user id — an anonymous update claiming the
-    partner handle must never authenticate.
-    """
-    uid = _to_int(user_id)
-    if uid is None:
-        return False
-    if uid == ADMIN_USER_ID:
-        return False  # admin is handled by :func:`is_admin_user`
-    return _username_matches(username)
-
-
 def is_whale_group(chat_id: Any) -> bool:
     """True when ``chat_id`` is the protected whale channel."""
     return _to_int(chat_id) == WHALE_GROUP_CHAT_ID
@@ -293,14 +271,6 @@ def classify_identity(
             username=username,
             chat_id=cid,
             account_key=ADMIN_ACCOUNT,
-        )
-    if is_partner_user(uid, username):
-        return Identity(
-            role=ROLE_PARTNER,
-            user_id=uid,
-            username=username,
-            chat_id=cid,
-            account_key=PARTNER_ACCOUNT,
         )
     if is_shipmate_user(uid, username):
         return Identity(
@@ -333,8 +303,6 @@ def account_key_for(identity: Identity) -> str | None:
     """Wallet account key bound to ``identity`` (None for strangers)."""
     if identity.role == ROLE_ADMIN:
         return ADMIN_ACCOUNT
-    if identity.role == ROLE_PARTNER:
-        return PARTNER_ACCOUNT
     if identity.role == ROLE_SHIPMATE:
         return SHIPMATE_ACCOUNT
     if identity.role == ROLE_KAIDONNO:
@@ -350,27 +318,24 @@ def can_manage_standard_system(identity: Identity) -> bool:
 
 
 def can_use_whale(identity: Identity) -> bool:
-    """Whale calls / THE BLACK PEARL are open to admin, partner and shipmate."""
+    """Whale calls / THE BLACK PEARL are open to the admin and every member."""
     return identity.is_whale_owner
 
 
 def can_personalize_wallet(identity: Identity, account_key: Any) -> bool:
     """Whether ``identity`` may edit the personalization of ``account_key``.
 
-    * admin -> ``ADMIN``, ``PARTNER``, ``SHIPMATE`` and ``KAIDONNO``
-    * partner -> ``PARTNER`` only
+    * admin -> ``ADMIN``, ``SHIPMATE``, ``KAIDONNO`` and every ``USER_<id>``
     * shipmate -> ``SHIPMATE`` only
     * kaidonno -> ``KAIDONNO`` only
     * stranger -> nothing
     """
     key = str(account_key or "").strip().upper()
     is_user_key = key.startswith("USER_")
-    if key not in (ADMIN_ACCOUNT, PARTNER_ACCOUNT, SHIPMATE_ACCOUNT, KAIDONNO_ACCOUNT) and not is_user_key:
+    if key not in (ADMIN_ACCOUNT, SHIPMATE_ACCOUNT, KAIDONNO_ACCOUNT) and not is_user_key:
         return False
     if identity.role == ROLE_ADMIN:
         return True
-    if identity.role == ROLE_PARTNER:
-        return key == PARTNER_ACCOUNT
     if identity.role == ROLE_SHIPMATE:
         return key == SHIPMATE_ACCOUNT
     if identity.role == ROLE_KAIDONNO:
@@ -415,7 +380,7 @@ def standard_denial_text() -> str:
 
 
 def wallet_denial_text(account_key: Any) -> str:
-    """Ephemeral alert shown when the partner targets the ADMIN wallet."""
+    """Ephemeral alert shown when a member targets another wallet."""
     return f"⛔ You cannot personalize the {str(account_key or '').upper()} wallet."
 
 
@@ -445,11 +410,8 @@ __all__ = [
     "KAIDONNO_ACCOUNT",
     "KAIDONNO_USER_ID",
     "KAIDONNO_USERNAME",
-    "PARTNER_ACCOUNT",
-    "PARTNER_USERNAME",
     "ROLE_ADMIN",
     "ROLE_KAIDONNO",
-    "ROLE_PARTNER",
     "ROLE_SHIPMATE",
     "ROLE_SHIPMATE_FULL",
     "ROLE_STRANGER",
@@ -470,7 +432,6 @@ __all__ = [
     "guard_group_text",
     "is_admin_user",
     "is_kaidonno_user",
-    "is_partner_user",
     "is_shipmate_full_user",
     "is_shipmate_user",
     "is_whale_group",

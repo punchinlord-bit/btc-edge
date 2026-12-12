@@ -2,7 +2,7 @@
 
 Whenever an automated wager COMPLETES, grade it (``WIN`` / ``LOSS``) and post ONE
 Telegram scorecard with the exact dollar / percent result for EACH ship member
-(``ADMIN``, ``PARTNER``, ``SHIPMATE``).
+(``ADMIN``, ``SHIPMATE``, ``KAIDONNO`` and every ``USER_<id>`` tenant).
 
 Two completion paths, ONE announcement:
 
@@ -118,14 +118,12 @@ SETTLEMENT_RECONCILE_MAX_AGE_S = 2.0 * 3600.0
 DEFAULT_WAGER_GRADE_DB = "data/wager_grades.db"
 
 ACCOUNT_ADMIN = "ADMIN"
-ACCOUNT_PARTNER = "PARTNER"
 ACCOUNT_SHIPMATE = "SHIPMATE"
 ACCOUNT_KAIDONNO = "KAIDONNO"
 
 #: ``(account_key, card label)`` in the exact order the scorecard prints them.
 ACCOUNT_LABELS: tuple[tuple[str, str], ...] = (
     (ACCOUNT_ADMIN, "👑 ADMIN"),
-    (ACCOUNT_PARTNER, "🤝 PARTNER"),
     (ACCOUNT_SHIPMATE, f"⚓ SHIPMATE ({SHIPMATE_HANDLE})"),
     (ACCOUNT_KAIDONNO, f"⚓ KAIDONNO ({KAIDONNO_HANDLE})"),
 )
@@ -1212,7 +1210,6 @@ class WagerGrader:
             store.settle_early(
                 call_id=call_id,
                 admin_pnl_cents=pnl_by_account.get(ACCOUNT_ADMIN, 0),
-                partner_pnl_cents=pnl_by_account.get(ACCOUNT_PARTNER, 0),
                 shipmate_pnl_cents=pnl_by_account.get(ACCOUNT_SHIPMATE, 0),
                 kaidonno_pnl_cents=pnl_by_account.get(ACCOUNT_KAIDONNO, 0),
                 skubycx_pnl_cents=tenant_pnl,
@@ -1753,7 +1750,6 @@ __all__ = [
     "ACCOUNT_ADMIN",
     "ACCOUNT_KAIDONNO",
     "ACCOUNT_LABELS",
-    "ACCOUNT_PARTNER",
     "ACCOUNT_SHIPMATE",
     "ADMIN_CHAT_ID",
     "CLOSE_EARLY_EXIT",

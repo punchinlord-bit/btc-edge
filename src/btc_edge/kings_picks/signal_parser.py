@@ -301,8 +301,8 @@ _EXIT_RANGE = re.compile(
 
 # A caller handle: ``@Knight`` / ``@THE BLACK PEARL``. Excludes Discord role/user
 # mentions (``<@&...>`` / ``<@...>``) via the ``(?<!<)`` guard, so only a bare
-# ``@Handle`` is captured. ``@l1lmanss`` / ``@knowthyself777`` (the mirror-wallet
-# handles) are the same shape, so the caller is whatever handle heads the post.
+# ``@Handle`` is captured. Member mirror-wallet handles (``@l1lmanss``)
+# are the same shape, so the caller is whatever handle heads the post.
 _CALLER_RE = re.compile(r"(?<!<)@([A-Za-z][A-Za-z0-9_.]{0,30})\b")
 
 # Strike in the header: ``# ⬇️ No · $75,700``.

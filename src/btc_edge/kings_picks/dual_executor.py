@@ -1,17 +1,18 @@
-"""Dual-account Kalshi execution engine for BTC-Edge + Partner.
+"""Multi-account Kalshi execution engine: ADMIN primary + every member wallet.
 
-Primary account (BTC-Edge): runs the standard models AND executes THE BLACK PEARL.
+Primary account (ADMIN): runs the standard models AND executes THE BLACK PEARL.
 
-Partner account (@knowthyself777): mirrors EVERY whale call on its own wallet and
-its own budget (STANDARD, BOMB and EXPERIMENTAL alike). A whale call that only
-reaches the ADMIN wallet is the production bug this module exists to prevent —
-both wallets must fire on the same contract at the same reference price.
+Member accounts: every eligible Partner-status member (static ``.env`` wallets
+and tenant-vault members alike) mirrors EVERY whale call on its own wallet and
+its own budget (STANDARD, BOMB and EXPERIMENTAL alike). The unified tenant tree
+(:mod:`btc_edge.accounts.tenant_tree`) decides who may open NEW entries.
 
-The two wallets are fully isolated: partner failures can never block (or corrupt)
+Wallets are fully isolated: a member failure can never block (or corrupt)
 primary execution. Routing contract:
 
-* ``execute_primary_only``  -> primary wallet, never touches the partner wallet.
-* ``execute_whale_signal``  -> both wallets, independently sized and submitted.
+* ``execute_primary_only``  -> primary wallet only.
+* ``execute_whale_signal``  -> primary + every eligible member, independently
+  sized and submitted.
 * ``plan_*``                -> dry-run, no orders transmitted.
 """
 
@@ -55,7 +56,6 @@ from btc_edge.kings_picks.signal_parser import (
 )
 from btc_edge.kings_picks.wallet_store import (
     ADMIN_ACCOUNT_KEY,
-    PARTNER_ACCOUNT_KEY,
     SHIPMATE_ACCOUNT_KEY,
     KAIDONNO_ACCOUNT_KEY,
     TIER_LONGSHOT,
@@ -319,7 +319,7 @@ def call_tier_of(signal: KingsSignal) -> str:
     ``KingsSignal.call_tier`` defaults to ``"STANDARD"``, so a plain
     ``getattr(signal, "call_tier", "STANDARD")`` is always truthy and silently
     suppresses text classification — every bomb call would be treated as a normal
-    call and the partner lane would never fire. Prefer the text classifier, and
+    call and the member lanes would never fire. Prefer the text classifier, and
     only ever let it *upgrade* an explicit EXPERIMENTAL tag.
     """
     field = str(getattr(signal, "call_tier", "") or "").upper()
@@ -330,11 +330,11 @@ def call_tier_of(signal: KingsSignal) -> str:
 
 
 def _is_whale_signal(signal: KingsSignal) -> bool:
-    """True when the PARTNER wallet is eligible for ``signal``.
+    """True when the member (mirror) wallets are eligible for ``signal``.
 
     Every parsed THE BLACK PEARL tier (STANDARD / NORMAL / BOMB / EXPERIMENTAL) is a
-    whale call, so the partner mirrors all of them. Gating the partner out of
-    STANDARD calls is what left the second wallet permanently idle while alerts
+    whale call, so every eligible member mirrors all of them. Gating members out
+    of STANDARD calls is what left mirror wallets permanently idle while alerts
     still posted to the group — the "alerts posted, zero orders" regression.
     """
     return call_tier_of(signal) in {"STANDARD", "NORMAL", "BOMB", "EXPERIMENTAL"}
@@ -344,9 +344,9 @@ def _fallback_contract_reference(signal: KingsSignal) -> tuple[str | None, float
     """Best-effort ``(ticker, price)`` when the primary plan failed to resolve one.
 
     The dual executor must never let a primary-side planning failure starve the
-    PARTNER wallet. When the primary resolver aborted (thin book, spread cap,
+    member wallets. When the primary resolver aborted (thin book, spread cap,
     transient REST error) we fall back to the whale's OWN stated contract and
-    entry cap so the partner lane can still be planned and submitted. Both values
+    entry cap so the member lanes can still be planned and submitted. Both values
     come from the parsed signal, so nothing is invented.
     """
     ticker = str(getattr(signal, "ticker", "") or "").strip().upper() or None
@@ -374,7 +374,7 @@ _EXTRA_CALL_RE = re.compile(
 
 
 def _force_buttons_for(call_id: Any) -> list[dict[str, str]]:
-    """The two ``⚡ Force 15% Entry`` buttons attached to a held longshot."""
+    """The admin-only ``⚡ Force 15% Entry`` button attached to a held longshot."""
     cid = str(call_id or "").strip()
     if not cid:
         return []
@@ -382,10 +382,6 @@ def _force_buttons_for(call_id: Any) -> list[dict[str, str]]:
         {
             "text": "⚡ Force 15% Entry (Admin)",
             "callback_data": f"{FORCE_CALLBACK_PREFIX}:{ADMIN_ACCOUNT_KEY}:{cid}",
-        },
-        {
-            "text": "⚡ Force 15% Entry (Partner)",
-            "callback_data": f"{FORCE_CALLBACK_PREFIX}:{PARTNER_ACCOUNT_KEY}:{cid}",
         },
     ]
 
@@ -437,14 +433,14 @@ def _hard_max_cents_for(plan: dict[str, Any]) -> int:
 
 
 def _ceiling_cents_for(signal: Any, plan: Any) -> int | None:
-    """Resolve the ACCEPTED CEILING (cents) for a call, for the PARTNER lane.
+    """Resolve the ACCEPTED CEILING (cents) for a call, for the member lanes.
 
     Prefers the primary plan's ``hard_max_price_cents``. When the primary plan
     never resolved a quote (a rejected resolver — the exact case that used to
-    leave the partner with zero slippage), it re-derives the ceiling from the
-    WHALE'S OWN entry cap so the partner still gets a real retry ladder up to
+    leave a member with zero slippage), it re-derives the ceiling from the
+    WHALE'S OWN entry cap so each member still gets a real retry ladder up to
     ``cap + WHALE_SLIPPAGE_CENTS``. Returns ``None`` only when neither is
-    knowable, in which case the partner falls back to its own default.
+    knowable, in which case the member falls back to its own default.
     """
     if isinstance(plan, dict):
         explicit = plan.get("hard_max_price_cents")
@@ -472,11 +468,10 @@ def _ceiling_cents_for(signal: Any, plan: Any) -> int | None:
 def _shipmate_base_plan(result: dict[str, Any]) -> dict[str, Any] | None:
     """Derive the Tier-3 base plan from whichever trusted lane actually fired.
 
-    The PARTNER plan is preferred (it mirrors EVERY whale call). The static
-    SHIPMATE plan is the next preference, then ADMIN. Returns ``None`` when no
+    The static SHIPMATE plan is preferred, then ADMIN. Returns ``None`` when no
     lane produced a usable ticker/price/size, so the fan-out is a no-op.
     """
-    for lane in ("partner", "shipmate", "primary"):
+    for lane in ("shipmate", "primary"):
         plan = result.get(lane)
         if not isinstance(plan, dict):
             continue
@@ -500,18 +495,37 @@ def _shipmate_base_plan(result: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-@dataclass(slots=True)
-class PartnerConfig:
-    """Partner account configuration (credentials come from the environment)."""
-    enabled: bool = False
-    alloc_pct: float = 0.10  # fraction of partner equity per whale signal
+#: Result-dict lane key for vault tenants (their outcomes land in ``result["tenants"]``).
+LANE_TENANT = "tenant"
+#: Static ``.env`` member lanes that always render on the receipt, even when
+#: unconfigured or skipped, so a missing wallet is never silently absent.
+STATIC_MEMBER_LANES: tuple[tuple[str, str], ...] = (
+    ("shipmate", SHIPMATE_ACCOUNT_KEY),
+    ("kaidonno", KAIDONNO_ACCOUNT_KEY),
+)
+
+
+def _static_lane_placeholders(
+    lanes: list[tuple[str, str, Any]], whale: bool
+) -> dict[str, dict[str, Any]]:
+    """Explicit skip outcomes for static member lanes that will NOT fire."""
+    firing = {result_key for result_key, _key, _ex in lanes}
+    out: dict[str, dict[str, Any]] = {}
+    for result_key, _account in STATIC_MEMBER_LANES:
+        if result_key in firing:
+            continue
+        if not whale:
+            out[result_key] = {"status": "skipped", "reason": "standard_tier_primary_only"}
+        else:
+            out[result_key] = {"status": "disabled", "reason": f"{result_key}_not_configured"}
+    return out
 
 
 @dataclass(slots=True)
 class ShipmateConfig:
     """SHIPMATE (Wallet 3, @l1lmanss) configuration from the environment.
 
-    1:1 parity with :class:`PartnerConfig`. ``enabled`` defaults to False so a
+    ``enabled`` defaults to False so a
     deployment without ``KALSHI_SHIPMATE_ENABLED`` never fires the third lane.
     """
     enabled: bool = False
@@ -522,7 +536,7 @@ class ShipmateConfig:
 class KaidonnoConfig:
     """KAIDONNO (Wallet 4, @kaidonno) configuration from the environment.
 
-    1:1 parity with :class:`PartnerConfig`. ``enabled`` defaults to False so a
+    ``enabled`` defaults to False so a
     deployment without ``KALSHI_KAIDONNO_ENABLED`` never fires the fourth lane.
     """
     enabled: bool = False
@@ -613,17 +627,16 @@ def _position_row_matches(row: dict[str, Any], ticker: str) -> bool:
 
 
 class DualKalshiExecutor:
-    """Execute on the primary and partner wallets without cross-contamination.
+    """Execute on the primary wallet and every member wallet, fully isolated.
 
     Primary: every signal, its own budget.
-    Partner: every whale signal, its own budget (skips only when paused/disabled).
+    Members: every whale signal, each on its own budget (skips when paused,
+    disabled or not eligible in the unified tenant tree).
     """
 
     def __init__(
         self,
         primary_client: Any | None = None,
-        partner_config: PartnerConfig | None = None,
-        partner_client: Any = None,
         wallet_config_store: Any = None,
         score_store: Any = None,
         grader_store: Any = None,
@@ -633,19 +646,15 @@ class DualKalshiExecutor:
         kaidonno_client: Any = None,
     ) -> None:
         self.primary_executor = PrimaryKalshiExecutor(client=primary_client)
-        self.partner_config = partner_config or self._config_from_settings()
-        self._partner_client = partner_client
-        self._partner_executor: Any | None = None
-        # Tier-3 SHIPMATE lane (@l1lmanss). Defaults to DISABLED so a deployment
-        # without KALSHI_SHIPMATE_ENABLED is byte-identical to the dual-wallet
-        # engine. When enabled it fires CONCURRENTLY with the PARTNER lane, so
-        # adding the third wallet adds zero serial latency to trade execution.
+        # Static SHIPMATE lane (@l1lmanss). Defaults to DISABLED so a deployment
+        # without KALSHI_SHIPMATE_ENABLED never builds it. When enabled it fires
+        # CONCURRENTLY with every other member lane (zero serial latency).
         self.shipmate_config = shipmate_config or self._shipmate_config_from_settings()
         self._shipmate_client = shipmate_client
         self._shipmate_executor: Any | None = None
         # Tier-4 KAIDONNO lane (@kaidonno). Defaults to DISABLED so a deployment
         # without KALSHI_KAIDONNO_ENABLED is byte-identical. When enabled it fires
-        # CONCURRENTLY with the PARTNER/SHIPMATE lanes (zero serial latency).
+        # CONCURRENTLY with every other member lane (zero serial latency).
         self.kaidonno_config = kaidonno_config or self._kaidonno_config_from_settings()
         self._kaidonno_client = kaidonno_client
         self._kaidonno_executor: Any | None = None
@@ -686,48 +695,6 @@ class DualKalshiExecutor:
             obj = PositionLedger()
             self._position_ledger_obj = obj
         return obj
-
-    @staticmethod
-    def _config_from_settings() -> PartnerConfig:
-        """Read partner config from ``.env``-backed settings (fail-safe default off)."""
-        try:
-            from btc_edge.config import get_settings
-
-            s = get_settings()
-            return PartnerConfig(
-                enabled=bool(s.kalshi_partner_enabled),
-                alloc_pct=float(s.kalshi_partner_alloc_pct or 0.10),
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Partner config unavailable; disabling partner lane: %s", exc)
-            return PartnerConfig(enabled=False)
-
-    def _get_partner_executor(self) -> Any | None:
-        """Lazily build the partner executor. Returns None if unavailable."""
-        if self._partner_executor is not None:
-            return self._partner_executor
-        if not self.partner_config.enabled:
-            return None
-        try:
-            from btc_edge.kings_picks.partner_executor import (
-                PartnerExecutor,
-                build_partner_client,
-            )
-
-            client = self._partner_client or build_partner_client()
-            if client is None:
-                logger.warning("Partner credentials missing; partner lane disabled")
-                return None
-            self._partner_client = client
-            self._partner_executor = PartnerExecutor(
-                client=client,
-                wallet_config_store=self.wallet_config_store,
-                score_store=self.score_store,
-            )
-            return self._partner_executor
-        except Exception as exc:  # noqa: BLE001 - fault isolation
-            logger.error("Failed to initialize partner executor: %s", exc)
-            return None
 
     @staticmethod
     def _shipmate_config_from_settings() -> ShipmateConfig:
@@ -864,6 +831,23 @@ class DualKalshiExecutor:
             except Exception as exc:  # noqa: BLE001 - one dead tenant never blocks the rest
                 logger.error("tenant %s executor build failed: %s", profile.user_id, exc)
         return executors
+
+    def _mirror_lanes(self) -> list[tuple[str, str, Any]]:
+        """Every member lane for a whale call: ``[(result_key, account_key, executor)]``.
+
+        Static ``.env`` wallets report under their own result key; vault tenants
+        report under :data:`LANE_TENANT` and land in ``result["tenants"]``.
+        """
+        lanes: list[tuple[str, str, Any]] = []
+        shipmate = self._get_shipmate_executor()
+        if shipmate is not None:
+            lanes.append(("shipmate", SHIPMATE_ACCOUNT_KEY, shipmate))
+        kaidonno = self._get_kaidonno_executor()
+        if kaidonno is not None:
+            lanes.append(("kaidonno", KAIDONNO_ACCOUNT_KEY, kaidonno))
+        for account_key, executor in self._get_tenant_executors():
+            lanes.append((LANE_TENANT, account_key, executor))
+        return lanes
 
     def _get_skubycx_executor(self) -> Any | None:
         """Backward-compat: the FIRST live-ready tenant executor (or None)."""
@@ -1073,7 +1057,7 @@ class DualKalshiExecutor:
         side: str,
         price: Any,
     ) -> int:
-        """The 15% dollar amount the Shield saved BOTH wallets from risking.
+        """The 15% dollar amount the Shield saved EVERY wallet from risking.
 
         Sizes the blocked call on each wallet exactly as the 15% longshot band
         would have, and sums the wagers that were never placed. Falls back to 15%
@@ -1082,7 +1066,6 @@ class DualKalshiExecutor:
         total = 0
         sizing_keys = [
             ADMIN_ACCOUNT_KEY,
-            PARTNER_ACCOUNT_KEY,
             SHIPMATE_ACCOUNT_KEY,
             KAIDONNO_ACCOUNT_KEY,
         ]
@@ -1153,7 +1136,6 @@ class DualKalshiExecutor:
         price: Any,
         verdict: ArbiterVerdict,
         admin_contracts: int = 0,
-        partner_contracts: int = 0,
         shipmate_contracts: int = 0,
         kaidonno_contracts: int = 0,
         skubycx_contracts: int = 0,
@@ -1174,7 +1156,6 @@ class DualKalshiExecutor:
                 arbiter_decision=verdict.decision,
                 is_extra_call=_is_extra_call(signal),
                 admin_contracts=max(0, int(admin_contracts or 0)),
-                partner_contracts=max(0, int(partner_contracts or 0)),
                 shipmate_contracts=max(0, int(shipmate_contracts or 0)),
                 kaidonno_contracts=max(0, int(kaidonno_contracts or 0)),
                 skubycx_contracts=max(0, int(skubycx_contracts or 0)),
@@ -1188,7 +1169,6 @@ class DualKalshiExecutor:
         ticker: str,
         side: str,
         primary_res: Any = None,
-        partner_res: Any = None,
         shipmate_res: Any = None,
         kaidonno_res: Any = None,
         skubycx_res: Any = None,
@@ -1212,7 +1192,6 @@ class DualKalshiExecutor:
             tenant_filled = self._filled_contracts(skubycx_res)
         filled = (
             self._filled_contracts(primary_res)
-            + self._filled_contracts(partner_res)
             + self._filled_contracts(shipmate_res)
             + self._filled_contracts(kaidonno_res)
             + tenant_filled
@@ -1332,8 +1311,8 @@ class DualKalshiExecutor:
                     ),
                     "ticker": plan.get("ticker"),
                 }
-        # Zero-leakage PRIMARY-account ticker lease. The partner wallet holds its
-        # OWN lease on the same ticker (see partner_executor), so both wallets may
+        # Zero-leakage PRIMARY-account ticker lease. Every member wallet holds its
+        # OWN lease on the same ticker (see its executor), so all wallets may
         # still fire the same whale signal in parallel — but neither account can
         # ever double-submit on the same contract. Released in ``finally``.
         ticker = str(plan.get("ticker") or "")
@@ -1408,7 +1387,7 @@ class DualKalshiExecutor:
             # the ladder defaulted to ``max_slippage_cents=6`` and could never reach
             # the accepted ceiling when the starting ask sat >6c below it — the
             # recurring "no liquidity within 6 cents slippage cap" that blocked the
-            # ADMIN wallet while PARTNER (which passes its full chase) filled the
+            # ADMIN wallet while a member wallet (which passes its full chase) filled the
             # SAME call. Clamp to a positive minimum; the ceiling still bounds every rung.
             _cap_cents = _hard_max_cents_for(plan)
             _chase_cents = max(1, _cap_cents - _pc)
@@ -1546,19 +1525,16 @@ class DualKalshiExecutor:
         """Drop-in replacement for ``KalshiExecutor.execute`` in the alert path.
 
         Returns the PRIMARY outcome dict (so existing alert text / audit logging is
-        unchanged) and attaches the partner outcome under ``"partner"``. Partner
-        problems can never change the primary status.
+        unchanged) and attaches every member lane's outcome. Member problems can
+        never change the primary status.
         """
         combo = await self.execute_whale_signal(signal, alloc_pct=alloc_pct)
         primary = dict(combo.get("primary") or {"status": "error", "error": "no_primary_result"})
-        # ALWAYS surface the PARTNER outcome — including ``skipped`` and
+        # ALWAYS surface every member outcome — including ``skipped`` and
         # ``disabled`` — so the whale card can render the exact reason
-        # (⏸️ Bot OFF / ⚠️ ORDER REJECTED) instead of silently dropping the
-        # second wallet. Dropping the skip reason here is what made the
-        # historical "alerts posted, zero orders" failure invisible.
-        primary["partner"] = combo.get("partner")
-        # Mirror the SHIPMATE lane through the SAME adapter so the whale card can
-        # render its fill/skip/error line exactly like the PARTNER lane.
+        # (⏸️ Bot OFF / ⚠️ ORDER REJECTED) instead of silently dropping a wallet.
+        # Dropping the skip reason here is what made the historical "alerts
+        # posted, zero orders" failure invisible.
         primary["shipmate"] = combo.get("shipmate")
         # Forward the KAIDONNO, legacy SKUBYCX and multi-tenant outcomes too, so
         # the group card AND the per-wallet personal notices see EVERY wallet —
@@ -1601,9 +1577,8 @@ class DualKalshiExecutor:
         signal: KingsSignal,
         *,
         alloc_pct: float | None = None,
-        partner_alloc_pct: float | None = None,
     ) -> dict[str, Any]:
-        """Fire a THE BLACK PEARL on the primary wallet and, if eligible, the partner wallet.
+        """Fire a THE BLACK PEARL on the primary wallet and every eligible member wallet.
 
         The primary plan (ticker + live ask) is resolved once and reused so both
         wallets act on the *same* contract at the *same* reference price.
@@ -1633,7 +1608,6 @@ class DualKalshiExecutor:
             return {
                 "tier": call_tier_of(signal),
                 "primary": {**skip, "account": ADMIN_ACCOUNT_KEY},
-                "partner": {**skip, "account": PARTNER_ACCOUNT_KEY},
                 "shipmate": {**skip, "account": SHIPMATE_ACCOUNT_KEY},
                 "kaidonno": {**skip, "account": KAIDONNO_ACCOUNT_KEY},
                 "ticker": str(getattr(signal, "ticker", "") or "") or None,
@@ -1642,23 +1616,19 @@ class DualKalshiExecutor:
                 "hourly_whale_disabled": True,
             }
         async with whale_execution_lock.hold(hourly=hourly):
-            return await self._execute_whale_signal_locked(
-                signal, alloc_pct=alloc_pct, partner_alloc_pct=partner_alloc_pct
-            )
+            return await self._execute_whale_signal_locked(signal, alloc_pct=alloc_pct)
 
     async def _execute_whale_signal_locked(
         self,
         signal: KingsSignal,
         *,
         alloc_pct: float | None = None,
-        partner_alloc_pct: float | None = None,
     ) -> dict[str, Any]:
         """The serialized body of :meth:`execute_whale_signal`."""
         tier = call_tier_of(signal)
         result: dict[str, Any] = {
             "tier": tier,
             "primary": None,
-            "partner": None,
             "shipmate": None,
             "ticker": None,
             "side": None,
@@ -1667,7 +1637,7 @@ class DualKalshiExecutor:
 
         # 1) Resolve the shared contract reference once (ticker + live ask). This is
         #    the ONLY thing the two wallets share; each account sizes and submits on
-        #    its own. A primary-side failure to plan must NEVER stop the partner.
+        #    its own. A primary-side failure to plan must NEVER stop the members.
         plan: dict[str, Any]
         try:
             plan = await self.primary_executor._plan_order(signal, alloc_pct=alloc_pct)
@@ -1679,7 +1649,7 @@ class DualKalshiExecutor:
         side = plan.get("side") or ("yes" if str(getattr(signal, "side", "yes")) == "yes" else "no")
 
         # 2) When the primary plan failed to resolve a contract, fall back to the
-        #    whale's own stated contract so the PARTNER lane can still fire. This is
+        #    whale's own stated contract so the member lanes can still fire. This is
         #    the fix for "one plan failure = zero orders on BOTH accounts".
         if not ticker or price is None:
             fb_ticker, fb_price = _fallback_contract_reference(signal)
@@ -1688,7 +1658,7 @@ class DualKalshiExecutor:
                 if plan.get("status") != "planned":
                     logger.info(
                         "whale call: primary plan %r for %s; using fallback reference "
-                        "%.4f so the partner lane can still fire",
+                        "%.4f so the member lanes can still fire",
                         plan.get("status") or plan.get("error"),
                         ticker,
                         float(price),
@@ -1700,13 +1670,8 @@ class DualKalshiExecutor:
 
         if not ticker or price is None:
             # Neither account can act without a contract reference. Report the
-            # primary's reason (if any) and make the partner's skip explicit.
+            # primary's reason (if any) and make every member's skip explicit.
             result["primary"] = plan
-            result["partner"] = {
-                "status": "skipped",
-                "reason": "contract_unresolved",
-                "error": str(plan.get("error") or "no ticker/price"),
-            }
             # SHIPMATE is rendered even when NOTHING traded, so the third lane is
             # never silently absent from the receipt.
             result["shipmate"] = {
@@ -1757,15 +1722,8 @@ class DualKalshiExecutor:
                 "arbiter_decision": verdict.decision,
                 "arbiter_failed_gates": list(verdict.failed_gates),
             }
-            result["partner"] = {
-                "status": "skipped",
-                "reason": "arbiter_hold_manual",
-                "account": PARTNER_ACCOUNT_KEY,
-                "arbiter_decision": verdict.decision,
-                "arbiter_failed_gates": list(verdict.failed_gates),
-            }
-            # The shield blocks ALL THREE wallets, so SHIPMATE must appear on the
-            # shielded receipt too — otherwise the card implied a two-wallet bot.
+            # The shield blocks EVERY wallet, so SHIPMATE must appear on the
+            # shielded receipt too.
             result["shipmate"] = {
                 "status": "skipped",
                 "reason": "arbiter_hold_manual",
@@ -1781,7 +1739,7 @@ class DualKalshiExecutor:
                 "arbiter_failed_gates": list(verdict.failed_gates),
             }
             result["tenants"] = {}
-            # One-tap manual override per wallet (the operator forces the 15% cap).
+            # One-tap admin manual override (the operator forces the 15% cap).
             result["force_buttons"] = _force_buttons_for(result["call_id"])
             logger.info(
                 "whale call %s HELD by arbiter (%s) — shield saved %dc on %s",
@@ -1793,7 +1751,7 @@ class DualKalshiExecutor:
             return result
 
         # 4) Plan the ADMIN wallet from the resolved reference. A paused or
-        #    fully-locked ADMIN wallet does NOT stop the PARTNER wallet.
+        #    fully-locked ADMIN wallet does NOT stop the member wallets.
         if plan.get("status") == "planned":
             primary_plan = self._apply_wallet_sizing(
                 {**plan, "tier": tier}, ADMIN_ACCOUNT_KEY, signal
@@ -1847,97 +1805,42 @@ class DualKalshiExecutor:
         if primary_blocked:
             result["primary"] = primary_plan
 
-        # 5) Plan the PARTNER and SHIPMATE wallets independently from the SAME
-        #    reference. Each lane's own state drives its sizing; the primary
-        #    allocation cannot override either mirror wallet.
+        # 5) Plan every MEMBER wallet independently from the SAME reference. Each
+        #    lane's own state drives its sizing; the primary allocation cannot
+        #    override a member. ``_mirror_lanes`` is the ONE source of member
+        #    lanes (static .env wallets + every live-ready vault tenant), so no
+        #    wallet is special-cased in the fan-out below.
         whale = _is_whale_signal(signal)
-        partner_executor = self._get_partner_executor() if whale else None
-        shipmate_executor = self._get_shipmate_executor() if whale else None
-        kaidonno_executor = self._get_kaidonno_executor() if whale else None
-        tenant_executors = self._get_tenant_executors() if whale else []
-        partner_task: Any = None
-        shipmate_task: Any = None
-        kaidonno_task: Any = None
-        tenant_tasks: list[tuple[str, Any]] = []
-        if partner_executor is not None:
-            # Partner-owned state determines sizing; primary allocation cannot override it.
-            partner_task = partner_executor.execute_dunecalls_signal(
-                signal,
-                ticker=str(ticker),
-                price=float(price),
-                tier=tier,
-                alloc_pct=partner_alloc_pct,
-                # The SAME accepted ceiling the primary lane resolved, so the
-                # partner's taker retry ladder can chase the book up to the whale's
-                # own entry cap. Without it the partner is pinned to the starting
-                # ask and a one-cent move reads as "no liquidity".
-                hard_max_price_cents=_ceiling_cents_for(signal, plan),
+        lanes = self._mirror_lanes() if whale else []
+        result.update(_static_lane_placeholders(lanes, whale))
+        ceiling = _ceiling_cents_for(signal, plan)
+        member_tasks: list[tuple[str, str, Any]] = [
+            (
+                result_key,
+                account_key,
+                executor.execute_dunecalls_signal(
+                    signal,
+                    ticker=str(ticker),
+                    price=float(price),
+                    tier=tier,
+                    alloc_pct=None,
+                    # The SAME accepted ceiling the primary lane resolved, so each
+                    # member's taker retry ladder can chase the book up to the
+                    # whale's own entry cap instead of pinning to the first ask.
+                    hard_max_price_cents=ceiling,
+                ),
             )
-        elif not whale:
-            result["partner"] = {"status": "skipped", "reason": "standard_tier_primary_only"}
-        else:
-            result["partner"] = {"status": "disabled", "reason": "partner_not_configured"}
-        if shipmate_executor is not None:
-            # SHIPMATE-owned state determines sizing; identical contract to the
-            # PARTNER lane so the third wallet needs no special-casing.
-            shipmate_task = shipmate_executor.execute_dunecalls_signal(
-                signal,
-                ticker=str(ticker),
-                price=float(price),
-                tier=tier,
-                alloc_pct=None,
-                hard_max_price_cents=_ceiling_cents_for(signal, plan),
-            )
-        elif not whale:
-            result["shipmate"] = {"status": "skipped", "reason": "standard_tier_primary_only"}
-        else:
-            result["shipmate"] = {"status": "disabled", "reason": "shipmate_not_configured"}
-        if kaidonno_executor is not None:
-            # KAIDONNO-owned state determines sizing; identical contract to the
-            # PARTNER/SHIPMATE lanes so the fourth wallet needs no special-casing.
-            kaidonno_task = kaidonno_executor.execute_dunecalls_signal(
-                signal,
-                ticker=str(ticker),
-                price=float(price),
-                tier=tier,
-                alloc_pct=None,
-                hard_max_price_cents=_ceiling_cents_for(signal, plan),
-            )
-        elif not whale:
-            result["kaidonno"] = {"status": "skipped", "reason": "standard_tier_primary_only"}
-        else:
-            result["kaidonno"] = {"status": "disabled", "reason": "kaidonno_not_configured"}
-        if tenant_executors:
-            # Each full-tier tenant owns its sizing/state; identical contract to the
-            # PARTNER/SHIPMATE/KAIDONNO lanes so tenants need no special-casing.
-            for account_key, tenant_executor in tenant_executors:
-                tenant_tasks.append(
-                    (
-                        account_key,
-                        tenant_executor.execute_dunecalls_signal(
-                            signal,
-                            ticker=str(ticker),
-                            price=float(price),
-                            tier=tier,
-                            alloc_pct=None,
-                            hard_max_price_cents=_ceiling_cents_for(signal, plan),
-                        ),
-                    )
-                )
-        elif not whale:
-            result["tenants"] = {}
-        else:
-            result["tenants"] = {}
+            for result_key, account_key, executor in lanes
+        ]
 
-        # 6) Submit lanes in STRICT PRIORITY ORDER: PRIMARY FIRST, then the two
-        #    mirror wallets CONCURRENTLY. The ADMIN/Primary account owns whale-call
-        #    priority, so its order is transmitted and acknowledged BEFORE the
-        #    mirror lanes are even scheduled. PARTNER and SHIPMATE then run under
-        #    ONE ``asyncio.gather(..., return_exceptions=True)``, so adding the
-        #    third wallet adds ZERO serial latency to the second. Fault isolation
-        #    is preserved: every leg is wrapped so one wallet's exception can
-        #    never change another's status.
-        if partner_task is None and shipmate_task is None and kaidonno_task is None and not tenant_tasks:
+        # 6) Submit in STRICT PRIORITY ORDER: PRIMARY FIRST, then every member
+        #    lane CONCURRENTLY under ONE ``asyncio.gather(return_exceptions=True)``.
+        #    The member coroutines have NOT started yet (a coroutine only runs
+        #    when awaited), so the ADMIN order is transmitted and acknowledged
+        #    before any member lane is scheduled. One wallet's exception can never
+        #    change another's status.
+        if not member_tasks:
+            result["tenants"] = {}
             if primary_blocked:
                 return result
             primary_res: Any = await self._submit_primary(primary_plan)
@@ -1958,10 +1861,6 @@ class DualKalshiExecutor:
         if primary_blocked:
             primary_res = primary_plan
         else:
-            # PRIMARY-FIRST SEQUENCING. ``partner_task``/``shipmate_task`` are
-            # coroutines that have NOT started yet (a coroutine only runs when
-            # awaited), so awaiting the primary leg here genuinely transmits and
-            # acknowledges the ADMIN order before either mirror lane is scheduled.
             try:
                 primary_res = await self._submit_primary(primary_plan)
             except Exception as exc:  # noqa: BLE001 - fault isolation
@@ -1969,104 +1868,38 @@ class DualKalshiExecutor:
             if not isinstance(primary_res, BaseException):
                 self._record_open(primary_plan, primary_res, ADMIN_ACCOUNT_KEY)
 
-        # Mirror lanes fire CONCURRENTLY under one gather. ``None`` slots are
-        # dropped so the gather only ever awaits real coroutines.
-        static_lanes = [
-            (name, coro)
-            for name, coro in (
-                ("partner", partner_task),
-                ("shipmate", shipmate_task),
-                ("kaidonno", kaidonno_task),
-            )
-            if coro is not None
-        ]
-        tenant_lanes = [(f"tenant:{key}", coro) for key, coro in tenant_tasks if coro is not None]
-        active_lanes = static_lanes + tenant_lanes
-        lane_results: dict[str, Any] = {}
-        if active_lanes:
-            gathered = await asyncio.gather(
-                *(coro for _, coro in active_lanes), return_exceptions=True
-            )
-            for (name, _), item in zip(active_lanes, gathered, strict=False):
-                lane_results[name] = item
-        partner_res: Any = lane_results.get("partner")
-        shipmate_res: Any = lane_results.get("shipmate")
-        kaidonno_res: Any = lane_results.get("kaidonno")
+        gathered = await asyncio.gather(
+            *(coro for _, _, coro in member_tasks), return_exceptions=True
+        )
 
         if isinstance(primary_res, BaseException):
             logger.error("Primary execution failed: %s", primary_res)
             result["primary"] = {"status": "error", "error": str(primary_res)[:160]}
         else:
             result["primary"] = primary_res
-        if "partner" in lane_results:
-            if isinstance(partner_res, BaseException):
-                logger.error("Partner execution failed (fault-isolated): %s", partner_res)
-                result["partner"] = {
-                    "status": "error",
-                    "error": str(partner_res)[:160],
-                    "reason": "fault_isolated",
-                }
-            else:
-                result["partner"] = partner_res
-        if "shipmate" in lane_results:
-            if isinstance(shipmate_res, BaseException):
-                logger.error(
-                    "Shipmate execution failed (fault-isolated): %s", shipmate_res
-                )
-                result["shipmate"] = {
-                    "status": "error",
-                    "error": str(shipmate_res)[:160],
-                    "reason": "fault_isolated",
-                }
-            else:
-                # The SHIPMATE executor writes its own OPEN ledger row on a fill,
-                # exactly like the PARTNER executor, so no duplicate write here.
-                result["shipmate"] = shipmate_res
-        if "kaidonno" in lane_results:
-            if isinstance(kaidonno_res, BaseException):
-                logger.error(
-                    "Kaidonno execution failed (fault-isolated): %s", kaidonno_res
-                )
-                result["kaidonno"] = {
-                    "status": "error",
-                    "error": str(kaidonno_res)[:160],
-                    "reason": "fault_isolated",
-                }
-            else:
-                # The KAIDONNO executor writes its own OPEN ledger row on a fill,
-                # exactly like the PARTNER/SHIPMATE executors.
-                result["kaidonno"] = kaidonno_res
         tenant_outcomes: dict[str, Any] = {}
-        for account_key, _coro in tenant_tasks:
-            name = f"tenant:{account_key}"
-            if name not in lane_results:
-                continue
-            item = lane_results[name]
+        for (result_key, account_key, _coro), item in zip(member_tasks, gathered, strict=True):
             if isinstance(item, BaseException):
-                logger.error(
-                    "Tenant %s execution failed (fault-isolated): %s", account_key, item
+                logger.error("%s execution failed (fault-isolated): %s", account_key, item)
+                item = {"status": "error", "error": str(item)[:160], "reason": "fault_isolated"}
+            elif isinstance(item, dict):
+                # Read-only diagnostic: a member that planned but skipped is never
+                # a silent mystery on the next whale call. Each member executor
+                # writes its own OPEN ledger row on a fill (no duplicate write).
+                logger.info(
+                    "member outcome %s: status=%s reason=%s error=%s",
+                    account_key,
+                    item.get("status"),
+                    item.get("reason") or "",
+                    item.get("error") or "",
                 )
-                tenant_outcomes[account_key] = {
-                    "status": "error",
-                    "error": str(item)[:160],
-                    "reason": "fault_isolated",
-                }
-            else:
-                # Each tenant executor writes its own OPEN ledger row on a fill,
-                # exactly like the PARTNER/SHIPMATE/KAIDONNO executors.
+            if result_key == LANE_TENANT:
                 tenant_outcomes[account_key] = item
-                # Read-only diagnostic: surface each tenant's outcome (status +
-                # reason/error) so a tenant that planned but skipped is never a
-                # silent mystery on the next whale call.
-                if isinstance(item, dict):
-                    logger.info(
-                        "tenant outcome %s: status=%s reason=%s error=%s",
-                        account_key,
-                        item.get("status"),
-                        item.get("reason") or "",
-                        item.get("error") or "",
-                    )
+            else:
+                result[result_key] = item
         result["tenants"] = tenant_outcomes
+        shipmate_res: Any = result.get("shipmate")
+        kaidonno_res: Any = result.get("kaidonno")
         # 7) TIER-3 SHIPMATE POOL FAN-OUT (dynamic multi-tenant members). Runs only
         #    AFTER the Admin, Partner and static Shipmate lanes
         #    have been transmitted and acknowledged, so a slow, dead or broke
@@ -2109,7 +1942,6 @@ class DualKalshiExecutor:
             price=price,
             verdict=verdict,
             admin_contracts=self._filled_contracts(primary_res),
-            partner_contracts=self._filled_contracts(partner_res),
             shipmate_contracts=self._filled_contracts(shipmate_res),
             kaidonno_contracts=self._filled_contracts(kaidonno_res),
             skubycx_contracts=sum(
@@ -2124,7 +1956,6 @@ class DualKalshiExecutor:
             ticker=str(ticker),
             side=side,
             primary_res=primary_res,
-            partner_res=partner_res,
             shipmate_res=shipmate_res,
             kaidonno_res=kaidonno_res,
             skubycx_res=tenant_outcomes,
@@ -2143,7 +1974,7 @@ class DualKalshiExecutor:
         """Return ``{account_key: client}`` for every ENABLED wallet.
 
         ADMIN is always present (the primary executor owns the primary client);
-        PARTNER and SHIPMATE appear only when their lane is enabled and their
+        SHIPMATE and KAIDONNO appear only when their lane is enabled and their
         credentials resolve. A missing lane is reported as ``disabled`` in the
         exit payload instead of raising — one dead wallet must never block the
         other two from closing.
@@ -2160,13 +1991,6 @@ class DualKalshiExecutor:
                     client = None
             if client is not None:
                 clients[ADMIN_ACCOUNT_KEY] = client
-        try:
-            partner = self._get_partner_executor()
-        except Exception as exc:  # noqa: BLE001 - fault isolation
-            logger.warning("Partner lane unavailable for exit: %s", exc)
-            partner = None
-        if partner is not None and getattr(partner, "client", None) is not None:
-            clients[PARTNER_ACCOUNT_KEY] = partner.client
         try:
             shipmate = self._get_shipmate_executor()
         except Exception as exc:  # noqa: BLE001 - fault isolation
@@ -2303,7 +2127,6 @@ class DualKalshiExecutor:
         active: dict[str, Any] = {}
         static_accounts = (
             ADMIN_ACCOUNT_KEY,
-            PARTNER_ACCOUNT_KEY,
             SHIPMATE_ACCOUNT_KEY,
             KAIDONNO_ACCOUNT_KEY,
         )
@@ -2352,7 +2175,7 @@ class DualKalshiExecutor:
             {
                 key: (val or {}).get("status")
                 for key, val in result.items()
-                if key in ("admin", "partner", "shipmate", "kaidonno") and isinstance(val, dict)
+                if key in ("admin", "shipmate", "kaidonno") and isinstance(val, dict)
             },
         )
         return result
@@ -2382,7 +2205,6 @@ class DualKalshiExecutor:
                 isinstance(leg, dict) and leg.get("status") in ("filled", "partial")
                 for leg in (
                     exit_result.get("admin"),
-                    exit_result.get("partner"),
                     exit_result.get("shipmate"),
                     exit_result.get("kaidonno"),
                 )
@@ -2454,12 +2276,12 @@ class DualKalshiExecutor:
             return
         ticker = str((exit_result or {}).get("ticker") or "").strip()
         parent_call_id = make_call_id(ticker, prior_side) if ticker else ""
-        # The entry payload exposes per-wallet legs under admin/partner/shipmate/
-        # kaidonno (and user_* tenant lanes); stamp each filled leg.
+        # The entry payload exposes per-wallet legs under admin/shipmate/kaidonno
+        # (and user_* tenant lanes); stamp each filled leg.
         for account, leg in (entry or {}).items():
             if not isinstance(leg, dict):
                 continue
-            if not str(account).startswith(("admin", "partner", "shipmate", "kaidonno", "user_")):
+            if not str(account).startswith(("admin", "shipmate", "kaidonno", "user_")):
                 continue
             if leg.get("status") not in ("filled", "executed", "placed", "acknowledged"):
                 continue
@@ -2776,7 +2598,7 @@ class DualKalshiExecutor:
     ) -> dict[str, Any]:
         """The serialized body of :meth:`force_longshot_entry`.
 
-        The operator taps ``⚡ Force 15% Entry (Admin|Partner)`` after the
+        The operator taps ``⚡ Force 15% Entry (Admin)`` after the
         Micro-Arbiter returned ``HOLD_MANUAL``. The contract, side and entry price
         are read back from the grader row, so the override trades EXACTLY what the
         shield blocked; the wager is re-sized on the hard-capped 15% longshot band
@@ -2786,7 +2608,7 @@ class DualKalshiExecutor:
         """
         cid = str(call_id or "").strip()
         acct = str(account_key or "").strip().upper()
-        if acct not in (ADMIN_ACCOUNT_KEY, PARTNER_ACCOUNT_KEY):
+        if acct != ADMIN_ACCOUNT_KEY:
             return {"status": "error", "error": f"unknown account {acct!r}", "call_id": cid}
 
         row: dict[str, Any] | None = None
@@ -2832,58 +2654,42 @@ class DualKalshiExecutor:
             "arbiter_decision": "FORCED_MANUAL",
         }
 
-        if acct == ADMIN_ACCOUNT_KEY:
-            try:
-                client = self.primary_executor._ensure_client()
-            except Exception as exc:  # noqa: BLE001 - fail closed
-                logger.error("force: primary client unavailable: %s", exc)
-                client = None
-            if client is None:
-                return {**result, "status": "error", "error": "no primary client"}
-            try:
-                equity, cash = await fetch_equity(client)
-            except Exception as exc:  # noqa: BLE001 - fail closed, never raise
-                logger.warning("force: equity fetch failed: %s", exc)
-                equity, cash = 0.0, 0.0
-            plan = self._apply_wallet_sizing(
-                {
-                    "status": "planned",
-                    "ticker": ticker,
-                    "side": side,
-                    "price": price,
-                    "contracts": 0,
-                    "tier": TIER_LONGSHOT,
-                    # Force the whale's own cap + slippage as the ceiling so the
-                    # forced taker ladder can actually cross the book.
-                    "hard_max_price_cents": _ceiling_cents_for(signal, None),
-                    "equity_usd": round(float(equity or 0.0), 2),
-                    "cash_usd": round(float(cash or 0.0), 2),
-                    "_client": client,
-                    "forced_override": True,
-                },
-                ADMIN_ACCOUNT_KEY,
-                signal,
-            )
-            if plan.get("status") != "planned":
-                return {**result, "status": "skipped", "primary": plan}
-            outcome = await self._submit_primary(plan)
-            self._record_open(plan, outcome, ADMIN_ACCOUNT_KEY)
-            result["primary"] = outcome
-        else:
-            partner_executor = self._get_partner_executor()
-            if partner_executor is None:
-                return {**result, "status": "error", "error": "partner_not_configured"}
-            outcome = await partner_executor.execute_dunecalls_signal(
-                signal,
-                ticker=ticker,
-                price=price,
-                tier=TIER_LONGSHOT,
-                alloc_pct=LONGSHOT_ALLOC_PCT,
-                # Forced entries get the whale's own cap + slippage ceiling so the
-                # taker ladder can cross the book instead of sitting at one price.
-                hard_max_price_cents=_ceiling_cents_for(signal, None),
-            )
-            result["partner"] = outcome
+        try:
+            client = self.primary_executor._ensure_client()
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            logger.error("force: primary client unavailable: %s", exc)
+            client = None
+        if client is None:
+            return {**result, "status": "error", "error": "no primary client"}
+        try:
+            equity, cash = await fetch_equity(client)
+        except Exception as exc:  # noqa: BLE001 - fail closed, never raise
+            logger.warning("force: equity fetch failed: %s", exc)
+            equity, cash = 0.0, 0.0
+        plan = self._apply_wallet_sizing(
+            {
+                "status": "planned",
+                "ticker": ticker,
+                "side": side,
+                "price": price,
+                "contracts": 0,
+                "tier": TIER_LONGSHOT,
+                # Force the whale's own cap + slippage as the ceiling so the
+                # forced taker ladder can actually cross the book.
+                "hard_max_price_cents": _ceiling_cents_for(signal, None),
+                "equity_usd": round(float(equity or 0.0), 2),
+                "cash_usd": round(float(cash or 0.0), 2),
+                "_client": client,
+                "forced_override": True,
+            },
+            ADMIN_ACCOUNT_KEY,
+            signal,
+        )
+        if plan.get("status") != "planned":
+            return {**result, "status": "skipped", "primary": plan}
+        outcome = await self._submit_primary(plan)
+        self._record_open(plan, outcome, ADMIN_ACCOUNT_KEY)
+        result["primary"] = outcome
 
         # Re-file the row as an APPROVED call so the Grader grades the actual fill.
         self._record_grader(
@@ -2898,7 +2704,6 @@ class DualKalshiExecutor:
                 reason="manual force override",
             ),
             admin_contracts=self._filled_contracts(result.get("primary")),
-            partner_contracts=self._filled_contracts(result.get("partner")),
             kaidonno_contracts=self._filled_contracts(result.get("kaidonno")),
             skubycx_contracts=sum(
                 self._filled_contracts(o)
@@ -2912,49 +2717,43 @@ class DualKalshiExecutor:
         signal: KingsSignal,
         *,
         alloc_pct: float | None = None,
-        partner_alloc_pct: float | None = None,
     ) -> dict[str, Any]:
-        """Dry-run both wallets: resolve ticker/price/sizing, transmit nothing."""
+        """Dry-run the primary and every member lane: size everything, transmit nothing."""
         tier = call_tier_of(signal)
         primary_plan = await self.primary_executor._plan_order(signal, alloc_pct=alloc_pct)
         # Mirror the live path: apply the ADMIN wallet's locked-bankroll settings.
         primary_plan = self._apply_wallet_sizing(primary_plan, ADMIN_ACCOUNT_KEY, signal)
-        result: dict[str, Any] = {"tier": tier, "primary": primary_plan, "partner": None}
+        result: dict[str, Any] = {"tier": tier, "primary": primary_plan, "tenants": {}}
         if not _is_whale_signal(signal):
-            result["partner"] = {"status": "skipped", "reason": "standard_tier_primary_only"}
             return result
-
-        partner_executor = self._get_partner_executor()
-        if partner_executor is None:
-            result["partner"] = {"status": "disabled", "reason": "partner_not_configured"}
-            return result
-
         ticker = primary_plan.get("ticker") or getattr(signal, "ticker", None)
         price = primary_plan.get("price")
         if price is None:
             price = getattr(signal, "max_entry_price", None)
         if not ticker or price is None:
-            result["partner"] = {"status": "skipped", "reason": "unresolved_contract"}
+            result["members"] = {"status": "skipped", "reason": "unresolved_contract"}
             return result
-
-        resolved_alloc = None  # partner-owned allocation settings
-        try:
-            result["partner"] = await partner_executor.plan_dunecalls_signal(
-                signal,
-                ticker=str(ticker),
-                price=float(price),
-                tier=tier,
-                alloc_pct=resolved_alloc,
-                # Mirror the live path so a dry-run shows the same ceiling.
-                hard_max_price_cents=_ceiling_cents_for(signal, primary_plan),
-            )
-        except Exception as exc:  # noqa: BLE001 - fault isolation
-            logger.error("Partner planning failed (fault-isolated): %s", exc)
-            result["partner"] = {
-                "status": "error",
-                "error": str(exc)[:160],
-                "reason": "fault_isolated",
-            }
+        for result_key, account_key, executor in self._mirror_lanes():
+            planner = getattr(executor, "plan_dunecalls_signal", None)
+            if planner is None:
+                continue
+            try:
+                outcome: Any = await planner(
+                    signal,
+                    ticker=str(ticker),
+                    price=float(price),
+                    tier=tier,
+                    alloc_pct=None,
+                    # Mirror the live path so a dry-run shows the same ceiling.
+                    hard_max_price_cents=_ceiling_cents_for(signal, primary_plan),
+                )
+            except Exception as exc:  # noqa: BLE001 - fault isolation
+                logger.error("%s planning failed (fault-isolated): %s", account_key, exc)
+                outcome = {"status": "error", "error": str(exc)[:160], "reason": "fault_isolated"}
+            if result_key == LANE_TENANT:
+                result["tenants"][account_key] = outcome
+            else:
+                result[result_key] = outcome
         return result
 
 

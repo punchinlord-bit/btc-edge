@@ -1,6 +1,6 @@
 """Interactive Telegram Control Panel for the SHIPMATE wallet (@l1lmanss).
 
-1:1 parity with :mod:`btc_edge.kings_picks.partner_control_panel`:
+Static-wallet operator panel:
 - Auto-registration when the SHIPMATE messages ``/shipmate`` or ``/start``
 - Live balance display from its OWN Kalshi wallet
 - Toggle autonomous trading ON/OFF
@@ -199,7 +199,7 @@ async def handle_shipmate_callback(
     ``store`` defaults to the process-wide ``ShipmateStateStore``; tests may
     inject an isolated one so they never touch the live shipmate state file.
     """
-    del chat_id, send_message  # accepted for parity with the partner handler
+    del chat_id, send_message  # accepted for a uniform panel-handler signature
     if not callback_data.startswith(S_CALLBACK_PREFIX):
         return "❌ Invalid callback data"
 

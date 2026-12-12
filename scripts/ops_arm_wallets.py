@@ -1,7 +1,7 @@
 """Arm every execution wallet for live trading and print the DB truth.
 
 The engine refuses to transmit on an account whose ``wallet_configs.bot_enabled``
-is 0. This script flips ADMIN / PARTNER / SHIPMATE to ``bot_enabled=1`` through
+is 0. This script flips ADMIN / SHIPMATE to ``bot_enabled=1`` through
 the *production* ``WalletConfigStore`` API (never raw SQL), then re-reads the
 SQLite table so the operator sees exactly what the engine sees.
 
@@ -24,13 +24,12 @@ if str(ROOT / "src") not in sys.path:
 
 from btc_edge.kings_picks.wallet_store import (  # noqa: E402
     ADMIN_ACCOUNT_KEY,
-    PARTNER_ACCOUNT_KEY,
     SHIPMATE_ACCOUNT_KEY,
     DEFAULT_WALLET_DB_PATH,
     WalletConfigStore,
 )
 
-ACCOUNTS = (ADMIN_ACCOUNT_KEY, PARTNER_ACCOUNT_KEY, SHIPMATE_ACCOUNT_KEY)
+ACCOUNTS = (ADMIN_ACCOUNT_KEY, SHIPMATE_ACCOUNT_KEY)
 
 
 def main() -> int:

@@ -97,7 +97,6 @@ from btc_edge.kings_picks.state import (
 )
 from btc_edge.kings_picks.wallet_store import (
     ADMIN_ACCOUNT_KEY,
-    PARTNER_ACCOUNT_KEY,
     make_call_id,
     whale_hourly_enabled,
 )
@@ -1068,7 +1067,6 @@ class DiscordKingsListener:
             isinstance(leg, dict) and leg.get("status") == "filled"
             for leg in (
                 exit_result.get("admin"),
-                exit_result.get("partner"),
                 exit_result.get("shipmate"),
                 exit_result.get("kaidonno"),
             )
@@ -1223,7 +1221,7 @@ class DiscordKingsListener:
             live_allowed = False
 
         # 🕒 1H WHALE GATE. An hourly (KXBTCD) Whale Call is skipped for BOTH the
-        # ADMIN and PARTNER wallets while the operator's 1H toggle is OFF. This is
+        # ADMIN and member wallets while the operator's 1H toggle is OFF. This is
         # enforced HERE — before contract resolution, before KINGS_PREEMPTION, and
         # before any balance read or order — so a disabled hourly call can never
         # stand the baseline 15m engine down or touch the bankroll. The default is
@@ -1423,11 +1421,10 @@ class DiscordKingsListener:
                 text_alert = royal_whale_alert(
                     signal, display_ticker, float(wager), int(contracts), float(fill),
                     outcome.get("status", ""), outcome.get("order_id"),
-                    partner=outcome.get("partner"),
                     call_family=self._call_family_of(signal, outcome, call_tier),
                     # The STATIC third wallet (@l1lmanss) must render its own line
                     # with its real fill/skip outcome — it was omitted here, which
-                    # is why the receipt showed ADMIN + PARTNER only.
+                    # is why the receipt once showed only two wallets.
                     shipmate=outcome.get("shipmate"),
                     # ONE consolidated Tier-3 line — never a message per member.
                     shipmates=outcome.get("shipmates"),
@@ -1539,12 +1536,8 @@ class DiscordKingsListener:
         # routed to the affected user's Private DM (see ``_send_strike_selector``).
         try:
             _primary_outcome = outcome if isinstance(outcome, dict) else None
-            _partner_outcome = (
-                outcome.get("partner") if isinstance(outcome, dict) else None
-            )
             roster = format_group_roster(
                 _primary_outcome,
-                _partner_outcome,
                 shipmate=outcome.get("shipmate") if isinstance(outcome, dict) else None,
                 kaidonno=outcome.get("kaidonno") if isinstance(outcome, dict) else None,
                 skubycx=outcome.get("skubycx") if isinstance(outcome, dict) else None,
@@ -1678,14 +1671,13 @@ class DiscordKingsListener:
             if banner:
                 blocks.append(banner)
         if _is_extra_call_signal(signal):
-            partner = outcome.get("partner") if isinstance(outcome, dict) else None
             shipmate = outcome.get("shipmate") if isinstance(outcome, dict) else None
             kaidonno = outcome.get("kaidonno") if isinstance(outcome, dict) else None
             skubycx = outcome.get("skubycx") if isinstance(outcome, dict) else None
             tenants = outcome.get("tenants") if isinstance(outcome, dict) else None
             try:
                 receipt = dual_execution_receipt(
-                    outcome, partner, shipmate=shipmate, kaidonno=kaidonno,
+                    outcome, shipmate=shipmate, kaidonno=kaidonno,
                     skubycx=skubycx, tenants=tenants,
                 )
             except Exception:  # noqa: BLE001 - decorative only
@@ -1784,20 +1776,19 @@ class DiscordKingsListener:
 
         ``execution_failures`` already knows which accounts genuinely traded vs.
         skipped/rejected. When it returns anything, the operator gets the receipt
-        lines, the human reason per account, and the raw primary/partner outcome
+        lines, the human reason per account, and the raw primary/member outcome
         dicts (including Kalshi's ``error`` text) so a rejected entry is never a
         mystery. Telemetry failures are swallowed — alerting must never crash the
         listener.
         """
         if not isinstance(outcome, dict):
             return
-        partner = outcome.get("partner")
         shipmate = outcome.get("shipmate")
         kaidonno = outcome.get("kaidonno")
         skubycx = outcome.get("skubycx")
         tenants = outcome.get("tenants")
         try:
-            failures = execution_failures(outcome, partner, shipmate, kaidonno, skubycx, tenants)
+            failures = execution_failures(outcome, shipmate, kaidonno, skubycx, tenants)
         except Exception as exc:  # noqa: BLE001 - telemetry must never crash the listener
             logger.warning("kings listener: execution_failures raised: %s", exc)
             return
@@ -1844,7 +1835,7 @@ class DiscordKingsListener:
         # "EXECUTION FAILURE" made the operator read a protective skip as breakage.
         #
         # ONE lane skipping must NEVER brand a call that DID fire as a failure: a
-        # PARTNER balance skip alongside a filled ADMIN is a partial fill, not an
+        # member balance skip alongside a filled ADMIN is a partial fill, not an
         # execution failure. The failure header is reserved for "no lane traded".
         def _lane_filled(lane: Any) -> bool:
             if not isinstance(lane, dict):
@@ -1861,7 +1852,7 @@ class DiscordKingsListener:
             _lane_filled(v) for v in (tenants or {}).values()
         ) if isinstance(tenants, dict) else False
         any_filled = any(
-            _lane_filled(lane) for lane in (outcome, partner, shipmate, kaidonno, skubycx)
+            _lane_filled(lane) for lane in (outcome, shipmate, kaidonno, skubycx)
         ) or tenant_filled
         if shielded:
             header = "🛡️ WHALE CALL SHIELDED (manual review)"
@@ -1877,7 +1868,7 @@ class DiscordKingsListener:
             f"📜 Contract: {ticker or '(unresolved ticker)'}",
             "━━━━━━━━━━━━━━━━━━━━━━",
             "🏦 Live Execution Receipt:",
-            dual_execution_receipt(primary=outcome, partner=partner, shipmate=shipmate, kaidonno=kaidonno, skubycx=skubycx, tenants=tenants),
+            dual_execution_receipt(primary=outcome, shipmate=shipmate, kaidonno=kaidonno, skubycx=skubycx, tenants=tenants),
             "━━━━━━━━━━━━━━━━━━━━━━",
             detail_label,
         ]
@@ -1885,8 +1876,6 @@ class DiscordKingsListener:
         lines.append("")
         lines.append("🧾 Lane outcomes:")
         lines.append(f"• ADMIN  → {_lane_summary(outcome)}")
-        if partner is not None:
-            lines.append(f"• PARTNER → {_lane_summary(partner)}")
         if shipmate is not None:
             lines.append(f"• ⚓ SHIPMATE (@l1lmanss) → {_lane_summary(shipmate)}")
         if kaidonno is not None:
@@ -2234,7 +2223,6 @@ class DiscordKingsListener:
                 family_stats=stats,
                 overall=overall,
                 admin_payout=self._account_payout(ADMIN_ACCOUNT_KEY),
-                partner_payout=self._account_payout(PARTNER_ACCOUNT_KEY),
                 shipmate_payout=self._account_payout("SHIPMATE"),
                 kaidonno_payout=self._account_payout("KAIDONNO"),
                 skubycx_payout=self._account_payout(SKUBCYCX_ACCOUNT_KEY),
@@ -2306,7 +2294,6 @@ class DiscordKingsListener:
                 family_stats=stats,
                 overall=overall,
                 admin_payout=self._account_payout(ADMIN_ACCOUNT_KEY),
-                partner_payout=self._account_payout(PARTNER_ACCOUNT_KEY),
                 shipmate_payout=self._account_payout("SHIPMATE"),
                 kaidonno_payout=self._account_payout("KAIDONNO"),
                 skubycx_payout=self._account_payout(SKUBCYCX_ACCOUNT_KEY),
@@ -2347,7 +2334,6 @@ class DiscordKingsListener:
         try:
             receipt = dual_execution_receipt(
                 outcome,
-                outcome.get("partner"),
                 shipmate=outcome.get("shipmate") if isinstance(outcome, dict) else None,
                 kaidonno=outcome.get("kaidonno") if isinstance(outcome, dict) else None,
                 skubycx=outcome.get("skubycx") if isinstance(outcome, dict) else None,
@@ -2402,7 +2388,6 @@ class DiscordKingsListener:
         try:
             receipt = dual_execution_receipt(
                 outcome,
-                outcome.get("partner"),
                 shipmate=outcome.get("shipmate") if isinstance(outcome, dict) else None,
                 kaidonno=outcome.get("kaidonno") if isinstance(outcome, dict) else None,
                 skubycx=outcome.get("skubycx") if isinstance(outcome, dict) else None,

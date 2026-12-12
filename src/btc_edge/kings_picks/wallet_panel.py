@@ -8,8 +8,8 @@ by :func:`btc_edge.telegram_routing.guard_outbound_chat`.
 
 Access control lives in :mod:`btc_edge.kings_picks.rbac`:
 
-* ADMIN -> both ``ADMIN`` and ``PARTNER`` wallets
-* PARTNER -> the ``PARTNER`` wallet only
+* ADMIN -> every wallet
+* a member -> their OWN wallet only
 """
 
 from __future__ import annotations
@@ -24,7 +24,6 @@ from btc_edge.kings_picks.wallet_store import (
     ADMIN_ACCOUNT_KEY,
     KAIDONNO_ACCOUNT_KEY,
     KRAKEN_BOUNDS_PRESETS,
-    PARTNER_ACCOUNT_KEY,
     SHIPMATE_ACCOUNT_KEY,
     SHARK_HOURLY_SCALE_CHOICES,
     SHARK_SCALE_CHOICES,
@@ -83,17 +82,6 @@ def _account_keys_for(identity: rbac.Identity) -> tuple[str, ...]:
 async def _account_balance(account_key: str) -> float | None:
     """Live equity for ``account_key`` (None when unavailable/offline)."""
     try:
-        if account_key == PARTNER_ACCOUNT_KEY:
-            from btc_edge.kings_picks.partner_executor import (
-                build_partner_client,
-                partner_fetch_balance,
-            )
-
-            client = build_partner_client()
-            if client is None:
-                return None
-            equity, _cash = await partner_fetch_balance(client)
-            return float(equity)
         # SHIPMATE (Wallet 3) resolves its OWN Kalshi balance — never the admin's.
         if account_key == SHIPMATE_ACCOUNT_KEY:
             from btc_edge.kings_picks.shipmate_wallet import (
@@ -238,7 +226,7 @@ def shark_button_rows(account_key: str) -> list[list[dict[str, str]]]:
     Telegram (5% -> 10% -> 25% -> 50% -> 100%) while it is still in trial.
 
     Every label shows the CURRENT state and every payload carries the OPPOSITE
-    action, so one tap flips it. Widest payload is ``s_cfg:h1scale:PARTNER:100``
+    action, so one tap flips it. Widest payload is ``s_cfg:h1scale:SHIPMATE:100``
     at 27 bytes — comfortably under Telegram's 64-byte ceiling.
     """
     key = str(account_key or ADMIN_ACCOUNT_KEY).strip().upper()
