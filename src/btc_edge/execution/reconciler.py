@@ -354,6 +354,42 @@ def human_manual_from_file(path: str = "data/manual_trades.jsonl") -> dict[str, 
     return {"wins": wins, "losses": losses, "pnl": round(pnl, 2)}
 
 
+def parse_fills_cutoff(payload: Any) -> float | None:
+    """Epoch seconds from a ``/historical/cutoff`` payload (fills/trades key first).
+
+    Accepts epoch seconds, epoch ms or ISO-8601 strings; ``None`` when nothing
+    parseable is present (the caller then skips the historical path entirely).
+    """
+    if not isinstance(payload, dict):
+        return None
+
+    def _ts(v: Any) -> float | None:
+        if isinstance(v, (int, float)) and v > 0:
+            return float(v) / 1000.0 if v > 1e11 else float(v)
+        if isinstance(v, str) and v.strip():
+            from datetime import datetime
+
+            try:
+                return datetime.fromisoformat(v.strip().replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                try:
+                    return _ts(float(v))
+                except ValueError:
+                    return None
+        return None
+
+    flat = dict(payload)
+    for k in ("cutoff", "historical_cutoff"):
+        if isinstance(flat.get(k), dict):
+            flat.update(flat.pop(k))
+    preferred = [v for k, v in flat.items() if any(t in k.lower() for t in ("fill", "trade"))]
+    for v in preferred + list(flat.values()):
+        t = _ts(v)
+        if t is not None:
+            return t
+    return None
+
+
 class KalshiReconciler:
     """Fetches live + historical Kalshi records and builds the attribution report."""
 
@@ -361,18 +397,64 @@ class KalshiReconciler:
         self.client = client
         self.cursor = cursor_store if cursor_store is not None else SettlementCursorStore()
 
+    #: How long a /historical/cutoff answer is reused, and how long the historical
+    #: path stays off after the endpoint answers 404 (negative cache).
+    CUTOFF_TTL_S = 3600.0
+    HISTORICAL_OFF_AFTER_404_S = 6 * 3600.0
+
+    async def _historical_fills_cutoff(self) -> float | None:
+        """Epoch seconds before which fills live ONLY under /historical/fills.
+
+        ``GET /historical/cutoff`` is consulted (cached 1h) BEFORE any historical
+        fills call. ``None`` = unknown -> the caller skips the historical path.
+        """
+        now = time.time()
+        cached = getattr(self, "_cutoff_cache", None)
+        if cached is not None and now - cached[1] < self.CUTOFF_TTL_S:
+            return cached[0]
+        if now < getattr(self, "_historical_off_until", 0.0):
+            return None
+        get_cutoff = getattr(self.client, "get_historical_cutoff", None)
+        if get_cutoff is None:
+            return None
+        try:
+            payload = await get_cutoff()
+        except Exception as exc:  # noqa: BLE001
+            self._historical_off_until = now + self.HISTORICAL_OFF_AFTER_404_S
+            import logging
+
+            logging.getLogger("reconciler").info(
+                "reconciler: /historical/cutoff unavailable (%s); historical fills off for %.0fh",
+                exc, self.HISTORICAL_OFF_AFTER_404_S / 3600)
+            return None
+        cutoff = parse_fills_cutoff(payload)
+        self._cutoff_cache = (cutoff, now)
+        return cutoff
+
     async def fetch_fills(self, ticker: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
+        """Recent fills from ``GET /portfolio/fills``; ``/historical/fills`` only
+        when the lookback actually reaches past ``/historical/cutoff``.
+
+        ``ticker`` may be a MARKET ticker (``KXBTC15M-26DEC120115-15``) or a SERIES
+        (``KXBTC15M``). Kalshi's ``ticker`` filter is market-level, so a series is
+        fetched unfiltered and matched by prefix client-side (the old code sent
+        ``ticker=KXBTC15M`` to /historical/fills -> 1,391 x 404 in 24h).
+        """
         import logging
 
         log = logging.getLogger("reconciler")
+        series = ticker if ticker and "-" not in str(ticker) else None
+        market = None if series else ticker
         fills: list[dict[str, Any]] = []
         cursor: str | None = None
         # Bounded lookback: never page unbounded fill history on every loop.
         min_ts = max(self.cursor.get("kalshi_fills"), time.time() - SETTLEMENT_LOOKBACK_S)
-        while len(fills) < limit:
+        pages = 0
+        while len(fills) < limit and pages < 20:
+            pages += 1
             try:
                 page = await self.client.get_fills(
-                    ticker=ticker, limit=min(limit, 500), cursor=cursor, min_ts=int(min_ts)
+                    ticker=market, limit=min(limit, 500), cursor=cursor, min_ts=int(min_ts)
                 )
             except Exception as exc:  # noqa: BLE001
                 log.warning("reconciler live fills failed: %s", exc)
@@ -382,12 +464,20 @@ class KalshiReconciler:
             cursor = page.get("cursor")
             if not cursor or not batch:
                 break
-        # Historical fills (pre-cutoff) that aged out of /portfolio/fills.
-        try:
-            hist = await self.client.get_historical_fills(ticker=ticker, limit=min(limit, 500))
-            fills.extend(hist.get("fills", []) or [])
-        except Exception as exc:  # noqa: BLE001 - historical endpoint may be absent
-            log.warning("reconciler historical fills failed: %s", exc)
+        # Historical fills (pre-cutoff) ONLY when the lookback crosses the cutoff.
+        cutoff = await self._historical_fills_cutoff()
+        if cutoff is not None and min_ts < cutoff:
+            try:
+                hist = await self.client.get_historical_fills(ticker=market, limit=min(limit, 500))
+                fills.extend(hist.get("fills", []) or [])
+            except Exception as exc:  # noqa: BLE001 - historical endpoint may be absent
+                if "404" in str(exc):
+                    self._historical_off_until = time.time() + self.HISTORICAL_OFF_AFTER_404_S
+                log.warning("reconciler historical fills failed: %s", exc)
+        if series:
+            prefix = str(series).upper() + "-"
+            fills = [f for f in fills
+                     if str(f.get("ticker") or f.get("market_ticker") or "").upper().startswith(prefix)]
         self.cursor.advance("kalshi_fills", time.time() - 60.0)
         return fills
 
