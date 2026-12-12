@@ -22,7 +22,6 @@ logger = logging.getLogger(__name__)
 #: The static wallet roster in dispatch order (account key -> greeting handle).
 _STATIC_WALLETS: tuple[tuple[str, str], ...] = (
     ("ADMIN", "Captain"),
-    ("PARTNER", "First Mate"),
     ("SHIPMATE", "@l1lmanss"),
     ("KAIDONNO", "@kaidonno"),
 )
@@ -65,7 +64,7 @@ def _layman_reason(status: str, reason: Any, error: Any) -> str:
 
 
 def _wallet_chat_id(account_key: str) -> str | None:
-    """Personal DM id for one account key (ADMIN/PARTNER/SHIPMATE/KAIDONNO/tenant)."""
+    """Personal DM id for one account key (ADMIN/SHIPMATE/KAIDONNO/tenant)."""
     key = str(account_key or "").strip().upper()
     try:
         from btc_edge.kings_picks.personal_dm_console import chat_id_for
@@ -87,8 +86,6 @@ def _wallet_label(account_key: str) -> str:
         return "⚓ SHIPMATE (@l1lmanss)"
     if key == "ADMIN":
         return "👑 ADMIN"
-    if key == "PARTNER":
-        return "🤝 PARTNER"
     if key == "KAIDONNO":
         return "⚓ KAIDONNO (@kaidonno)"
     return _tenant_label(key)
@@ -219,7 +216,7 @@ def format_admin_report(
     lines = [BRAND_HEADER, HRULE, "📊 <b>Full crew report</b> for the latest call:", ""]
     rows: list[tuple[str, Any]] = [("ADMIN", outcome if isinstance(outcome, dict) else {"status": "off"})]
     if isinstance(outcome, dict):
-        for key in ("partner", "shipmate", "kaidonno"):
+        for key in ("shipmate", "kaidonno"):
             val = outcome.get(key)
             rows.append((key.upper(), val if isinstance(val, dict) else {"status": "off"}))
     # A full-tier tenant with no result still appears (as OFF) so the operator

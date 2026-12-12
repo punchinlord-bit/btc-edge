@@ -33,7 +33,7 @@ with contextlib.suppress(Exception):
 
 from btc_edge.kings_picks.wager_grader import (  # noqa: E402
     ACCOUNT_ADMIN,
-    ACCOUNT_PARTNER,
+    ACCOUNT_KAIDONNO,
     ACCOUNT_SHIPMATE,
     CLOSE_EARLY_EXIT,
     CLOSE_SETTLED,
@@ -157,16 +157,16 @@ async def _run() -> int:
         checks.append((bool(ok), label))
 
     # ---------------- PATH A: early Whale/Knight exit -----------------------
-    ledger_a = FakeLedger(_open_rows(TICKER_A, ENTRY_CENTS, admin=HELD, partner=HELD, shipmate=HELD))
+    ledger_a = FakeLedger(_open_rows(TICKER_A, ENTRY_CENTS, admin=HELD, kaidonno=HELD, shipmate=HELD))
     grader_a = FakeGraderStore()
     client = FakeClient()
-    clients = {ACCOUNT_ADMIN: client, ACCOUNT_PARTNER: client, ACCOUNT_SHIPMATE: client}
+    clients = {ACCOUNT_ADMIN: client, ACCOUNT_KAIDONNO: client, ACCOUNT_SHIPMATE: client}
     exit_result = {
         "status": "ok",
         "ticker": TICKER_A,
         "side": SIDE,
         "admin": {"status": "filled", "contracts": HELD, "price": EXIT_CENTS / 100},
-        "partner": {"status": "filled", "contracts": HELD, "price": EXIT_CENTS / 100},
+        "kaidonno": {"status": "filled", "contracts": HELD, "price": EXIT_CENTS / 100},
         "shipmate": {"status": "filled", "contracts": HELD, "price": EXIT_CENTS / 100},
     }
     grader = WagerGrader(
@@ -244,7 +244,7 @@ async def _run() -> int:
     # ---------------- PATH B: hold to the 15m expiry (WIN) ------------------
     sender_b = FakeSender()
     ledger_b = FakeLedger(
-        _open_rows(TICKER_B, ENTRY_CENTS, admin=HELD, partner=HELD, shipmate=HELD)
+        _open_rows(TICKER_B, ENTRY_CENTS, admin=HELD, kaidonno=HELD, shipmate=HELD)
     )
     grader_b = FakeGraderStore()
     grader_bot = WagerGrader(
@@ -276,7 +276,7 @@ async def _run() -> int:
 
     # ---------------- PATH B: expiry LOSS, Shipmate skipped -----------------
     sender_c = FakeSender()
-    ledger_c = FakeLedger(_open_rows(TICKER_C, ENTRY_CENTS, admin=HELD, partner=HELD, shipmate=0))
+    ledger_c = FakeLedger(_open_rows(TICKER_C, ENTRY_CENTS, admin=HELD, kaidonno=HELD, shipmate=0))
     grader_c = FakeGraderStore()
     grader_c_bot = WagerGrader(
         ledger=ledger_c,
@@ -386,7 +386,7 @@ async def _run() -> int:
     # per contract. The old math compared the market's result to "yes" and
     # reported "-$24.32 (-100.0%)" on a WINNING 30x 74c NO book.
     sender_f = FakeSender()
-    ledger_f = FakeLedger(_open_rows(TICKER_F, 74, side="no", admin=30, partner=30))
+    ledger_f = FakeLedger(_open_rows(TICKER_F, 74, side="no", admin=30, kaidonno=30))
     grader_f = WagerGrader(
         ledger=ledger_f,
         grader_store=FakeGraderStore(),

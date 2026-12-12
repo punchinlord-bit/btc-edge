@@ -2,8 +2,8 @@
 """Broadcast the permanent Discord invite to our OWN configured Telegram chats.
 
 Safe member migration: targets ONLY the Telegram chat IDs already in ``.env``
-(``TELEGRAM_CHAT_ID`` = public group, ``TELEGRAM_ADMIN_ID`` = private admin DM,
-plus ``PARTNER_TELEGRAM_CHAT_ID`` if set). No scraping, no mass-DM, no invite
+(``TELEGRAM_CHAT_ID`` = public group, ``TELEGRAM_ADMIN_ID`` = private admin DM).
+No scraping, no mass-DM, no invite
 spam — just a formatted announcement to the rooms we already own.
 
 Usage:
@@ -72,7 +72,6 @@ async def main() -> int:
     for key, label in (
         ("TELEGRAM_CHAT_ID", "public group"),
         ("TELEGRAM_ADMIN_ID", "admin DM"),
-        ("PARTNER_TELEGRAM_CHAT_ID", "partner DM"),
     ):
         cid = _env(key)
         if cid:
