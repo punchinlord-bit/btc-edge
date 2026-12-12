@@ -181,6 +181,13 @@ def test_quartermaster_profit_lock_exit_regression():
             self.orders.append(order)
             return order
 
+        def get_order_by_client_id(self, client_order_id):
+            # Matches QuartermasterStateStore: exit-cid idempotency lookup.
+            for o in getattr(self, 'orders', []):
+                if getattr(o, 'client_order_id', None) == client_order_id:
+                    return o
+            return None
+
         def upsert_position(self, pos):
             return pos
 
