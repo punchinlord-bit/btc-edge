@@ -123,7 +123,7 @@ def build_kaidonno_client() -> Any | None:
         return None
     from btc_edge.connectors.kalshi_client import KalshiClient
 
-    return KalshiClient(signer=signer, base_url=kaidonno_base_url())
+    return KalshiClient(signer=signer, base_url=kaidonno_base_url(), account_label="KAIDONNO")
 
 
 async def kaidonno_fetch_balance(client: Any | None) -> tuple[float, float]:

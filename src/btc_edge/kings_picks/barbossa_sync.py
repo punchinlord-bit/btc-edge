@@ -323,9 +323,11 @@ def unsynced_radar(
 ) -> tuple[str, dict[str, Any] | None]:
     """The Admin ``/unsynced`` card + its per-member action buttons."""
     members = unsynced_members(tree=tree, now=now)
+    auth_lines = _auth_failed_lines()
     if not members:
         return ("🧭 <b>UNSYNCED AUTOMATION MEMBERS</b>\n\n"
-                "✅ Every paid automation member has a verified Kalshi wallet."), None
+                "✅ Every paid automation member has a verified Kalshi wallet."
+                + ("\n\n" + "\n".join(auth_lines) if auth_lines else "")), None
     lines = [f"🧭 <b>UNSYNCED AUTOMATION MEMBERS</b> ({len(members)})",
              "<i>Tier 2 / Tier 3 only. Signals-only, revoked and expired are excluded.</i>", ""]
     rows: list[list[dict[str, str]]] = []
@@ -342,7 +344,26 @@ def unsynced_radar(
             {"text": f"📨 Greet {short}"[:40], "callback_data": f"{CALLBACK_PREFIX}nudge:{m.tenant_id}"},
             {"text": f"🔗 Link {short}"[:40], "callback_data": f"{CALLBACK_PREFIX}link:{m.tenant_id}"},
         ])
+    if auth_lines:
+        lines += [""] + auth_lines
     return "\n".join(lines), {"inline_keyboard": rows}
+
+
+def _auth_failed_lines() -> list[str]:
+    """Keys whose Kalshi 401 breaker is open (label + anonymized key only)."""
+    try:
+        from btc_edge.connectors.kalshi_client import auth_failed_keys
+
+        failed = auth_failed_keys()
+    except Exception:  # noqa: BLE001 - the radar must render regardless
+        return []
+    if not failed:
+        return []
+    out = [f"🔐 <b>AUTH_FAILED KEYS</b> ({len(failed)}) — Kalshi 401, calls paused"]
+    for f in failed:
+        out.append(f"• {_esc(f.get('label') or 'unlabelled')} <code>{_esc(f['key'])}</code> "
+                   f"· {int(f.get('failures') or 0)} consecutive 401s · since {_fmt_when(f.get('since'))}")
+    return out
 
 
 def tree_sync_footer(*, tree: TenantTreeStore | None = None, now: float | None = None) -> str:

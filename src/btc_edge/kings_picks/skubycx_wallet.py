@@ -65,7 +65,10 @@ def build_tenant_client(user_id: Any) -> Any | None:
         return None
     key_id, pem = creds
     try:
-        return KalshiClient(signer=KalshiSigner(key_id, pem), base_url=_base_url())
+        return KalshiClient(
+            signer=KalshiSigner(key_id, pem), base_url=_base_url(),
+            account_label=f"USER_{user_id}",
+        )
     except Exception as exc:  # noqa: BLE001 - a bad key must not raise
         logger.warning("tenant client build failed for %s: %s", user_id, exc)
         return None

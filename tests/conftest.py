@@ -191,6 +191,18 @@ def _reset_singletons() -> None:
 
 
 @pytest.fixture(autouse=True)
+def _reset_shared_balance_limiters(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Per-API-key balance limiters are process-global: isolate them per test and
+    disable the 1.2s production spacing (tests that exercise pacing set it)."""
+    from btc_edge.connectors import kalshi_client as _kc
+
+    monkeypatch.setattr(_kc, "BALANCE_MIN_SPACING_S", 0.0)
+    _kc.reset_shared_balance_limiters()
+    yield
+    _kc.reset_shared_balance_limiters()
+
+
+@pytest.fixture(autouse=True)
 def _reset_calibration_singleton() -> None:
     """Reset the autonomous-calibration singleton before each test (isolation)."""
     from btc_edge.autonomous_calibration import reset_calibration_engine

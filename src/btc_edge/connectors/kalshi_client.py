@@ -19,6 +19,7 @@ import json
 import logging
 import math
 import re
+import threading
 import time
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
@@ -911,6 +912,133 @@ class KalshiSigner:
         return SignedRequest(headers=headers, timestamp_ms=timestamp_ms)
 
 
+#: Minimum spacing between ``GET /portfolio/balance`` calls PER API KEY, across every
+#: KalshiClient instance in the process. Kalshi meters the balance endpoint per key
+#: (1 req/s, no burst); the old per-INSTANCE bucket let ~10 instances on one key each
+#: spend their own 1/s budget -> 366 balance 429s in 24h.
+BALANCE_MIN_SPACING_S = 1.2
+#: 401 circuit breaker: after this many consecutive auth failures on one key, stop
+#: calling Kalshi with it (exponential cool-off) and flag it ``auth_failed``.
+AUTH_FAIL_THRESHOLD = 3
+AUTH_BACKOFF_BASE_S = 60.0
+AUTH_BACKOFF_MAX_S = 1800.0
+
+
+class KalshiAuthCircuitOpen(RuntimeError):
+    """Raised instead of calling Kalshi while a key's 401 breaker is open."""
+
+
+def key_fingerprint(key_id: Any) -> str:
+    """Anonymized, stable label for an API key id (never the id itself)."""
+    import hashlib
+
+    return "key:" + hashlib.sha256(str(key_id or "anon").encode("utf-8")).hexdigest()[:10]
+
+
+class SharedBalanceLimiter:
+    """Per-API-key balance pacing, shared cache and 401 breaker (loop-agnostic).
+
+    A ``threading.Lock`` (not ``asyncio.Lock``) reserves the next send slot, so
+    clients living on different event loops/threads still share one budget.
+    """
+
+    def __init__(self, key: str, spacing_s: float | None = None) -> None:
+        self.key = key
+        self.spacing_s = float(BALANCE_MIN_SPACING_S if spacing_s is None else spacing_s)
+        self.label: str | None = None
+        self._lock = threading.Lock()
+        self._next_slot = 0.0
+        self.payload: dict[str, Any] | None = None
+        self.payload_ts = 0.0
+        self.auth_failures = 0
+        self.auth_blocked_until = 0.0
+        self.auth_failed = False
+        self.auth_failed_at: float | None = None
+
+    def reserve(self, now: float | None = None) -> float:
+        """Reserve the next slot; return how long the caller must wait first."""
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            slot = max(now, self._next_slot)
+            self._next_slot = slot + self.spacing_s
+        return max(0.0, slot - now)
+
+    async def acquire(self) -> None:
+        wait = self.reserve()
+        if wait > 0:
+            await asyncio.sleep(wait)
+
+    def publish(self, payload: dict[str, Any], ts: float) -> None:
+        with self._lock:
+            self.payload, self.payload_ts = payload, ts
+
+    def fresh_payload(self, now: float, max_age_s: float) -> dict[str, Any] | None:
+        with self._lock:
+            if self.payload is not None and (now - self.payload_ts) < max_age_s:
+                return self.payload
+        return None
+
+    def auth_open(self, now: float | None = None) -> bool:
+        now = time.monotonic() if now is None else now
+        return self.auth_failed and now < self.auth_blocked_until
+
+    def record_auth_failure(self, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            self.auth_failures += 1
+            if self.auth_failures >= AUTH_FAIL_THRESHOLD:
+                n = self.auth_failures - AUTH_FAIL_THRESHOLD
+                backoff = min(AUTH_BACKOFF_MAX_S, AUTH_BACKOFF_BASE_S * (2 ** n))
+                self.auth_blocked_until = now + backoff
+                if not self.auth_failed:
+                    self.auth_failed_at = time.time()
+                    logger.error(
+                        "Kalshi auth breaker OPEN for %s (%s): %d consecutive 401s; "
+                        "pausing calls %.0fs, flagged auth_failed for /unsynced",
+                        self.label or "unlabelled", self.key, self.auth_failures, backoff,
+                    )
+                self.auth_failed = True
+
+    def record_success(self) -> None:
+        with self._lock:
+            if self.auth_failed:
+                logger.info("Kalshi auth breaker CLOSED for %s (%s)", self.label or "unlabelled", self.key)
+            self.auth_failures = 0
+            self.auth_failed = False
+            self.auth_blocked_until = 0.0
+            self.auth_failed_at = None
+
+
+_BALANCE_LIMITERS: dict[str, SharedBalanceLimiter] = {}
+_BALANCE_LIMITERS_LOCK = threading.Lock()
+
+
+def shared_balance_limiter(key_id: Any) -> SharedBalanceLimiter:
+    """The process-wide limiter for one API key (created on first use)."""
+    key = key_fingerprint(key_id)
+    with _BALANCE_LIMITERS_LOCK:
+        lim = _BALANCE_LIMITERS.get(key)
+        if lim is None:
+            lim = _BALANCE_LIMITERS[key] = SharedBalanceLimiter(key)
+        return lim
+
+
+def auth_failed_keys() -> list[dict[str, Any]]:
+    """Keys whose 401 breaker tripped: ``[{key, label, failures, since}]`` (no secrets)."""
+    with _BALANCE_LIMITERS_LOCK:
+        lims = list(_BALANCE_LIMITERS.values())
+    return [
+        {"key": l.key, "label": l.label, "failures": l.auth_failures, "since": l.auth_failed_at}
+        for l in lims if l.auth_failed
+    ]
+
+
+def reset_shared_balance_limiters() -> None:
+    """Test hook: forget every per-key limiter."""
+    with _BALANCE_LIMITERS_LOCK:
+        _BALANCE_LIMITERS.clear()
+
+
 class TokenBucket:
     """Async token bucket rate limiter (used for the balance endpoint)."""
 
@@ -973,9 +1101,17 @@ class KalshiClient:
         base_url: str,
         rate_limit_balance_per_sec: float = 1.0,
         max_single_order_pct: float = MAX_SINGLE_ORDER_PCT,
+        account_label: str | None = None,
     ) -> None:
         self.signer = signer
         self.base_url = base_url.rstrip("/")
+        # Shared per-API-key balance limiter / cache / 401 breaker (see
+        # SharedBalanceLimiter). Keyed by the signer's key id + environment.
+        self._shared_balance = shared_balance_limiter(
+            f"{getattr(signer, 'access_key_id', None) or 'anon'}@{self.base_url}"
+        )
+        if account_label:
+            self._shared_balance.label = str(account_label)
         # The base URL already contains "/trade-api/v2"; extract that path prefix
         # so the signature covers the FULL path (Kalshi signs the whole path).
         from urllib.parse import urlparse
@@ -1305,6 +1441,17 @@ class KalshiClient:
         fast = self._fast_cached_balance(now)
         if fast is not None:
             return fast
+        shared = self._shared_balance
+        # Sibling instance on the SAME key read it within the fast window: reuse.
+        sibling = shared.fresh_payload(now, self._balance_cache_ttl_fast)
+        if sibling is not None:
+            self._adopt_balance(sibling, shared.payload_ts)
+            return sibling
+        # 401 breaker open: never hammer Kalshi with a dead key.
+        if shared.auth_open(now):
+            raise KalshiAuthCircuitOpen(
+                f"balance auth breaker open for {shared.label or shared.key}"
+            )
         if (
             not force
             and self._balance_cache is not None
@@ -1313,15 +1460,18 @@ class KalshiClient:
             return self._balance_cache
 
         await self._bucket.acquire(1.0)
+        await shared.acquire()
         try:
             data = await self._request("GET", "/portfolio/balance")
         except Exception as exc:
-            # --- 429: sleep 350ms and retry ONCE ---------------------------
+            if self._is_auth_failure(exc):
+                shared.record_auth_failure()
+            # --- 429: retry ONCE on the next shared per-key slot (>=1.2s) ----
             if self._is_rate_limited(exc):
                 logger.warning(
-                    "Kalshi 429 on GET /portfolio/balance — retrying once in 350ms"
+                    "Kalshi 429 on GET /portfolio/balance — retrying once on next per-key slot"
                 )
-                await asyncio.sleep(0.35)
+                await shared.acquire()
                 try:
                     data = await self._request("GET", "/portfolio/balance")
                 except Exception as retry_exc:
@@ -1356,8 +1506,71 @@ class KalshiClient:
         if cents is not None:
             self._cached_balance_cents = cents
             self._cached_balance_ts = self._balance_cache_ts
+            shared.publish(data, self._balance_cache_ts)
+        shared.record_success()
         self._save_balance_cache_to_disk()
         return data
+
+    def _adopt_balance(self, data: dict[str, Any], ts: float) -> None:
+        """Take a sibling instance's (same key) fresh balance as our own cache."""
+        cents = self._balance_cents_from(data)
+        self._balance_cache = data
+        self._balance_cache_ts = ts
+        if cents is not None:
+            self._cached_balance_cents = cents
+            self._cached_balance_ts = ts
+
+    @staticmethod
+    def _is_auth_failure(exc: Exception) -> bool:
+        resp = getattr(exc, "response", None)
+        code = getattr(resp, "status_code", None)
+        if code == 401:
+            return True
+        return "401" in str(exc) and "unauthorized" in str(exc).lower()
+
+    def _apply_buy_to_balance_cache(self, count: float, price: float, filled: float) -> None:
+        """Fill-driven cache update for a BUY, mirroring how Kalshi books it.
+
+        Cash drops by the WHOLE order's collateral (filled + resting: Kalshi holds
+        resting collateral out of ``balance``) plus the taker-fee ceiling, and the
+        FILLED part moves into ``portfolio_value`` at fully-loaded cost, so the
+        exposure firewall's ``committed = positions + resting`` never under-counts.
+        Resting collateral is still summed from the live resting-order list. Sells
+        never credit. The adjusted figure only lives for the 2.0s fast window; after
+        that a live (per-key paced) read takes over.
+        """
+        if self._cached_balance_cents is None or self._balance_cache is None:
+            self._balance_cache = None
+            return
+        try:
+            p, n, f = float(price), float(count), max(0.0, float(filled))
+        except (TypeError, ValueError):
+            self._balance_cache = None
+            return
+        # Same fully-loaded unit cost as the firewall's clamp (ceil fee per contract).
+        price_cents = int(round(p * 100.0))
+        unit = price_cents + int(math.ceil(
+            KALSHI_TAKER_FEE_RATE * (price_cents / 100.0) * (1 - price_cents / 100.0) * 100
+        ))
+        cash_debit = int(math.ceil(n)) * unit
+        filled_cost = int(math.ceil(f)) * unit
+        cents = max(0, int(self._cached_balance_cents) - cash_debit)
+        payload = dict(self._balance_cache)
+        try:
+            pv = int(round(float(str(payload.get("portfolio_value") or 0))))
+        except (TypeError, ValueError):
+            self._balance_cache = None
+            return
+        payload["balance"] = cents
+        payload.pop("balance_dollars", None)
+        payload["portfolio_value"] = pv + filled_cost
+        payload["fill_adjusted"] = True
+        now = time.monotonic()
+        self._balance_cache = payload
+        self._balance_cache_ts = now
+        self._cached_balance_cents = cents
+        self._cached_balance_ts = now
+        self._shared_balance.publish(payload, now)
 
     async def get_verified_liquid_cash(self) -> float:
         """Settled cash in dollars MINUS collateral already committed to resting orders.
@@ -1858,15 +2071,10 @@ class KalshiClient:
         """
         if str(action).lower() != "buy":
             # Sells / reduce-only exits are NEVER capped and must NEVER be blocked
-            # by a balance outage (429 storm, stale cache): the snapshot is
-            # best-effort telemetry only.
-            try:
-                snap = await self._account_exposure()
-            except Exception as exc:  # noqa: BLE001 - exits must not fail closed
-                logger.warning("exit exposure snapshot unavailable (%s); not blocking", exc)
-                snap = {"balance_unavailable": True}
-            snap["allowed_count"] = int(count)
-            return count, snap
+            # by a balance outage. They also no longer READ the balance at all: the
+            # old telemetry snapshot spent a /portfolio/balance call (and its 429
+            # retry) on every exit, during exactly the storms exits must survive.
+            return count, {"balance_skipped": "reduce_exposure", "allowed_count": int(count)}
 
         snap = await self._account_exposure()
 
@@ -2101,10 +2309,16 @@ class KalshiClient:
                 raise RuntimeError(f"Kalshi order not filled (status={status})")
             if order_type != "limit" and status == "executed" and filled <= 0:
                 raise RuntimeError("Kalshi order executed with 0 fills")
-            # The balance moved: drop the cached snapshot so the next gate check
-            # reads live cash instead of a stale pre-order figure (the 30s cache
-            # is exactly what let a rapid loop size against yesterday's balance).
-            self._balance_cache = None
+            # The balance moved. BUY: debit the cached figure (collateral + fee
+            # ceiling) for the 2s fast window so the next gate check neither reads a
+            # stale pre-order figure NOR burns another per-key balance call. SELL:
+            # drop the cache (proceeds land on the next live read).
+            if str(action).lower() == "buy":
+                self._apply_buy_to_balance_cache(
+                    float(body.get("count") or count), float(price), float(filled or 0)
+                )
+            else:
+                self._balance_cache = None
             return resp
         finally:
             async with self._order_gate_lock:
