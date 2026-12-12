@@ -1774,6 +1774,14 @@ def _target_account(identity: rbac.Identity, raw: Any = None) -> str | None:
     requested = str(raw or "").strip().upper()
     if requested in allowed:
         return requested
+    if requested:
+        # A member named another tenant's wallet: never honour it (they get their
+        # OWN wallet) and leave a security trail without echoing the target.
+        uid = identity.user_id
+        logging.getLogger("btc_edge.security").warning(
+            "SECURITY cross-tenant console request denied: caller=%s role=%s target=%s",
+            f"…{str(uid)[-3:]}" if uid else "anonymous", identity.role, requested,
+        )
     return allowed[0]
 
 
@@ -2112,6 +2120,76 @@ async def handle_command(
     return True
 
 
+#: ``shark_ctrl:`` actions that only switch menus / read stats (never mutate).
+_SHARK_CTRL_READ_ONLY = frozenset({"paper_stats", "paper_flush", "back"})
+#: ``shark_ctrl:`` actions with GLOBAL effect: admin only.
+_SHARK_CTRL_ADMIN_ONLY = frozenset({"papermode"})
+
+
+def _console_callback_refusal(identity: rbac.Identity, payload: str) -> str | None:
+    """The refusal text for one console tap, or ``None`` when it may proceed."""
+    from btc_edge.accounts.access_control import (
+        CLASS_CONFIGURE,
+        CLASS_PROTECTIVE,
+        GENERIC_DENIAL,
+    )
+    from btc_edge.kings_picks import wallet_panel as wallet_ui
+
+    security = logging.getLogger("btc_edge.security")
+    masked = f"…{str(identity.user_id)[-3:]}" if identity.user_id else "anonymous"
+
+    if payload.startswith(SHARK_CTRL_PREFIX):
+        raw = payload[len(SHARK_CTRL_PREFIX):]
+        parts = raw.rsplit(":", 1)
+        action = parts[0]
+        hint = parts[1].strip().upper() if len(parts) == 2 else ""
+        if action in _SHARK_CTRL_ADMIN_ONLY and not identity.is_admin:
+            security.warning("SECURITY admin-only console control denied: caller=%s action=%s",
+                             masked, action)
+            return GENERIC_DENIAL
+        account = _target_account(identity, hint or None)
+        if not account or (hint and hint != account):
+            return GENERIC_DENIAL
+        read_only = action in _SHARK_CTRL_READ_ONLY or action.startswith("menu")
+        return wallet_ui._deny(identity, account, CLASS_PROTECTIVE if read_only else CLASS_CONFIGURE)
+
+    if payload.startswith(quartermaster_ui.QM_CALLBACK_PREFIX):
+        parts = payload[len(quartermaster_ui.QM_CALLBACK_PREFIX):].split(":")
+        hint = parts[1].strip().upper() if len(parts) > 1 else ""
+        account = _target_account(identity, hint or None)
+        if not account or (hint and hint != account):
+            return GENERIC_DENIAL
+        # Quartermaster guards protect EXITS: never blocked by tier or lifecycle.
+        return wallet_ui._deny(identity, account, CLASS_PROTECTIVE)
+
+    if payload.startswith(KRAKEN_CALLBACK_PREFIX):
+        parts = payload[len(KRAKEN_CALLBACK_PREFIX):].split(":")
+        hint = parts[1].strip().upper() if len(parts) > 1 else ""
+        account = _target_account(identity, hint or None)
+        if not account or (hint and hint != account):
+            return GENERIC_DENIAL
+        return wallet_ui._deny(identity, account, CLASS_CONFIGURE)
+
+    if payload.startswith(SHARK_CALLBACK_PREFIX):
+        pieces = payload[len(SHARK_CALLBACK_PREFIX):].split(":")
+        action = pieces[0].strip().lower() if pieces else ""
+        account = str(pieces[1] if len(pieces) > 1 else "").strip().upper()
+        value = pieces[2] if len(pieces) > 2 else None
+        if not account:
+            return None  # legacy payload: the handler resolves + checks it
+        return wallet_ui._deny(identity, account, wallet_ui._shark_action_class(action, value, account))
+
+    if payload.startswith(CONSOLE_CALLBACK_PREFIX):
+        pieces = payload[len(CONSOLE_CALLBACK_PREFIX):].split(":")
+        action = pieces[0].strip().lower() if pieces else ""
+        account = str(pieces[1] if len(pieces) > 1 else "").strip().upper()
+        value = pieces[2] if len(pieces) > 2 else None
+        if not account:
+            return None
+        return wallet_ui._deny(identity, account, wallet_ui._wallet_action_class(action, value, account))
+    return None
+
+
 async def handle_callback(
     callback_id: Any,
     data: Any,
@@ -2147,6 +2225,13 @@ async def handle_callback(
     identity = identity or resolve_identity(user_id, username, chat_id)
     if not rbac.can_use_whale(identity):
         return False
+    # Zero-trust gate BEFORE the ack: cross-tenant payloads, admin-only controls,
+    # signals-only tiers (upgrade prompt) and lifecycle blocks are answered with
+    # the refusal itself, never with "✅ Updated!".
+    refusal = _console_callback_refusal(identity, payload)
+    if refusal is not None:
+        await answer_callback(callback_id, refusal[:190])
+        return True
     await answer_callback(callback_id, "✅ Updated!")
 
     from btc_edge.kings_picks import wallet_panel as wallet_ui

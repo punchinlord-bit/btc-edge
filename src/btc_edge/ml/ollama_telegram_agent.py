@@ -832,16 +832,27 @@ class AutonomousDeskAgent:
         # 🚢 TIER-3 SHIPMATE pool buttons (``ship:``) — ADMIN ONLY. The handler
         # edits the pool card in place; a non-admin press is silently dropped.
         if data.startswith("ship:"):
+            if not self._is_admin_msg({"from": frm}):
+                # Zero-trust: the pool card is admin-only. Answer with a generic
+                # denial (so the spinner stops) and leave a security trail.
+                logging.getLogger("btc_edge.security").warning(
+                    "SECURITY admin-only callback denied: caller=%s prefix=ship",
+                    f"…{str(frm.get('id'))[-3:]}" if frm.get("id") else "anonymous",
+                )
+                await self._reject_callback(cb_id, "⛔ Access denied.")
+                return
+            ack = "✅ Updated!"
             try:
-                if self._is_admin_msg({"from": frm}):
-                    from btc_edge.kings_picks import shipmate_commands
+                from btc_edge.kings_picks import shipmate_commands
 
-                    await shipmate_commands.handle_shipmate_callback(
-                        data, chat.get("id")
-                    )
-                await self._answer_callback(cb_id, "✅ Updated!")
+                await shipmate_commands.handle_shipmate_callback(data, chat.get("id"))
             except Exception as exc:  # noqa: BLE001 - never break the poll loop
                 logger.warning("shipmate callback failed (%r): %s", data, exc)
+                ack = "❌ Update failed"
+            try:
+                await self._answer_callback(cb_id, ack)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("answerCallbackQuery failed: %s", exc)
             return
 
         # Wallet personalization buttons -> per-account RBAC + locked math.

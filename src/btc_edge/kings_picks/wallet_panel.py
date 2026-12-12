@@ -36,6 +36,7 @@ from btc_edge.kings_picks.wallet_store import (
 )
 
 logger = logging.getLogger(__name__)
+_security_log = logging.getLogger("btc_edge.security")
 
 WALLET_CALLBACK_PREFIX = "w_cfg:"
 # 🦈 SHARK BOT buttons ride their own namespace so the poller can route them
@@ -394,15 +395,92 @@ def build_wallet_scorecard_text(account_key: str | None = None) -> str:
     return dual_scorecard_text()
 
 
-def _deny(identity: rbac.Identity, account_key: str) -> str | None:
-    """Return the denial text when ``identity`` may not edit ``account_key``."""
+_ON_WORDS = frozenset({"on", "true", "1", "enable", "enabled", "arm", "armed", "start"})
+_OFF_WORDS = frozenset({"off", "false", "0", "disable", "disabled", "disarm", "stop"})
+#: Read-only or risk-reducing wallet controls: never blocked on one's own account.
+_PROTECTIVE_WALLET_ACTIONS = frozenset({"off", "refresh", "sync", "score", "sel", "grader"})
+#: Controls that switch NEW entries on: need an ACTIVE membership.
+_ACTIVATING_WALLET_ACTIONS = frozenset({"on", "rebuild", "reset"})
+#: ``action -> WalletConfig flag`` for the on/off lane toggles.
+_WALLET_TOGGLE_FLAGS = {"hourly": "whale_hourly_enabled", "kraken": "kraken_enabled"}
+_SHARK_TOGGLE_FLAGS = {"main": "shark_bot_enabled", "hourly": "shark_hourly_enabled"}
+
+
+def _toggle_class(flag: str, value: Any, account_key: str) -> str:
+    """Turning a lane OFF is protective; turning it ON is activating."""
+    from btc_edge.accounts.access_control import CLASS_ACTIVATE, CLASS_PROTECTIVE
+
+    want = str(value or "").strip().lower()
+    if want in _OFF_WORDS:
+        return CLASS_PROTECTIVE
+    if want in _ON_WORDS:
+        return CLASS_ACTIVATE
+    try:  # a plain toggle: the CURRENT state decides the direction
+        cfg = get_wallet_config_store().get(account_key)
+        currently_on = bool(getattr(cfg, flag, False)) if cfg is not None else False
+    except Exception:  # noqa: BLE001 - unknown state is treated as arming (fail closed)
+        currently_on = False
+    return CLASS_PROTECTIVE if currently_on else CLASS_ACTIVATE
+
+
+def _wallet_action_class(action: str, value: Any, account_key: str) -> str:
+    from btc_edge.accounts.access_control import (
+        CLASS_ACTIVATE,
+        CLASS_CONFIGURE,
+        CLASS_PROTECTIVE,
+    )
+
+    if action in _PROTECTIVE_WALLET_ACTIONS:
+        return CLASS_PROTECTIVE
+    if action in _ACTIVATING_WALLET_ACTIONS:
+        return CLASS_ACTIVATE
+    if action in _WALLET_TOGGLE_FLAGS:
+        return _toggle_class(_WALLET_TOGGLE_FLAGS[action], value, account_key)
+    return CLASS_CONFIGURE
+
+
+def _shark_action_class(action: str, value: Any, account_key: str) -> str:
+    from btc_edge.accounts.access_control import CLASS_CONFIGURE
+
+    if action in _SHARK_TOGGLE_FLAGS:
+        return _toggle_class(_SHARK_TOGGLE_FLAGS[action], value, account_key)
+    return CLASS_CONFIGURE
+
+
+def _deny(
+    identity: rbac.Identity, account_key: str, action_class: str | None = None
+) -> str | None:
+    """Return the denial text when ``identity`` may not run this control.
+
+    Scope comes from ``rbac`` (identity derived from the authenticated Telegram
+    ``from.id``). For non-admins the unified tenant tree then gates by tier and
+    lifecycle: a signals-only tier gets the upgrade prompt, a paused/expired/
+    revoked member keeps protective controls only. Fails closed.
+    """
     if identity.is_stranger:
         return "❌ Access denied."
     if not rbac.can_use_whale(identity):
         return "❌ Whale access required."
     if not rbac.can_personalize_wallet(identity, account_key):
+        _security_log.warning(
+            "SECURITY cross-tenant wallet request denied: caller=%s role=%s target=%s",
+            _mask_id(identity.user_id), identity.role, account_key or "-",
+        )
         return rbac.wallet_denial_text(account_key)
+    if action_class is None or identity.is_admin:
+        return None
+    from btc_edge.accounts.access_control import AccessDenied, authorize_account_action
+
+    try:
+        authorize_account_action(account_key, action_class)
+    except AccessDenied as exc:
+        logger.info("wallet control blocked for %s (%s): %s", account_key, action_class, exc.reason)
+        return exc.user_message
     return None
+
+
+def _mask_id(uid: Any) -> str:
+    return f"…{str(uid)[-3:]}" if uid else "anonymous"
 
 
 def _apply_wallet_action(
@@ -687,7 +765,7 @@ async def handle_shark_callback(
     value = pieces[2] if len(pieces) > 2 else None
     if not account_key:
         return "❌ Missing account"
-    denial = _deny(identity, account_key)
+    denial = _deny(identity, account_key, _shark_action_class(action, value, account_key))
     if denial:
         logger.warning(
             "shark callback denied: user=%r action=%r account=%r",
@@ -728,7 +806,9 @@ async def handle_kraken_callback(
     account_key = str(pieces[1] if len(pieces) > 1 else "").strip().upper()
     if not account_key:
         return "❌ Missing account"
-    denial = _deny(identity, account_key)
+    from btc_edge.accounts.access_control import CLASS_CONFIGURE
+
+    denial = _deny(identity, account_key, CLASS_CONFIGURE)
     if denial:
         logger.warning(
             "kraken callback denied: user=%r action=%r account=%r",
@@ -767,7 +847,7 @@ async def handle_wallet_callback(
     action = pieces[0].strip().lower() if pieces else ""
     if action == "sel":
         account_key = str(pieces[1] if len(pieces) > 1 else "").strip().upper()
-        denial = _deny(identity, account_key)
+        denial = _deny(identity, account_key, _wallet_action_class("sel", None, account_key))
         if denial:
             return denial
         return f"↪️ Switched to {account_key}. Send /wallet {account_key} to open it."
@@ -775,7 +855,7 @@ async def handle_wallet_callback(
     value = pieces[2] if len(pieces) > 2 else None
     if not account_key:
         return "❌ Missing account"
-    denial = _deny(identity, account_key)
+    denial = _deny(identity, account_key, _wallet_action_class(action, value, account_key))
     if denial:
         logger.warning(
             "wallet callback denied: user=%r action=%r account=%r", user_id, action, account_key
@@ -835,7 +915,9 @@ def set_wallet_field(
     identity: rbac.Identity, account_key: str, field: str, raw: Any
 ) -> str:
     """Apply a ``/wallet_*`` command to ``account_key`` (permission-checked)."""
-    denial = _deny(identity, account_key)
+    from btc_edge.accounts.access_control import CLASS_CONFIGURE
+
+    denial = _deny(identity, account_key, CLASS_CONFIGURE)
     if denial:
         return denial
     pct = _parse_pct(raw)
