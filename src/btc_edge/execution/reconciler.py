@@ -198,19 +198,13 @@ def build_scoreboard(
 
     # --- Sum each settlement's realized PnL and split by notional share. ---
     total_notional = ai_notional + human_notional
+    from btc_edge.execution.portfolio_poller import settlement_realized_pnl
+
     for s in settlements:
-        revenue = _dollars(s.get("revenue"), cents=True)
-        yes_cost = s.get("yes_total_cost_dollars")
-        no_cost = s.get("no_total_cost_dollars")
-        if yes_cost is None and no_cost is None:
-            cost = (
-                _dollars(s.get("yes_total_cost"), cents=True)
-                + _dollars(s.get("no_total_cost"), cents=True)
-            )
-        else:
-            cost = _dollars(yes_cost) + _dollars(no_cost)
-        pnl = revenue - cost
-        if pnl == 0.0:
+        # Shared with the portfolio poller: adds back the $1 YES+NO pair
+        # redemptions Kalshi books when an exit/flip nets a held position.
+        pnl = settlement_realized_pnl(s)
+        if not pnl:
             continue
         if total_notional <= 0:
             sb.human_manual.pnl += pnl

@@ -56,6 +56,42 @@ def _dollars(value: Any, cents: bool = False) -> float:
     return v / 100.0 if cents else v
 
 
+def _settlement_count(s: dict[str, Any], side: str) -> float:
+    """Contracts reported for ``side`` (fixed-point ``*_count_fp``, else legacy int)."""
+    raw = s.get(f"{side}_count_fp")
+    if raw is None:
+        raw = s.get(f"{side}_count")
+    return max(0.0, _dollars(raw))
+
+
+def settlement_realized_pnl(s: dict[str, Any]) -> float | None:
+    """Realized P&L (USD) of ONE Kalshi ``/portfolio/settlements`` row, or ``None``.
+
+    ``revenue`` is only the payout for contracts still UNPAIRED at settlement.
+    When the account buys the opposite side of a held position (a Quartermaster
+    exit, a stop or a flip: selling YES is booked as buying NO), Kalshi nets the
+    YES+NO pairs and redeems each pair for $1 at that moment. That cash never
+    appears in ``revenue``, yet the cost of BOTH sides stays in
+    ``yes_total_cost`` + ``no_total_cost``, so ``revenue - cost`` booked every
+    early exit as a near-total loss (474 YES + 474 NO: -$530 instead of -$56).
+    The paired $1 redemptions are added back here. Fees stay separate
+    (``fee_cost`` / fills ``total_fee``), as before.
+    """
+    revenue = _dollars(s.get("revenue"), cents=True)
+    yes_cost = s.get("yes_total_cost_dollars")
+    no_cost = s.get("no_total_cost_dollars")
+    if yes_cost is None and no_cost is None:
+        cost = _dollars(s.get("yes_total_cost"), cents=True) + _dollars(
+            s.get("no_total_cost"), cents=True
+        )
+    else:
+        cost = _dollars(yes_cost) + _dollars(no_cost)
+    if cost <= 0:
+        return None
+    paired = min(_settlement_count(s, "yes"), _settlement_count(s, "no"))
+    return revenue + paired - cost
+
+
 def _normalize_price(value: Any) -> float:
     """Normalize a contract price to a 0..1 dollar fraction."""
     p = _dollars(value)
@@ -146,22 +182,10 @@ async def poll_kalshi(client: Any, ticker: str | None = None, limit: int = 200) 
     wins = 0
     losses = 0
     for s in settlements:
-        # Kalshi /portfolio/settlements carries ``revenue`` (payout, integer cents)
-        # plus the per-side cost basis. The fixed-point API exposes the cost basis
-        # as ``yes_total_cost_dollars`` / ``no_total_cost_dollars`` (dollar strings);
-        # fall back to the legacy integer-cent fields if the new ones are absent.
-        revenue = _dollars(s.get("revenue"), cents=True)
-        yes_cost = s.get("yes_total_cost_dollars")
-        no_cost = s.get("no_total_cost_dollars")
-        if yes_cost is None and no_cost is None:
-            cost = _dollars(s.get("yes_total_cost"), cents=True) + _dollars(
-                s.get("no_total_cost"), cents=True
-            )
-        else:
-            cost = _dollars(yes_cost) + _dollars(no_cost)
-        if cost <= 0:
+        # Payout + netted-pair redemptions - cost basis (see settlement_realized_pnl).
+        pnl = settlement_realized_pnl(s)
+        if pnl is None:
             continue
-        pnl = revenue - cost
         realized += pnl
         wins += 1 if pnl > 0 else 0
         losses += 1 if pnl < 0 else 0
