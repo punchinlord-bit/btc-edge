@@ -70,6 +70,19 @@ def _kaidonno_credentials() -> tuple[str, str]:
         )
     except Exception as exc:  # noqa: BLE001 - config must never break execution
         logger.warning("Kaidonno settings lookup failed: %s", exc)
+    if key_id and private_key:
+        return key_id, private_key
+    # ``.env`` empty: fall back to the member's OWN Barbossa-verified key (the
+    # encrypted static-wallet slot), so a Telegram sync needs no restart.
+    try:
+        from btc_edge.accounts.static_wallet_credentials import resolve
+
+        slot = resolve(KAIDONNO_ACCOUNT_KEY)
+    except Exception as exc:  # noqa: BLE001 - a broken slot fails closed
+        logger.warning("Kaidonno static slot lookup failed: %s", type(exc).__name__)
+        slot = None
+    if slot is not None:
+        return slot
     return key_id, private_key
 
 

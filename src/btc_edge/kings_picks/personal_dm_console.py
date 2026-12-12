@@ -91,7 +91,9 @@ ACCOUNT_LABEL = {
 
 # Commands registered with ``setMyCommands`` so Telegram's [ / ] menu lists them.
 BOT_COMMANDS: tuple[tuple[str, str], ...] = (
-    ("register", "Enlist in the fleet — add your own Kalshi wallet (self-serve)"),
+    ("setup", "🔐 Connect your Kalshi wallet (paid automation members)"),
+    ("register", "🔐 Connect your Kalshi wallet (same as /setup)"),
+    ("unsynced", "🧭 Members still needing a Kalshi wallet sync (ADMIN only)"),
     ("join", "💳 Choose your membership — 30-day or lifetime plans"),
     ("wallet", "Open your personal Whale Scaling Control Center"),
     ("whale_shark", "🦈 Whale Shark experimental lane status (ADMIN only)"),
@@ -1698,7 +1700,8 @@ SCORECARD_COMMANDS: frozenset[str] = frozenset({"scorecard", "scores", "duncalls
 #: ``CONSOLE_COMMANDS`` router) but still registered in ``setMyCommands`` — so a
 #: registered command is always one this module actually owns.
 DIRECT_HANDLED_COMMANDS: frozenset[str] = frozenset(
-    {"register", "join", "whale_shark", "brain", "plans", "trial", "grant", "pinpearl", "invite", "live"}
+    {"register", "setup", "unsynced", "join", "whale_shark", "brain", "plans", "trial", "grant",
+     "pinpearl", "invite", "live"}
 )
 
 #: Public-facing acquisition commands (no whale RBAC gate — anyone may view the
@@ -2483,7 +2486,7 @@ async def handle_portal_activation(
         return True
     set_dm_reachable(uid, True)
     if node.capabilities.can_auto_trade:
-        nxt = ("Next: send /register to connect your Kalshi API key. "
+        nxt = ("Next: send /setup and Barbossa will help you connect your Kalshi API key. "
                "Auto-trading stays OFF until your wallet verifies.")
     else:
         nxt = "Your signal alerts are live. Upgrade any time at blackpearlbtc.com."
@@ -2554,7 +2557,13 @@ async def handle_message(
         if rbac.is_admin_user(_as_int(user_id)):
             from btc_edge.accounts.provisioning import tree_overview_text
 
-            await send_message(chat_id or admin_chat_id(), tree_overview_text(), parse_mode="HTML")
+            from btc_edge.kings_picks.barbossa_sync import tree_sync_footer
+
+            await send_message(
+                chat_id or admin_chat_id(),
+                tree_overview_text() + "\n\n" + tree_sync_footer(),
+                parse_mode="HTML",
+            )
         else:
             logging.getLogger("btc_edge.security").warning(
                 "SECURITY admin-only /tree denied: caller=%s",
@@ -2563,23 +2572,20 @@ async def handle_message(
             await send_message(chat_id or str(user_id), "⛔ Access denied.")
         return True
 
-    # 1.5) Self-serve member registration. ``/register`` starts the guided flow;
-    #      any message from a user mid-flow is treated as their next step
-    #      (key id -> private key -> plan), never a console command.
-    if cmd == "register":
-        from btc_edge.kings_picks.selfserve_onboarding import start_registration
+    # 1.5) Wallet sync. ``/register`` + ``/setup`` belong to Barbossa's DM-only,
+    #      tree-gated sync flow: the tier ALWAYS comes from the tenant tree
+    #      (portal / admin), never from the member, so this can never grant a
+    #      plan or revive a revoked member. ``/unsynced`` is the Admin radar.
+    #      (The poller normally routes these to Barbossa before the console;
+    #      this branch keeps the console safe when called directly.)
+    if cmd in ("register", "setup", "unsynced"):
+        from btc_edge.kings_picks import barbossa_sync
 
-        text = start_registration(user_id, username)
-        await send_message(chat_id or str(user_id), text, parse_mode="HTML")
-        return True
-    from btc_edge.kings_picks.selfserve_onboarding import (
-        advance as _advance_registration,
-        is_registered_flow,
-    )
-
-    if is_registered_flow(user_id):
-        reply, _completed = _advance_registration(user_id, raw)
-        await send_message(chat_id or str(user_id), reply, parse_mode="HTML")
+        await barbossa_sync.handle_message({
+            "from": {"id": user_id, "username": username},
+            "chat": {"id": chat_id or user_id, "type": chat_type},
+            "text": raw,
+        })
         return True
 
     # 1.6) 🦈 Whale Shark lane status (ADMIN only) — a read-only card for the

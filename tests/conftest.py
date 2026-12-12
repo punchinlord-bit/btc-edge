@@ -179,6 +179,7 @@ def _reset_singletons() -> None:
         ("btc_edge.grader_scorecard", "reset_grader_scorecard_dedup"),
         ("btc_edge.kings_picks.wallet_store", "reset_wallet_stores"),
         ("btc_edge.accounts.tenant_tree", "reset_tenant_tree"),
+        ("btc_edge.kings_picks.barbossa_sync", "reset_state_stores"),
     ):
         try:
             module = __import__(module_name, fromlist=[reset])

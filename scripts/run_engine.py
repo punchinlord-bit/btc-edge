@@ -794,6 +794,34 @@ async def _subscription_alert_loop() -> None:
         await asyncio.sleep(6 * 3600)  # every 6 hours
 
 
+async def _barbossa_sync_nudge_loop() -> None:
+    """Hourly: Barbossa's friendly wallet-sync greeting to unsynced paid members.
+
+    Only Tier 2 / Tier 3 automation members whose wallet is not verified are
+    eligible; the per-tenant cooldown (one greeting per 36h), "Remind Me Later"
+    snooze and DM reachability live in ``data/tenant_tree.db``, so a restart
+    never re-greets anyone. Sends only 10:00-21:00 US/Eastern. Never raises.
+    """
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from btc_edge.kings_picks.barbossa_sync import run_nudge_cycle
+
+    log = logging.getLogger("barbossa_sync_nudge_loop")
+    await asyncio.sleep(600.0)  # let the poller settle after a (re)start
+    while True:
+        try:
+            hour = datetime.now(ZoneInfo("America/New_York")).hour
+            if 10 <= hour < 21:
+                report = await run_nudge_cycle()
+                sent = {k: v for k, v in report.items() if v in ("sent", "dm_not_started")}
+                if sent:
+                    log.info("barbossa sync nudges: %s", sent)
+        except Exception as exc:  # noqa: BLE001 - a nudge loop must never die
+            log.warning("barbossa sync nudge loop failed: %s", type(exc).__name__)
+        await asyncio.sleep(3600.0)
+
+
 async def _whale_shark_brain_loop() -> None:
     """Daily Whale Shark vs Shark Bot brain update → the ADMIN's personal DM.
 
@@ -1165,6 +1193,7 @@ def main() -> int:
 
     # Paid-subscription expiry alerts: remind the admin + each tenant near renewal.
     loop.create_task(_subscription_alert_loop())
+    loop.create_task(_barbossa_sync_nudge_loop())
 
     # 🦈 Whale Shark lane: start the isolated experimental-model runner (paper
     # mode) with a LIVE window source that joins the open KXBTC15M snapshot with

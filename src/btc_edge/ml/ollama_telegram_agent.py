@@ -329,6 +329,10 @@ class AutonomousDeskAgent:
             msg_id = int(msg.get("message_id") or 0)
             if not chat_id or not msg_id:
                 return
+            # NEVER mirror key material: the sync handlers wipe it from Telegram,
+            # and a copy must not survive in Discord or the dead-letter store.
+            if "-----BEGIN" in str(text or "") and "PRIVATE KEY" in str(text or "").upper():
+                return
             self._mirror.enqueue(chat_id, msg_id, text)
         except Exception as exc:  # noqa: BLE001 - a mirror hiccup must not stall the poller
             logger.debug("desk agent: discord mirror enqueue failed: %s", exc)
@@ -825,6 +829,18 @@ class AutonomousDeskAgent:
         data = str(cbq.get("data") or "")
         frm = cbq.get("from") or {}
         chat = (cbq.get("message") or {}).get("chat") or {}
+        # 🏴‍☠️ Barbossa wallet-sync buttons (``bsync:``). The module resolves the
+        # caller from ``from.id`` against the tenant tree itself (admin-only
+        # actions included) and ALWAYS answers the callback, denied or not.
+        if data.startswith("bsync:"):
+            try:
+                from btc_edge.kings_picks import barbossa_sync
+
+                await barbossa_sync.handle_callback(cbq)
+            except Exception as exc:  # noqa: BLE001 - never break the poll loop
+                logger.warning("barbossa sync callback failed: %s", type(exc).__name__)
+                await self._reject_callback(cb_id, "❌ Something went wrong")
+            return
         identity = self._authorized_identity(
             frm.get("id"), frm.get("username"), chat.get("id")
         )
@@ -1547,7 +1563,8 @@ class AutonomousDeskAgent:
                     if (chat_id not in (str(self.chat_id), str(self.admin_user_id))
                             and not self._is_shipmate_msg(msg)
                             and not self._is_kaidonno_msg(msg)
-                            and not self._is_shipmate_full_msg(msg)):
+                            and not self._is_shipmate_full_msg(msg)
+                            and not self._is_tree_member_msg(msg)):
                         continue
                     # Text OR a document caption — a ``/sync`` key file carries its
                     # command in the caption, and a bare key document must still
@@ -1934,6 +1951,50 @@ class AutonomousDeskAgent:
         except (TypeError, ValueError):
             return False
         return _rbac.is_shipmate_full_user(uid, self._sender_username(msg))
+
+    def _is_tree_member_msg(self, msg: Any) -> bool:
+        """True for a private DM from ANY member bound in the unified tenant tree.
+
+        The tree is the canonical member list: a paid member provisioned by the
+        portal (or a static lane like KAIDONNO) must be able to reach Barbossa's
+        wallet sync even before any legacy store knows them. Identity is the
+        immutable ``from.id`` only, and every handler still authorizes on its own.
+        """
+        if not isinstance(msg, dict):
+            return False
+        uid = self._sender_user_id(msg)
+        if uid is None or self._is_admin_msg(msg):
+            return False
+        chat = msg.get("chat") or {}
+        if chat.get("type") != "private":
+            return False
+        try:
+            if int(chat.get("id")) != int(uid):
+                return False
+            from btc_edge.accounts.tenant_tree import get_tenant_tree
+
+            return get_tenant_tree().get_by_telegram(uid) is not None
+        except Exception:  # noqa: BLE001 - an unreadable tree admits nobody new
+            return False
+
+    async def _handle_barbossa_sync(self, msg: Any = None) -> bool:
+        """Barbossa's DM-only wallet sync (+ Admin ``/unsynced``). True if consumed.
+
+        Runs FIRST so a private key is wiped (group or DM) before any other
+        handler, narrator or mirror can see it.
+        """
+        if not isinstance(msg, dict):
+            return False
+        try:
+            from btc_edge.kings_picks import barbossa_sync
+        except Exception as exc:  # noqa: BLE001 - optional module must not break
+            logger.warning("barbossa sync unavailable: %s", exc)
+            return False
+        try:
+            return await barbossa_sync.handle_message(msg)
+        except Exception as exc:  # noqa: BLE001 - never break the poll loop
+            logger.warning("barbossa sync dispatch failed: %s", type(exc).__name__)
+            return False
 
     async def _handle_shipmates(self, text: str, msg: Any = None) -> bool:
         """Route a message to the Tier-3 Shipmate control surface.
@@ -2474,8 +2535,12 @@ class AutonomousDeskAgent:
     async def _handle_user_message(self, text: str, msg: Any = None) -> None:
         """Answer an operator question with a data-backed Ollama reply."""
         text = text.strip()
-        # TIER-3 SHIPMATE CONTROL SURFACE. Runs FIRST so the group-leak guard
-        # wipes a pasted private key before any other handler can see it.
+        # BARBOSSA WALLET SYNC. Runs FIRST: it wipes key material in any chat
+        # and owns /setup, /sync, /register, /start sync and Admin /unsynced.
+        if await self._handle_barbossa_sync(msg):
+            return
+        # TIER-3 SHIPMATE CONTROL SURFACE. Its group-leak guard wipes a pasted
+        # private key before any later handler can see it.
         if await self._handle_shipmates(text, msg):
             return
         # Personal Whale Control Center owns its own command surface + the
