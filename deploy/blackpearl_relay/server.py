@@ -601,14 +601,12 @@ async def ws_telemetry(websocket: WebSocket) -> None:
     Sends a frame immediately on connect, then one *the moment* a new engine push
     lands (woken by the ``_push_seq`` counter, ~<150ms added latency) with a 1s
     heartbeat fallback so a stalled engine is still reported as ``stale`` rather
-    than silently frozen. Auth mirrors ``/ws``: Telegram ``initData`` HMAC or the
-    ``DEV_BYPASS_TOKEN``.
+    than silently frozen. Public: the frame only carries market data (strike/spot/
+    p_up/window), never account info, so it mirrors the public
+    ``/api/btc-15m/telemetry`` endpoint and needs no auth.
     """
     import json
 
-    if not _ws_authorized(websocket):
-        await websocket.close(code=4401)
-        return
     await websocket.accept()
     _telem_sockets.add(websocket)
     last_seq = -1
@@ -656,6 +654,71 @@ async def ws_endpoint(websocket: WebSocket) -> None:
         pass
     finally:
         _connected.discard(websocket)
+
+
+@app.websocket("/ws/dead-reckoning")
+async def ws_dead_reckoning(websocket: WebSocket) -> None:
+    """Live Dead Reckoning stream (snapshot + candles) — public market data.
+
+    The embedded Dead Reckoning chart (``terminal_chart.html`` →
+    ``js/dead-reckoning/api.js``) connects here (optionally with ``?key=<dashboard
+    API key>``) and sends ``{"op":"subscribe","source":...,"interval":...}``. We
+    push a ``snapshot`` frame on (re)subscribe and ``candles`` frames every 2s so
+    the chart updates in real time. No account data is ever sent — this mirrors the
+    public ``/api/dead-reckoning/*`` endpoints, not the authenticated ``/ws`` feed.
+    """
+    import json
+
+    from dead_reckoning_feed import fetch_candles, fetch_snapshot
+
+    await websocket.accept()
+    state = {"source": "COINBASE", "interval": 60}
+
+    async def _send_snapshot() -> None:
+        snap = await asyncio.to_thread(fetch_snapshot)
+        await websocket.send_text(json.dumps({"type": "snapshot", "data": snap}, default=str))
+
+    async def _send_candles() -> None:
+        candles = await asyncio.to_thread(fetch_candles, state["source"], state["interval"], None)
+        await websocket.send_text(json.dumps({"type": "candles", **candles}, default=str))
+
+    async def _streamer() -> None:
+        while True:
+            await asyncio.sleep(2.0)
+            try:
+                await _send_candles()
+            except Exception:  # noqa: BLE001 - a dead socket ends the stream
+                return
+
+    try:
+        await _send_snapshot()
+    except Exception:  # noqa: BLE001 - client already gone
+        return
+    task = asyncio.create_task(_streamer())
+    try:
+        while True:
+            raw = await websocket.receive_text()
+            try:
+                msg = json.loads(raw)
+            except Exception:  # noqa: BLE001 - not JSON, ignore
+                msg = {}
+            if msg.get("op") == "subscribe":
+                src = str(msg.get("source") or "COINBASE").upper()
+                state["source"] = "COINBASE" if src == "COINBASE" else "BRTI"
+                try:
+                    state["interval"] = int(msg.get("interval") or 60)
+                except (TypeError, ValueError):
+                    state["interval"] = 60
+                try:
+                    await _send_snapshot()
+                except Exception:  # noqa: BLE001
+                    return
+    except WebSocketDisconnect:
+        pass
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        task.cancel()
 
 
 @app.get("/")
