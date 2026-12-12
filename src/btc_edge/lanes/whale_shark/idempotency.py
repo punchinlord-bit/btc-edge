@@ -112,7 +112,15 @@ def client_order_id_for(
     )
     edge_short = "".join(ch for ch in str(edge_name or "edge") if ch.isalnum())[:12] or "edge"
     side_norm = "yes" if str(side).strip().lower() == "yes" else "no"
-    return f"ws-{window_id}-{str(asset).upper()}-{side_norm}-{edge_short}-{h}"
+    # Kalshi V2 caps client_order_id at 64 chars from [A-Za-z0-9_-:+=/]; the old
+    # ``ws-<window>-<asset>-<side>-<edge>-<hash16>`` form ran 63-64 chars (zero
+    # headroom). Hash every variable part into a <=40-char deterministic id.
+    from btc_edge.connectors.kalshi_client import compact_client_order_id
+
+    asset_tag = "".join(ch for ch in str(asset).upper() if ch.isalnum())[:5] or "X"
+    return compact_client_order_id(
+        f"ws-{asset_tag}-{side_norm}", window_id, str(asset).upper(), side_norm, edge_short, h
+    )
 
 
 @dataclass(slots=True)

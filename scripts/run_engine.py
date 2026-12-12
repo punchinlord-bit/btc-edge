@@ -1373,7 +1373,8 @@ def main() -> int:
             }
 
         from btc_edge.quartermaster import QuartermasterConfigStore, QuartermasterStateStore
-        from btc_edge.quartermaster.sentinel import QuartermasterSentinel
+        from btc_edge.quartermaster.coverage import make_sentinel_clients_fn
+        from btc_edge.quartermaster.sentinel import QuartermasterSentinel, manual_non_crypto
         from btc_edge.web.app import _alerter
 
         _sentinel_clients: dict[str, Any] = {"ADMIN": kalshi_client}
@@ -1383,6 +1384,13 @@ def main() -> int:
         _sentinel = QuartermasterSentinel(
             config_store=QuartermasterConfigStore(),
             clients=_sentinel_clients,
+            # Dynamic coverage: ADMIN + every QM-entitled, wallet-verified member in
+            # data/tenant_tree.db (refreshed every 5 min; per-wallet qm_config opt-in).
+            clients_fn=make_sentinel_clients_fn(kalshi_client, prebuilt=_sentinel_clients),
+            # Manual-bet guard, lock 1 of 2 (lock 2 = owned-position check inside the
+            # Sentinel): any non-crypto position (boxing, sports, ...) is manual.
+            manual_owned_fn=manual_non_crypto,
+            require_bot_owned=True,
             alerter=_alerter,
             spot_fn=_sentinel_spot,
             strike_fn=_sentinel_strike,

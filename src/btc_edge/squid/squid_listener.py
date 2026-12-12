@@ -60,6 +60,8 @@ BOT_ORDER_PREFIXES = (
     "shark_",
     "qm_",
     "qm-",
+    "qm:",
+    "ws-",
     "kp-",
     "kp_",
     "bp-",

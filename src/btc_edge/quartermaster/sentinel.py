@@ -61,6 +61,82 @@ PENDING_TTL_SEC = 15.0
 
 SHARK_MANAGED_SERIES = ("KXBTC15M",)
 
+#: HARD crypto-series allowlist (ticker prefixes). The Sentinel may ONLY ever
+#: auto-exit positions in these series. Boxing / sports / politics / any manual
+#: non-crypto bet is skipped unconditionally - this lock is NOT controlled by
+#: ``SENTINEL_IGNORE_MANUAL`` or any other env toggle.
+SENTINEL_SERIES_PREFIXES: tuple[str, ...] = ("KXBTC", "KXETH", "KXSOL", "KXXRP")
+
+#: How long a bot-ownership verdict for (wallet, ticker) is reused.
+OWNERSHIP_TTL_OWNED_SEC = 900.0
+OWNERSHIP_TTL_NOT_OWNED_SEC = 120.0
+#: How often the dynamic tenant client map is refreshed.
+CLIENT_REFRESH_SEC = 300.0
+
+
+def sentinel_series_allowed(ticker: Any) -> bool:
+    """True only for the crypto series the Sentinel is permitted to manage."""
+    t = str(ticker or "").strip().upper()
+    return bool(t) and t.startswith(SENTINEL_SERIES_PREFIXES)
+
+
+def manual_non_crypto(pos: "NormalizedPosition") -> bool:
+    """``manual_owned_fn`` for production wiring: every non-crypto position is manual."""
+    return not sentinel_series_allowed(pos.ticker)
+
+
+def _order_rows(payload: Any) -> list[dict[str, Any]]:
+    rows = payload.get("orders") if isinstance(payload, dict) else payload
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+
+def _order_filled_qty(row: dict[str, Any]) -> float:
+    for key in ("fill_count_fp", "fill_count", "filled_count"):
+        raw = row.get(key)
+        if raw in (None, ""):
+            continue
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            continue
+    status = str(row.get("status") or "").lower()
+    return 1.0 if status in ("executed", "filled") else 0.0
+
+
+async def default_bot_owned(wallet: str, client: Any, pos: "NormalizedPosition") -> bool:
+    """Owned-position check: did a BOT order actually fill on this ticker?
+
+    Lists the wallet's orders for the ticker and returns True only when at least
+    one order with fills carries a bot ``client_order_id`` prefix (or its order id
+    is recorded in a local bot-order table). Any error or a client without
+    ``get_orders`` -> False (fail closed: an unverifiable position is never sold).
+    """
+    del wallet
+    get_orders = getattr(client, "get_orders", None)
+    if get_orders is None:
+        return False
+    try:
+        payload = await get_orders(ticker=pos.ticker)
+    except Exception as exc:  # noqa: BLE001 - fail closed
+        logger.warning("sentinel: ownership lookup failed for %s: %s", pos.ticker, exc)
+        return False
+    try:
+        from btc_edge.squid.squid_listener import is_bot_order, lookup_bot_order_source
+    except Exception:  # noqa: BLE001
+        return False
+    for row in _order_rows(payload):
+        if _order_filled_qty(row) <= 0:
+            continue
+        cid, oid = row.get("client_order_id"), row.get("order_id")
+        if is_bot_order(cid, None):
+            return True
+        try:
+            if lookup_bot_order_source(oid, cid) is not None:
+                return True
+        except Exception:  # noqa: BLE001
+            continue
+    return False
+
 # --- price-regime exit policy (all integer CENTS, env-overridable) -------------
 #: Entries at or below this are LONGSHOTS: no drawdown stop-loss (a mid-window
 #: dip is normal noise for a convex payoff); they exit only via a profitable TP.
@@ -209,6 +285,10 @@ class NormalizedPosition:
     @property
     def series(self) -> str:
         return self.ticker.split("-", 1)[0].upper()
+
+    @property
+    def crypto_allowed(self) -> bool:
+        return sentinel_series_allowed(self.ticker)
 
 
 @dataclass(slots=True)
@@ -668,6 +748,10 @@ class QuartermasterSentinel:
         ignore_manual: bool | None = None,
         state_store: Any = None,
         manual_owned_fn: Callable[[NormalizedPosition], bool] | None = None,
+        bot_owned_fn: Callable[[str, Any, NormalizedPosition], Awaitable[bool]] | None = None,
+        require_bot_owned: bool = True,
+        clients_fn: Callable[[], dict[str, Any]] | None = None,
+        allowed_wallets: tuple[str, ...] | None = None,
     ) -> None:
         self.config_store = config_store
         self.clients = clients
@@ -681,6 +765,17 @@ class QuartermasterSentinel:
         self.ignore_manual = ignore_manual if ignore_manual is not None else ignore_manual_enabled()
         self.state_store = state_store
         self.manual_owned_fn = manual_owned_fn
+        #: Owned-position check (second lock after the crypto allowlist).
+        self.bot_owned_fn = bot_owned_fn or default_bot_owned
+        self.require_bot_owned = bool(require_bot_owned)
+        self._ownership: dict[tuple[str, str], tuple[bool, float]] = {}
+        #: Dynamic tenant coverage: ``clients_fn`` returns the CURRENT wallet ->
+        #: client map (ADMIN + every QM-entitled, wallet-verified tenant).
+        self.clients_fn = clients_fn
+        self._clients_refreshed_at = float("-inf")
+        self.allowed_wallets = (
+            tuple(normalize_wallet(w) for w in allowed_wallets) if allowed_wallets else None
+        )
         self.poll_interval = poll_interval
         self.endgame_poll_interval = endgame_poll_interval
         self.now_fn = now_fn or time.time
@@ -713,6 +808,55 @@ class QuartermasterSentinel:
         self._expired_tickers.add(ticker)
         for key in [k for k in self._states if k[1] == ticker]:
             self._states.pop(key, None)
+
+    def _wallet_allowed(self, wallet: str) -> bool:
+        if self.allowed_wallets is not None:
+            return wallet in self.allowed_wallets
+        if self.clients_fn is not None:
+            return True  # the dynamic map is already entitlement-filtered
+        return wallet_allowed(wallet)
+
+    def _refresh_clients(self, now: float) -> None:
+        if self.clients_fn is None or (now - self._clients_refreshed_at) < CLIENT_REFRESH_SEC:
+            return
+        self._clients_refreshed_at = now
+        try:
+            fresh = self.clients_fn() or {}
+        except Exception as exc:  # noqa: BLE001 - keep the last good map
+            logger.warning("sentinel: tenant client refresh failed: %s", exc)
+            return
+        merged: dict[str, Any] = {}
+        for raw, client in fresh.items():
+            if client is None:
+                continue
+            key = normalize_wallet(raw)
+            merged[key] = self.clients.get(key, client)  # reuse live clients
+        if merged:
+            added = sorted(set(merged) - set(self.clients))
+            removed = sorted(set(self.clients) - set(merged))
+            if added or removed:
+                logger.info("sentinel: coverage now %s (+%s -%s)", sorted(merged), added, removed)
+            self.clients = merged
+
+    async def _is_bot_owned(self, wallet: str, client: Any, pos: NormalizedPosition, now: float) -> bool:
+        key = (wallet, pos.ticker)
+        hit = self._ownership.get(key)
+        if hit is not None:
+            owned, ts = hit
+            ttl = OWNERSHIP_TTL_OWNED_SEC if owned else OWNERSHIP_TTL_NOT_OWNED_SEC
+            if now - ts < ttl:
+                return owned
+        try:
+            owned = bool(await self.bot_owned_fn(wallet, client, pos))
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            logger.warning("sentinel: ownership check error %s %s: %s", wallet, pos.ticker, exc)
+            owned = False
+        if len(self._ownership) > 5000:
+            self._ownership.clear()
+        self._ownership[key] = (owned, now)
+        if not owned:
+            logger.info("sentinel: skip %s %s - no bot-placed fill (manual position)", wallet, pos.ticker)
+        return owned
 
     def _state(self, wallet: str, ticker: str) -> PositionState:
         key = (wallet, ticker)
@@ -827,9 +971,10 @@ class QuartermasterSentinel:
         books: dict[str, Any] = {}
         in_endgame = False
 
-        for raw_wallet, client in self.clients.items():
+        self._refresh_clients(now)
+        for raw_wallet, client in list(self.clients.items()):
             wallet = normalize_wallet(raw_wallet)
-            if not wallet_allowed(wallet):
+            if not self._wallet_allowed(wallet):
                 continue
             cfg = self.config_store.get(wallet)
             if not cfg.enabled:
@@ -839,6 +984,9 @@ class QuartermasterSentinel:
             for row in await self._positions(client):
                 pos = normalize_position(row)
                 if pos is None or self.shark_owned_fn(pos):
+                    continue
+                # LOCK 1 (unconditional): crypto-series allowlist. Never toggleable.
+                if not pos.crypto_allowed:
                     continue
                 if self.ignore_manual and self.manual_owned_fn is not None and self.manual_owned_fn(pos):
                     continue
@@ -858,6 +1006,9 @@ class QuartermasterSentinel:
                     continue
                 if ttc <= 0:
                     self._prune_expired(pos.ticker)
+                    continue
+                # LOCK 2: owned-position check - only positions a bot order filled.
+                if self.require_bot_owned and not await self._is_bot_owned(wallet, client, pos, now):
                     continue
                 book = await self._book(client, pos.ticker, books)
                 if book is None:
@@ -986,10 +1137,20 @@ class QuartermasterSentinel:
         )
 
     def _exit_client_order_id(self, wallet: str, ticker: str) -> str:
-        """Unique per attempt: deterministic prefix + ms timestamp + counter."""
+        """Kalshi-valid (<=40 chars) and FRESH per attempt.
+
+        ``qm-x:<sha256(wallet|ticker|ms|counter|pid)>``: the ``qm-`` bot prefix keeps
+        the manual-vs-bot classifiers working; every attempt hashes in the ms clock,
+        a process-local counter and the pid, so no retry ever reuses an id (we never
+        rely on Kalshi's post-close ``409`` duplicate handling).
+        """
+        from btc_edge.connectors.kalshi_client import compact_client_order_id
+
         self._exit_attempt += 1
         ms = int(self.now_fn() * 1000)
-        return f"qm-sentinel:{wallet}:{ticker}:exit:{ms}-{self._exit_attempt}"
+        return compact_client_order_id(
+            "qm-x", wallet, ticker, ms, self._exit_attempt, os.getpid(), time.monotonic_ns()
+        )
 
     def _persist_exit(
         self, wallet: str, pos: NormalizedPosition, d: SentinelDecision,
@@ -1077,6 +1238,10 @@ class QuartermasterSentinel:
 
 __all__ = [
     "ALLOWED_WALLETS",
+    "SENTINEL_SERIES_PREFIXES",
+    "default_bot_owned",
+    "manual_non_crypto",
+    "sentinel_series_allowed",
     "CooldownTracker",
     "NormalizedPosition",
     "PendingExitLock",

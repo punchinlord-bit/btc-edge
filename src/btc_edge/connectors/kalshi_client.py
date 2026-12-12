@@ -18,6 +18,7 @@ import base64
 import json
 import logging
 import math
+import re
 import time
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
@@ -653,6 +654,48 @@ def idempotent_client_order_id(
     return f"AI_v3_{digest}"
 
 
+#: Kalshi V2 ``client_order_id`` contract: 1-64 chars from ``[A-Za-z0-9_-:+=/]``.
+#: Anything else is rejected with a bare ``400 invalid_parameters`` (no details),
+#: which is exactly how 157/157 Sentinel exits died (66-86 char ids with ``.``).
+KALSHI_CLIENT_ORDER_ID_MAX_LEN = 64
+#: House budget for ids we mint ourselves: leaves headroom for ``-iocN`` suffixes.
+HOUSE_CLIENT_ORDER_ID_MAX_LEN = 40
+_CLIENT_ORDER_ID_RE = re.compile(r"[A-Za-z0-9_\-:+=/]{1,64}")
+
+
+def is_valid_client_order_id(client_order_id: Any) -> bool:
+    """True when ``client_order_id`` satisfies the Kalshi V2 charset/length rules."""
+    return isinstance(client_order_id, str) and bool(
+        _CLIENT_ORDER_ID_RE.fullmatch(client_order_id)
+    )
+
+
+def validate_client_order_id(client_order_id: Any) -> str:
+    """Return ``client_order_id`` or raise ``ValueError`` (fail closed, pre-send)."""
+    if not is_valid_client_order_id(client_order_id):
+        shown = str(client_order_id)
+        raise ValueError(
+            "invalid Kalshi client_order_id (len=%d, must match [A-Za-z0-9_-:+=/]{1,64}): %r"
+            % (len(shown), shown[:80])
+        )
+    return client_order_id
+
+
+def compact_client_order_id(prefix: str, *parts: Any, max_len: int = HOUSE_CLIENT_ORDER_ID_MAX_LEN) -> str:
+    """Deterministic, Kalshi-valid id: ``<prefix>:<sha256(parts)>`` within ``max_len``.
+
+    ``prefix`` keeps a recognizable bot tag (``qm-``/``ws-``...) for the manual-vs-bot
+    classifiers; every variable part (tickers with ``.``, long tenant ids) is hashed.
+    """
+    import hashlib
+
+    clean = re.sub(r"[^A-Za-z0-9_\-:+=/]", "", str(prefix))[: max(1, max_len - 13)]
+    raw = "|".join(str(p) for p in parts)
+    room = max(12, max_len - len(clean) - 1)
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:room]
+    return validate_client_order_id(f"{clean}:{digest}"[:max_len])
+
+
 def build_kalshi_order_body(
     ticker: str,
     side: str,  # yes | no
@@ -717,8 +760,10 @@ def build_kalshi_order_body(
         # ``client_order_id`` is the idempotency key we own. It is echoed back on
         # the order, so a missing ``order_id`` in the acknowledgement can ALWAYS be
         # resolved by looking the order up by this id instead of raising.
-        "client_order_id": client_order_id
-        or _client_order_id(ticker, side, action, count_val, price),
+        # Fail closed BEFORE the POST: a malformed id is a guaranteed 400.
+        "client_order_id": validate_client_order_id(
+            client_order_id or _client_order_id(ticker, side, action, count_val, price)
+        ),
     }
 
 

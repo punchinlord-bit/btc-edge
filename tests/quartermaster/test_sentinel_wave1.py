@@ -249,7 +249,10 @@ def test_p13_partial_then_retry_uses_new_client_order_id(tmp_path, monkeypatch):
     asyncio.run(s._execute_sell("ADMIN", client, pos, _sell_decision(5), None, None))
     cids = [o["client_order_id"] for o in client.orders]
     assert len(cids) == 2 and cids[0] != cids[1]
-    assert all(c.startswith("qm-sentinel:ADMIN:KXETH15M-T:exit:") for c in cids)
+    # Kalshi V2-valid (<=40 chars, allowed charset) and bot-tagged for classifiers.
+    from btc_edge.connectors.kalshi_client import is_valid_client_order_id
+
+    assert all(c.startswith("qm-x:") and len(c) <= 40 and is_valid_client_order_id(c) for c in cids)
     # Retry sized to what is still actually held (5 - 2 = 3).
     assert client.orders[1]["count"] == 3
     assert all(o["reduce_only"] is True and o["order_type"] == "ioc" for o in client.orders)
@@ -324,6 +327,10 @@ class _RunClient:
         return {"order": {"order_id": "x", "fill_count_fp": "10.00"}}
 
 
+async def _always_owned(wallet, client, pos):
+    return True
+
+
 def _run_sentinel(tmp_path, client, strike_fn, now=10_000.0):
     s = QuartermasterSentinel(
         config_store=SimpleNamespace(get=lambda w: SimpleNamespace(
@@ -331,6 +338,7 @@ def _run_sentinel(tmp_path, client, strike_fn, now=10_000.0):
         clients={"ADMIN": client}, dry_run=True, autonomous_live=False,
         now_fn=lambda: now, lock=PendingExitLock(str(tmp_path / "lock.db")),
         shark_owned_fn=lambda p: False, strike_fn=strike_fn,
+        bot_owned_fn=_always_owned,
     )
     s._spot_adverse = lambda side: True  # worst case for the old ttc=0 bug
     return s

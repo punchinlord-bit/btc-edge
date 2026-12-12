@@ -121,7 +121,19 @@ class Quartermaster:
         # Deterministic on (wallet, signal, action): a RETRY of the same leg is
         # idempotent at the exchange (no double-buy); a distinct action (entry vs
         # bailout sell) gets a distinct id.
-        return f"qm:{wallet_id}:{signal_id}:{action}"
+        raw = f"qm:{wallet_id}:{signal_id}:{action}"
+        # Kalshi V2: <=64 chars from [A-Za-z0-9_-:+=/]. Exit retries append ``:N``,
+        # so keep the base <=34; a longer / non-conforming base is hashed
+        # deterministically (same inputs -> same id, so retries stay idempotent).
+        from btc_edge.connectors.kalshi_client import (
+            compact_client_order_id,
+            is_valid_client_order_id,
+        )
+
+        if len(raw) <= 34 and is_valid_client_order_id(raw):
+            return raw
+        tag = "".join(ch for ch in str(wallet_id) if ch.isalnum() or ch in "_-")[:10] or "W"
+        return compact_client_order_id(f"qm:{tag}", wallet_id, signal_id, action, max_len=34)
 
     def _decision(
         self, kind: DecisionKind, *, wallet_id: str, signal_id: str,
