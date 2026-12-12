@@ -17,9 +17,15 @@ from btc_edge.execution.execution_guards import exact_taker_fee_cents
 from btc_edge.lanes.whale_shark.config import WhaleSharkConfig
 
 
+#: Kalshi contracts trade 1..99c; a paper fill outside that band is impossible
+#: (the old simulator booked 99/100/101c fills from a synthetic mid+1 "ask").
+MIN_PRICE_CENTS = 1
+MAX_PRICE_CENTS = 99
+
+
 @dataclass(slots=True)
 class PaperFill:
-    status: str  # "filled" | "unfilled"
+    status: str  # "filled" | "unfilled" | "resting"
     filled_contracts: int
     fill_price_cents: int
     fee_cents: int
@@ -44,38 +50,56 @@ class PaperFillSimulator:
     ) -> PaperFill:
         """Return a deterministic paper fill for one order.
 
-        ``book_snapshot`` carries ``best_bid``/``best_ask`` (cents) and optional
-        ``bid_size``/``ask_size``. A post-only maker only fills if its price is
-        marketable at the resting bid (otherwise it rests -> modelled unfilled in
-        this one-shot snapshot). A taker crosses the spread and pays the exact fee.
+        ``book_snapshot`` is in the BOUGHT side's own terms: ``best_bid`` /
+        ``best_ask`` (cents) of the contract we buy (YES quotes for ``yes``, the
+        complementary NO quotes for ``no``).
+
+        * Post-only maker: never fills on submit. If it would cross it is rejected
+          (``unfilled``); otherwise it RESTS (``resting``) and only fills later via
+          :meth:`maker_touch_fill` when the book trades down to its price.
+        * Taker: lifts the real ask (+1c slippage), capped at the limit and 99c;
+          no ask / ask above the limit / ask >= 100c -> ``unfilled``.
         """
+        del side  # the snapshot is already side-normalised
         n = max(0, int(contracts))
         if n < 1:
             return PaperFill("unfilled", 0, 0, 0, is_maker=post_only)
 
-        best_bid = int(book_snapshot.get("best_bid") or 0)
         best_ask = int(book_snapshot.get("best_ask") or 0)
-        limit = int(limit_price_cents)
+        limit = min(int(limit_price_cents), MAX_PRICE_CENTS)
+        if limit < MIN_PRICE_CENTS:
+            return PaperFill("unfilled", 0, 0, 0, is_maker=post_only)
 
         if post_only:
-            # Maker: rest at/under the bid. In a one-shot snapshot we only count a
-            # fill if the quote is immediately marketable (crosses to the ask);
-            # otherwise it rests behind queue priority -> unfilled this tick.
             if best_ask and limit >= best_ask:
                 # Would cross -> a post-only order is REJECTED, never a taker fill.
                 return PaperFill("unfilled", 0, 0, 0, is_maker=True)
-            fee = int(math.ceil(self.config.maker_fee_rate * n * (limit / 100.0) * (1 - limit / 100.0) * 100.0))
-            return PaperFill("filled", n, limit, fee, is_maker=True)
+            return PaperFill("resting", 0, limit, 0, is_maker=True)
 
-        # Taker: cross the spread, 1c slippage against us capped by the limit.
-        ref = best_ask if str(side).lower() == "yes" else best_bid
-        if not ref:
-            ref = limit
-        slipped = min(limit, ref + 1) if ref <= limit else 0
-        if slipped <= 0:
+        if not best_ask or best_ask > MAX_PRICE_CENTS or best_ask > limit:
             return PaperFill("unfilled", 0, 0, 0, is_maker=False)
-        fee = exact_taker_fee_cents(n, slipped / 100.0)
-        return PaperFill("filled", n, slipped, fee, is_maker=False)
+        price = min(limit, best_ask + 1, MAX_PRICE_CENTS)
+        fee = exact_taker_fee_cents(n, price / 100.0)
+        return PaperFill("filled", n, price, fee, is_maker=False)
+
+    def maker_touch_fill(
+        self, *, contracts: int, limit_price_cents: int, book_snapshot: dict[str, Any],
+    ) -> PaperFill:
+        """Fill a RESTING maker bid only once the book touches/crosses it.
+
+        Our bid at ``L`` is hit when the bought side's ``best_ask`` comes down to
+        ``<= L`` (a seller met our level) or the ``best_bid`` falls below ``L``
+        (our whole level traded through). Otherwise it keeps resting.
+        """
+        n = max(0, int(contracts))
+        limit = min(int(limit_price_cents), MAX_PRICE_CENTS)
+        best_bid = int(book_snapshot.get("best_bid") or 0)
+        best_ask = int(book_snapshot.get("best_ask") or 0)
+        touched = (best_ask and best_ask <= limit) or (best_bid and best_bid < limit)
+        if n < 1 or not touched:
+            return PaperFill("resting", 0, limit, 0, is_maker=True)
+        fee = int(math.ceil(self.config.maker_fee_rate * n * (limit / 100.0) * (1 - limit / 100.0) * 100.0))
+        return PaperFill("filled", n, limit, fee, is_maker=True)
 
 
-__all__ = ["PaperFill", "PaperFillSimulator"]
+__all__ = ["MAX_PRICE_CENTS", "MIN_PRICE_CENTS", "PaperFill", "PaperFillSimulator"]

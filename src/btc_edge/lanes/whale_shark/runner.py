@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any
 
 from btc_edge.lanes.whale_shark.config import WhaleSharkConfig, load_config
@@ -30,6 +31,8 @@ logger = logging.getLogger(__name__)
 #: Default poll interval between window checks (seconds). Independent of the
 #: engine's own 15m clock — this is a background telemetry loop, not a trader.
 DEFAULT_POLL_INTERVAL_S = 15.0
+#: Cadence of the on-disk runner heartbeat line (proves the lane is alive).
+HEARTBEAT_EVERY_S = 900.0
 
 
 class WhaleSharkRunner:
@@ -89,6 +92,7 @@ class WhaleSharkRunner:
         # PREVIOUS window's open fills against the real close (spot vs open).
         self._current_ticker: str | None = None
         self._current_open_spot: float | None = None
+        self._last_heartbeat = 0.0
 
     def settle_window(self, market_ticker: str, winning_side: str) -> int:
         """Settle a CLOSED window's open fills against the winning side.
@@ -134,6 +138,7 @@ class WhaleSharkRunner:
                 if reason:
                     self.loop.telemetry.abstains += 1
                     self.loop.telemetry.last_reason = str(reason)
+                self._count_reason(f"source:{reason or 'no_window'}", None, None)
                 return None
             # Window-rollover settlement: when the window advances, settle the
             # PREVIOUS window's open fills (spot vs open) and expire any orphaned
@@ -151,17 +156,67 @@ class WhaleSharkRunner:
                 elif self._current_ticker is None:
                     self._current_ticker = ticker
                     self._current_open_spot = spot
+            # Resting paper maker bids fill only when the live book touches them.
+            if ticker:
+                from btc_edge.lanes.whale_shark.strategy_loop import side_book
+
+                books = {}
+                for s in ("yes", "no"):
+                    b = side_book(window_row, s)
+                    if b is not None:
+                        books[(ticker, s)] = b
+                for f in self.adapter.poll_resting(books):
+                    self.loop.telemetry.paper_fills += 1
+                    self._count_reason("paper_fill_maker_touch", window_row, f["order"].tier)
             balance = self._wallet_balance_source()
             if asyncio.iscoroutine(balance):
                 balance = await balance
             gross_edge_cents = float(window_row.get("gross_edge_cents", 0.0))
-            return await self.loop.process_window(
+            result = await self.loop.process_window(
                 window_row, wallet_balance=float(balance or 0.0),
                 gross_edge_cents=gross_edge_cents,
             )
+            self._count_reason(self._reason_of(result), window_row,
+                               (result or {}).get("conviction"))
+            return result
         except Exception as exc:  # noqa: BLE001 - a background daemon must never die
             logger.warning("whale_shark runner: tick failed: %s", exc)
+            self._count_reason("tick_error", None, None)
             return None
+        finally:
+            self._maybe_heartbeat()
+
+    @staticmethod
+    def _reason_of(result: dict[str, Any] | None) -> str:
+        if not result:
+            return "no_result"
+        action = str(result.get("action") or "unknown")
+        if action == "submitted":
+            status = str((result.get("result") or {}).get("status") or "submitted")
+            return f"submitted_{status}"
+        reason = result.get("reason")
+        return f"{action}:{reason}" if reason and reason != action else action
+
+    def _count_reason(self, reason: str, row: dict[str, Any] | None, tier: Any) -> None:
+        """Persist the funnel outcome (hourly counter) - telemetry never raises."""
+        try:
+            asset = str((row or {}).get("asset") or "")
+            self.ledger.record_reason(reason, asset=asset, tier=str(tier or ""))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("whale_shark: reason persist failed: %s", exc)
+
+    def _maybe_heartbeat(self, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        if now - self._last_heartbeat < HEARTBEAT_EVERY_S:
+            return
+        self._last_heartbeat = now
+        t = self.loop.telemetry
+        logger.info(
+            "whale_shark runner: heartbeat ticks=%d stale=%d abstains=%d size_skips=%d "
+            "guard_blocks=%d conviction_skips=%d paper_fills=%d resting=%d last_reason=%s",
+            t.ticks, t.stale_feed_blocks, t.abstains, t.size_skips, t.guard_blocks,
+            t.conviction_skips, t.paper_fills, self.adapter.resting_count, t.last_reason,
+        )
 
     async def run(self) -> None:
         """The continuous loop body. Intended to be wrapped in a task by the

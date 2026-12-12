@@ -50,6 +50,17 @@ _SCHEMA = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_ws_ticks_source ON whale_shark_ticks(source)",
+    # Funnel telemetry: one bounded counter row per (hour, reason, asset, tier).
+    """
+    CREATE TABLE IF NOT EXISTS whale_shark_reasons (
+        hour_ts INTEGER NOT NULL,
+        reason TEXT NOT NULL,
+        asset TEXT NOT NULL DEFAULT '',
+        tier TEXT NOT NULL DEFAULT '',
+        n INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (hour_ts, reason, asset, tier)
+    )
+    """,
     "CREATE INDEX IF NOT EXISTS idx_ws_ticks_ts ON whale_shark_ticks(ts)",
 )
 
@@ -68,7 +79,49 @@ class WhaleSharkLedger:
             self._conn.execute("PRAGMA busy_timeout=30000")
             for statement in _SCHEMA:
                 self._conn.execute(statement)
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(whale_shark_fills)")}
+            if "tier" not in cols:  # additive migration; old rows stay '' (untagged)
+                self._conn.execute(
+                    "ALTER TABLE whale_shark_fills ADD COLUMN tier TEXT NOT NULL DEFAULT ''"
+                )
             self._conn.commit()
+
+    def record_reason(
+        self, reason: str, *, asset: str = "", tier: str = "", ts: float | None = None,
+    ) -> None:
+        """Count one funnel outcome (abstain / skip / block / fill) for the hour."""
+        hour = int(float(ts if ts is not None else time.time()) // 3600 * 3600)
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO whale_shark_reasons (hour_ts, reason, asset, tier, n) "
+                "VALUES (?,?,?,?,1) ON CONFLICT(hour_ts, reason, asset, tier) "
+                "DO UPDATE SET n = n + 1",
+                (hour, str(reason or "unknown")[:80], str(asset or "").upper(), str(tier or "")),
+            )
+            self._conn.commit()
+
+    def reason_counts(self, since_ts: float = 0.0) -> dict[str, int]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT reason, SUM(n) FROM whale_shark_reasons WHERE hour_ts >= ? GROUP BY reason",
+                (int(since_ts // 3600 * 3600),),
+            ).fetchall()
+        return {str(r[0]): int(r[1]) for r in rows}
+
+    def tier_stats(self, *, is_paper: bool = True) -> dict[str, dict[str, Any]]:
+        """Per-tier settled counts / win rate / net P&L (``''`` = untagged legacy)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT tier, COUNT(*), SUM(CASE WHEN pnl_cents > 0 THEN 1 ELSE 0 END), "
+                "COALESCE(SUM(pnl_cents), 0) FROM whale_shark_fills "
+                "WHERE is_paper=? AND pnl_cents IS NOT NULL GROUP BY tier",
+                (1 if is_paper else 0,),
+            ).fetchall()
+        return {
+            str(r[0]): {"n": int(r[1]), "win_rate": (int(r[2]) / int(r[1])) if r[1] else 0.0,
+                        "net_pnl_cents": int(r[3])}
+            for r in rows
+        }
 
     def record_fill(
         self,
@@ -84,13 +137,14 @@ class WhaleSharkLedger:
         order_id: str = "",
         venue: str = "kalshi",
         ts: float | None = None,
+        tier: str = "",
     ) -> int:
         with self._lock:
             cur = self._conn.execute(
                 "INSERT INTO whale_shark_fills "
                 "(ts, ticker, asset, venue, side, contracts, entry_price_cents, "
-                " fee_cents, is_paper, edge_name, order_id) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                " fee_cents, is_paper, edge_name, order_id, tier) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     float(ts if ts is not None else time.time()),
                     str(ticker).upper(),
@@ -103,6 +157,7 @@ class WhaleSharkLedger:
                     1 if is_paper else 0,
                     str(edge_name),
                     str(order_id),
+                    str(tier or ""),
                 ),
             )
             self._conn.commit()

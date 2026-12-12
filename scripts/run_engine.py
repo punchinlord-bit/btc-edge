@@ -1199,37 +1199,8 @@ def main() -> int:
     # mode) with a LIVE window source that joins the open KXBTC15M snapshot with
     # spot + whale features, plus the daily Whale Shark-vs-Shark Bot brain update.
     try:
-        from btc_edge.connectors.kraken_ws import KrakenTick
         from btc_edge.lanes.whale_shark.runner import WhaleSharkRunner
         from btc_edge.lanes.whale_shark.window_source import build_window_source
-
-        # The lane's stale-feed kill-switch needs a freshness anchor. Back it with
-        # the shared EngineState (same spot the dashboard shows). NOTE: the lane's
-        # max_spot_staleness_ms=500 is tuned for sub-second WS anchors; with the
-        # ~1s REST poll the lane will abstain on staleness — the SAFE direction —
-        # rather than trade a possibly-stale anchor.
-        class _StateSpotBuffer:
-            def __init__(self, state: Any) -> None:
-                self._state = state
-
-            def age_ms(self, now: float | None = None) -> float | None:
-                ts = self._state.feed_updated_at
-                if ts <= 0:
-                    return None
-                import time as _t
-
-                now = _t.time() if now is None else now
-                return max(0.0, (now - ts) * 1000.0)
-
-            @property
-            def last(self) -> KrakenTick | None:
-                p = self._state.btc_price
-                if p is None:
-                    return None
-                return KrakenTick(ts=self._state.feed_updated_at, price=p)
-
-            def last_price(self) -> float | None:
-                return self._state.btc_price
 
         # Read-only Kalshi client (series lookup needs no API key), reusing the
         # authed client when one was built for order routing.
@@ -1262,9 +1233,13 @@ def main() -> int:
                 pass
             return float(os.getenv("WHALE_SHARK_PAPER_BANKROLL", "1000"))
 
+        # Freshness anchor = the freshest REAL-TIME source (quorum WS venues /
+        # DualSpotFeed), not the REST dashboard stamp that starved the lane.
+        from btc_edge.lanes.whale_shark.spot_anchor import QuorumSpotAnchor
+
         _whale_shark_runner = WhaleSharkRunner(
             kalshi_client=_ws_kalshi,
-            coinbase_buffer=_StateSpotBuffer(engine_state),
+            coinbase_buffer=QuorumSpotAnchor(engine_state),
             window_source=_ws_source,
             wallet_balance_source=_ws_balance,
         )

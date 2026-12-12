@@ -33,9 +33,11 @@ def _adapter(tmp_path, *, lane_status, paper_mode, client):
 
 
 def _order():
+    # Marketable taker (lifts the real 60c ask) so the paper path books a fill;
+    # a non-crossing post-only maker now RESTS until the book touches it.
     return WhaleSharkOrder(
         ticker="KXBTC15M-TEST", asset="BTC", side="yes", contracts=3,
-        limit_price_cents=55, post_only=True,
+        limit_price_cents=60, post_only=False,
         book_snapshot={"best_bid": 54, "best_ask": 60},
     )
 

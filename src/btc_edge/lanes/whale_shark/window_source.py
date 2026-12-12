@@ -130,6 +130,16 @@ def market_mid(market: dict[str, Any] | None) -> float | None:
     )
 
 
+def market_quotes(market: dict[str, Any] | None) -> tuple[float | None, float | None]:
+    """The REAL YES ``(bid, ask)`` in [0, 1] (``None`` when a side is empty)."""
+    if not isinstance(market, dict):
+        return None, None
+    return (
+        _to_probability(market.get("yes_bid_dollars") or market.get("yes_bid")),
+        _to_probability(market.get("yes_ask_dollars") or market.get("yes_ask")),
+    )
+
+
 @dataclass(slots=True)
 class WindowSourceStatus:
     """Feed-status + last-abstain reason, safe to poll from a status endpoint."""
@@ -238,11 +248,16 @@ class WhaleSharkWindowSource:
 
         self._status.ready = True
         self._status.reason = "ready"
+        yes_bid, yes_ask = market_quotes(market)
         return {
             "window_id": window_id,
             "asset": self.asset,
             "ts": now,
             "market_mid": mid,
+            # Real top-of-book (YES terms) so paper fills price off the live book
+            # instead of a synthetic mid +/- 1c quote.
+            "yes_bid": yes_bid,
+            "yes_ask": yes_ask,
             "outcome": 0,  # pending placeholder — consumed only by offline backtest
             "whale_side": whale_side,
             "whale_n": whale_n,

@@ -18,6 +18,7 @@ The paper guard is physical, not cosmetic:
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -45,6 +46,12 @@ class WhaleSharkOrder:
     #: Deterministic idempotency key (see ``idempotency.client_order_id_for``).
     #: Empty keeps the legacy behaviour (Kalshi client generates its own id).
     client_order_id: str = ""
+    #: Conviction tier (BRONZE/SILVER/GOLD/PLATINUM/UNKNOWN), persisted on the fill.
+    tier: str = ""
+
+
+#: A resting paper maker bid that is never touched is cancelled after this long.
+PAPER_MAKER_TTL_S = 120.0
 
 
 class LiveExecutionBlocked(RuntimeError):
@@ -72,6 +79,9 @@ class WhaleSharkExecutionAdapter:
         # May be None while paper_mode=True — live submit fails closed if so.
         self.kalshi_client = kalshi_client
         self.paper_sim = PaperFillSimulator(config)
+        #: Resting paper maker bids: (order, rested_at). Filled only on a later
+        #: book touch (``poll_resting``), cancelled on TTL / window change.
+        self._resting: list[tuple[WhaleSharkOrder, float]] = []
 
     async def submit(self, order: WhaleSharkOrder) -> dict[str, Any]:
         """Submit one order. Blocks live placement unless LIVE AND not paper."""
@@ -88,18 +98,10 @@ class WhaleSharkExecutionAdapter:
             post_only=order.post_only,
         )
         fill_id = -1
+        if fill.status == "resting":
+            self._resting.append((order, time.time()))
         if fill.status == "filled":
-            fill_id = self.ledger.record_fill(
-                ticker=order.ticker,
-                asset=order.asset,
-                side=order.side,
-                contracts=fill.filled_contracts,
-                entry_price_cents=fill.fill_price_cents,
-                fee_cents=fill.fee_cents,
-                is_paper=True,
-                edge_name=order.edge_name,
-                order_id=f"paper-{reason}",
-            )
+            fill_id = self._record_paper_fill(order, fill, reason)
         logger.info(
             "%s paper fill: %s %s %sx @ %sc (fee %sc) status=%s",
             log_prefix(self.config.lane_status, self.config.paper_mode),
@@ -120,6 +122,56 @@ class WhaleSharkExecutionAdapter:
             "ledger_id": fill_id,
             "reason": reason,
         }
+
+    def _record_paper_fill(self, order: WhaleSharkOrder, fill: PaperFill, reason: str) -> int:
+        return self.ledger.record_fill(
+            ticker=order.ticker,
+            asset=order.asset,
+            side=order.side,
+            contracts=fill.filled_contracts,
+            entry_price_cents=fill.fill_price_cents,
+            fee_cents=fill.fee_cents,
+            is_paper=True,
+            edge_name=order.edge_name,
+            order_id=f"paper-{reason}" + ("-maker-touch" if fill.is_maker else ""),
+            tier=order.tier,
+        )
+
+    def poll_resting(
+        self, books: dict[tuple[str, str], dict[str, Any]], *, now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fill resting paper maker bids the live book has touched; expire the rest.
+
+        ``books`` maps ``(TICKER, side)`` -> a side-normalised snapshot. A resting
+        bid whose ticker is absent (window rolled) or older than the TTL is
+        cancelled unfilled.
+        """
+        now = time.time() if now is None else now
+        filled: list[dict[str, Any]] = []
+        keep: list[tuple[WhaleSharkOrder, float]] = []
+        for order, rested_at in self._resting:
+            book = books.get((str(order.ticker).upper(), str(order.side).lower()))
+            if book is None or (now - rested_at) > PAPER_MAKER_TTL_S:
+                logger.info("%s paper maker cancelled untouched: %s %s @ %sc",
+                            log_prefix(self.config.lane_status, self.config.paper_mode),
+                            order.ticker, order.side, order.limit_price_cents)
+                continue
+            fill = self.paper_sim.maker_touch_fill(
+                contracts=order.contracts, limit_price_cents=order.limit_price_cents,
+                book_snapshot=book,
+            )
+            if fill.status != "filled":
+                keep.append((order, rested_at))
+                continue
+            fid = self._record_paper_fill(order, fill, "paper_guard")
+            filled.append({"order": order, "ledger_id": fid, "fill_price_cents": fill.fill_price_cents,
+                           "filled_contracts": fill.filled_contracts, "fee_cents": fill.fee_cents})
+        self._resting = keep
+        return filled
+
+    @property
+    def resting_count(self) -> int:
+        return len(self._resting)
 
     async def _live_submit(self, order: WhaleSharkOrder) -> dict[str, Any]:
         # DEFENSE-IN-DEPTH TRIPWIRE. Explicit raise (not assert) so -O keeps it.
@@ -221,6 +273,7 @@ class WhaleSharkExecutionAdapter:
                 is_paper=False,
                 edge_name=order.edge_name,
                 order_id=order_id,
+                tier=order.tier,
             )
         logger.info(
             "%s LIVE fill: %s %s %sx status=%s order_id=%s",

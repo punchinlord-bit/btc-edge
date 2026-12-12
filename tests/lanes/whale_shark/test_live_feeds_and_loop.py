@@ -94,8 +94,9 @@ def _loop(tmp_path, edge, *, live_feeds=None, wallet_risk_pct=2.0):
 
 
 def _window():
+    # Real two-sided YES book: paper fills price off it (no synthetic mid+/-1c).
     return {"window_id": 1, "asset": "BTC", "ts": 1.0, "market_mid": 0.45,
-            "outcome": 1, "ticker": "KXBTC15M-T"}
+            "yes_bid": 0.44, "yes_ask": 0.46, "outcome": 1, "ticker": "KXBTC15M-T"}
 
 
 def test_loop_stale_feed_halts_before_any_order(tmp_path):

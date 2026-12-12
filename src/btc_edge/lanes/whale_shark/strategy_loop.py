@@ -35,6 +35,30 @@ from btc_edge.lanes.whale_shark.sizing import SIZE_OK, size_position
 logger = logging.getLogger(__name__)
 
 
+def side_book(window_row: dict[str, Any], side: str) -> dict[str, int] | None:
+    """Top-of-book (cents) in ``side``'s own terms from the row's real YES quotes.
+
+    YES: bid/ask as quoted. NO: bid = 100 - yes_ask, ask = 100 - yes_bid. Returns
+    ``None`` when the row carries no usable two-sided book (never synthesised).
+    """
+    def _c(v: Any) -> int | None:
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        if f != f:  # NaN
+            return None
+        c = int(round(f * 100)) if f <= 1.0 else int(round(f))
+        return c if 0 < c < 100 else None
+
+    yb, ya = _c(window_row.get("yes_bid")), _c(window_row.get("yes_ask"))
+    if yb is None or ya is None or yb >= ya:
+        return None
+    if str(side).lower() == "yes":
+        return {"best_bid": yb, "best_ask": ya}
+    return {"best_bid": 100 - ya, "best_ask": 100 - yb}
+
+
 @dataclass(slots=True)
 class LoopTelemetry:
     """Running health counters for the continuous paper-mode loop.
@@ -165,16 +189,25 @@ class WhaleSharkStrategyLoop:
             return {"action": "guard_block", "reason": reason,
                     "conviction": conviction, "submitted": False}
 
-        # 5) Submit through the paper-guarded adapter. A taker must quote a
-        # marketable limit (cross to the ask/bid); a maker rests at the mid.
-        mid_cents = int(round(sig.price * 100))
-        best_bid = mid_cents - 1
-        best_ask = mid_cents + 1
+        # 5) Submit through the paper-guarded adapter against the REAL book in
+        # the bought side's own terms (NO quotes are the YES complement). A
+        # taker lifts the real ask; a maker rests one tick inside the spread.
+        book = side_book(window_row, sig.side)
+        if book is None:
+            self.telemetry.abstains += 1
+            self.telemetry.last_reason = "no_real_book"
+            return {"action": "abstain", "reason": "no_real_book",
+                    "conviction": conviction, "submitted": False}
+        best_bid, best_ask = book["best_bid"], book["best_ask"]
         if sig.is_maker:
-            limit_cents = mid_cents  # rest inside the spread
+            limit_cents = min(best_bid + 1, best_ask - 1) if best_bid else best_ask - 1
         else:
-            # Taker crossing: buying yes lifts the ask, buying no hits the bid.
-            limit_cents = best_ask if sig.side == "yes" else best_bid
+            limit_cents = best_ask
+        if not 1 <= limit_cents <= 99:
+            self.telemetry.abstains += 1
+            self.telemetry.last_reason = "price_out_of_band"
+            return {"action": "abstain", "reason": "price_out_of_band",
+                    "conviction": conviction, "submitted": False}
         order = WhaleSharkOrder(
             ticker=str(window_row.get("ticker") or f"KXBTC15M-{sig.window_id}"),
             asset=asset,
@@ -184,6 +217,7 @@ class WhaleSharkStrategyLoop:
             post_only=sig.is_maker,
             edge_name=self.edge.name,
             book_snapshot={"best_bid": best_bid, "best_ask": best_ask},
+            tier=str(conviction or "UNKNOWN"),
         )
         result = dict(await self.adapter.submit(order))
         # Carried on the result so trade_alert renders the pirate badge.
