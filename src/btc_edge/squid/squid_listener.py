@@ -607,6 +607,11 @@ class SquidListener:
                 theo_wager=theo_wager, theo_contracts=theo_contracts, scale_in=True,
             )
             await self._post(card, reply_to=existing["tg_message_id"])
+            self._discord_kraken_call(
+                f"kraken_scale:{existing['id']}:{total_qty}", ticker=ticker, side=side,
+                entry_cents=blended, tier=tier, theo_wager=theo_wager,
+                theo_contracts=theo_contracts, scale_in=True,
+            )
             return
         theo_contracts = theo_contracts_for(theo_wager, entry_cents)
         # Idempotency guard: atomically claim this pick's broadcast (keyed on the
@@ -646,13 +651,10 @@ class SquidListener:
         )
         await self._post(card, reply_to=None)
         await self._post_premium(card)
-        # Non-blocking mirror to the public Discord calls rooms (BTC vs alts).
-        is_btc = "BTC" in ticker.upper() or "KXBTC" in ticker.upper()
-        self._mirror_discord(
-            "DISCORD_WEBHOOK_PUBLIC_BTC" if is_btc else "DISCORD_WEBHOOK_PUBLIC_ALTS",
-            title=f"🐙 {ticker} {'YES' if side in ('yes', 'up') else 'NO'}",
-            description=f"Entry @ {entry_cents}¢ · {tier} ${int(theo_wager)}",
-            color=0x2ECC71 if side in ("yes", "up") else 0xE74C3C,
+        # Non-blocking mirror to the 🐙 kraken-live-calls Discord channel.
+        self._discord_kraken_call(
+            f"kraken_entry:{trade_id}", ticker=ticker, side=side, entry_cents=entry_cents,
+            tier=tier, theo_wager=theo_wager, theo_contracts=theo_contracts,
         )
         logger.info("kraken: new entry %s %s x%d @ %dc (trade %s)", ticker, side, qty, entry_cents, trade_id)
         kind = "flip" if flip_group_id else "manual entry"
@@ -717,21 +719,13 @@ class SquidListener:
         )
         await self._post(card, reply_to=existing["tg_message_id"])
         await self._post_premium(card)
-        # Non-blocking mirror to the public Discord calls rooms (win=green, loss=red).
-        is_btc = "BTC" in ticker.upper() or "KXBTC" in ticker.upper()
-        self._mirror_discord(
-            "DISCORD_WEBHOOK_PUBLIC_BTC" if is_btc else "DISCORD_WEBHOOK_PUBLIC_ALTS",
-            title=f"🐙 {ticker} {'YES' if side in ('yes', 'up') else 'NO'} EXIT",
-            description=f"{'WON' if pnl >= 0 else 'LOST'} {'+' if pnl >= 0 else '-'}${abs(pnl):.2f}",
-            color=0x2ECC71 if pnl >= 0 else 0xE74C3C,
-        )
         # Upgraded rich pirate ledger embed to the Black Pearl pnl_scorecards room
         # (deduped against the backfill so a live exit is never re-posted).
         self._mirror_ledger_embed(
             source="kraken", ticker=ticker, side=side, net_pnl=pnl,
             filled_contracts=theo_contracts, entry_cents=entry_cents,
             exit_cents=exit_cents, first_fill_ts=existing.get("opened_at"),
-            close_ts=self._now(), settled_ts=self._now(),
+            close_ts=self._now(), settled_ts=self._now(), settled_early=True,
             dedup_key=ledger_dedup_key("kraken", existing["id"]),
         )
         await self._ping_admin(
@@ -888,6 +882,17 @@ class SquidListener:
         )
         await self._post(text, reply_to=None)
         await self._post_premium(text)
+        try:
+            from btc_edge.discord_cards import kraken_flip_embed
+            from btc_edge.discord_streams import STREAM_KRAKEN, publish
+
+            publish(STREAM_KRAKEN, f"kraken_flip:{flip_group_id}", kraken_flip_embed(
+                ticker=ticker, closed_side=closed_side, exit_cents=exit_cents,
+                locked_pnl=locked_pnl, new_side=new_side, entry_cents=entry_cents,
+                contracts=contracts,
+            ))
+        except Exception as exc:  # noqa: BLE001 - Discord must never break Kraken
+            logger.debug("kraken: discord flip mirror failed: %s", exc)
         logger.info("kraken: flip warning broadcast for %s", flip_group_id)
 
     async def maybe_warn_rough_seas(self) -> None:
@@ -922,33 +927,40 @@ class SquidListener:
         """Fire-and-forget: post the upgraded pirate ledger embed to the Black Pearl
         ``pnl_scorecards`` room, deduped against the backfill/mirror (shared namespace).
 
-        Never blocks or raises; a phantom ``$0.00`` fill builds to ``None`` and is skipped.
+        Never blocks or raises; a phantom zero-contract fill is skipped.
+
+        Delivery is via :mod:`btc_edge.discord_streams` (durable
+        ``discord_delivery_log``): the row is marked sent only after Discord
+        returns 2xx. The legacy path recorded the dedup at ENQUEUE time on a
+        publisher whose worker was never started, so nothing was ever delivered.
         """
         try:
-            from btc_edge.discord_ledger import build_pirate_ledger_embed
-            from btc_edge.discord_mirror import LEDGER_MIRROR_NAMESPACE
-            from btc_edge.discord_publisher import (
-                WEBHOOK_PNL_SCORECARDS,
-                get_publisher,
-            )
+            from btc_edge.discord_cards import kraken_score_facts, scorecard_embed
+            from btc_edge.discord_streams import STREAM_SCORECARDS, publish
 
-            embed = build_pirate_ledger_embed(
-                source=source, ticker=ticker, side=side, net_pnl=float(net_pnl),
-                filled_contracts=int(filled_contracts), entry_cents=int(entry_cents),
-                exit_cents=None if exit_cents is None else int(exit_cents),
-                first_fill_ts=_as_epoch(first_fill_ts), close_ts=_as_epoch(close_ts),
-                settled_ts=_as_epoch(settled_ts), settled_early=settled_early,
-            )
-            if embed is None:
+            if int(filled_contracts) <= 0 or not dedup_key:
                 return
-            store = _ledger_store()
-            if dedup_key and store.already_mirrored(LEDGER_MIRROR_NAMESPACE, dedup_key):
-                return
-            pub = get_publisher()
-            if pub.configured and pub.publish_ledger_embed(embed, WEBHOOK_PNL_SCORECARDS):
-                store.record(LEDGER_MIRROR_NAMESPACE, dedup_key)
+            closed_early = exit_cents is not None and int(exit_cents) not in (0, 100)
+            facts = kraken_score_facts({
+                "ticker": ticker, "side": side, "theo_pnl": float(net_pnl),
+                "entry_cents": int(entry_cents), "theo_contracts": int(filled_contracts),
+                "exit_cents": exit_cents,
+                "status": "CLOSED" if (closed_early or settled_early) else "SETTLED",
+                "closed_at": _as_epoch(close_ts),
+            })
+            publish(STREAM_SCORECARDS, dedup_key, scorecard_embed(facts))
         except Exception as exc:  # noqa: BLE001 - a Discord mirror must never break Kraken
             logger.debug("kraken: ledger embed mirror failed: %s", exc)
+
+    def _discord_kraken_call(self, key: str, **card: Any) -> None:
+        """Fire-and-forget a 🐙 kraken-live-calls card (never blocks, never raises)."""
+        try:
+            from btc_edge.discord_cards import kraken_call_embed
+            from btc_edge.discord_streams import STREAM_KRAKEN, publish
+
+            publish(STREAM_KRAKEN, key, kraken_call_embed(**card))
+        except Exception as exc:  # noqa: BLE001 - a Discord mirror must never break Kraken
+            logger.debug("kraken: discord call mirror failed: %s", exc)
 
     def _mirror_discord(self, key: str, *, title: str, description: str, color: int) -> None:
         """Fire-and-forget mirror to a Discord webhook (never blocks, never raises)."""

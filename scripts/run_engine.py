@@ -94,6 +94,21 @@ def _setup_logging(level: str) -> None:
     # warnings so the trading loops stay visible without the transport spam.
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
+    # Low-volume, size-capped file log for Discord delivery only (boot bindings,
+    # failures, dead-letters). pythonw has no console, so without this the
+    # binding report would be invisible.
+    try:
+        from logging.handlers import RotatingFileHandler
+        from pathlib import Path
+
+        Path("logs").mkdir(exist_ok=True)
+        fh = RotatingFileHandler("logs/discord_streams.log", maxBytes=2_000_000,
+                                 backupCount=2, encoding="utf-8")
+        fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+        for name in ("btc_edge.discord_streams", "discord_streams", "btc_edge.discord_transport"):
+            logging.getLogger(name).addHandler(fh)
+    except Exception:  # noqa: BLE001 - logging setup must never stop the engine
+        pass
 
 
 def _install_crash_handlers(loop: asyncio.AbstractEventLoop | None = None) -> None:
@@ -1062,6 +1077,24 @@ def main() -> int:
     # Wire the windowed wallet scaler so /mode + /floor Telegram commands control it.
     desk_agent.wallet_scaler = trader.wallet_scaler
     loop.create_task(desk_agent.start())
+
+    # Discord member streams (⚔️ primary-calls / 🐙 kraken-live-calls / 🏆
+    # pnl-scorecards): non-blocking queue worker + watchdog + durable re-drive.
+    # ``start()`` also GET-probes each webhook and logs the masked
+    # ``stream -> channel_id -> webhook_id`` binding; it never blocks trading.
+    async def _start_discord_streams() -> None:
+        try:
+            from btc_edge.discord_streams import get_stream_publisher
+
+            report = await get_stream_publisher().start(verify=True)
+            logging.getLogger("discord_streams").info(
+                "discord streams online: %s",
+                {k: (v.get("channel_id"), v.get("webhook_id"), v.get("status")) for k, v in report.items()},
+            )
+        except Exception as exc:  # noqa: BLE001 - Discord must never stop the engine
+            logging.getLogger("discord_streams").warning("discord streams start failed: %s", exc)
+
+    loop.create_task(_start_discord_streams())
     # SUPERVISED LANE: the Telegram long-poll. ``start()`` now only spawns the
     # queue worker — the poller lives in ``run_telegram_poller`` so the supervisor
     # can cancel a wedged ``getUpdates`` socket and respawn it.

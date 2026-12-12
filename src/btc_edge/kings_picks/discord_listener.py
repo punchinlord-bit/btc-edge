@@ -110,6 +110,73 @@ SKUBCYCX_ACCOUNT_KEY = "USER_6141174343"
 
 logger = logging.getLogger(__name__)
 
+# --- Discord primary-calls mirror (presentation only; no trading effect) -----
+DISCORD_STATUS_LIVE = "⚡ **Auto-fired by the fleet** — match the rate on Kalshi"
+DISCORD_STATUS_1H_OFF = "⏸️ **1H lane off** — not auto-traded; manual pick only"
+DISCORD_STATUS_HELD = "⏳ **Held** — strike being confirmed before any order"
+DISCORD_STATUS_SHADOW = "👀 **Shadow / watch only**"
+
+
+def discord_whale_event_key(mid: Any, tg_message_id: Any = None, signal: Any = None) -> str:
+    """Stable ``live_calls`` key: the upstream call id (same id the bridge claims)."""
+    if mid:
+        return f"whale:{mid}"
+    if tg_message_id:
+        return f"whale:tg:{tg_message_id}"
+    basis = f"{getattr(signal, 'ticker', '')}|{getattr(signal, 'side', '')}|{int(time.time() // 60)}"
+    return "whale:h:" + basis
+
+
+def _discord_whale_call(signal: Any, ticker: Any, spot: Any, mid: Any, tg_message_id: Any,
+                        *, status: str, call_tier: str = "STANDARD") -> None:
+    """Fire-and-forget a primary-calls card. Never raises, never awaits Discord."""
+    try:
+        from btc_edge.discord_cards import whale_call_embed
+        from btc_edge.discord_streams import STREAM_LIVE_CALLS, publish
+
+        embed = whale_call_embed(
+            ticker=str(ticker or ""), side=str(getattr(signal, "side", "") or "yes"),
+            max_entry=getattr(signal, "max_entry_price", None),
+            asset=str(getattr(signal, "asset", "") or "BTC"), url=getattr(signal, "url", None),
+            conviction=getattr(signal, "conviction", None), spot=spot,
+            strike=getattr(signal, "strike_price", None), status=status, call_tier=call_tier,
+        )
+        publish(STREAM_LIVE_CALLS, discord_whale_event_key(mid, tg_message_id, signal), embed)
+    except Exception as exc:  # noqa: BLE001 - Discord must never break a call
+        logger.debug("kings listener: discord call mirror failed: %s", exc)
+
+
+def _discord_whale_exit(signal: Any, mid: Any) -> None:
+    try:
+        from btc_edge.discord_cards import whale_exit_embed
+        from btc_edge.discord_streams import STREAM_LIVE_CALLS, publish
+
+        entry = _entry_band_text(getattr(signal, "raw_text", ""))
+        embed = whale_exit_embed(
+            side=str(getattr(signal, "side", "") or "yes"), exit_mode=getattr(signal, "exit_mode", None),
+            exit_lo=getattr(signal, "exit_price_lo", None), exit_hi=getattr(signal, "exit_price_hi", None),
+            entry=entry, ticker=getattr(signal, "ticker", None),
+            asset=str(getattr(signal, "asset", "") or "BTC"),
+            contract_type=str(getattr(signal, "contract_type", "") or "15m"),
+            band_text=_exit_band_text(getattr(signal, "raw_text", "")),
+        )
+        key = f"whale_exit:{mid}" if mid else "whale_exit:h:" + str(int(time.time() // 60))
+        publish(STREAM_LIVE_CALLS, key, embed)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("kings listener: discord exit mirror failed: %s", exc)
+
+
+def _entry_band_text(raw: Any) -> str:
+    """Only the parsed ``Entry: 60-65¢`` band (never the raw call text)."""
+    m = re.search(r"Entry:\s*(\d{1,2})\s*-\s*(\d{1,2})\s*¢", str(raw or ""))
+    return f"{m.group(1)}-{m.group(2)}¢" if m else ""
+
+
+def _exit_band_text(raw: Any) -> str:
+    """Only the parsed ``Exit: 25-30¢`` band (never the raw call text)."""
+    m = re.search(r"Exit:\s*(\d{1,2})\s*-\s*(\d{1,2})\s*¢", str(raw or ""))
+    return f"{m.group(1)}-{m.group(2)}¢" if m else ""
+
 DISCORD_API = "https://discord.com/api/v10"
 DISCORD_GATEWAY = "wss://gateway.discord.gg/?v=10&encoding=json"
 REST_POLL_SECONDS = 0.5
@@ -996,6 +1063,7 @@ class DiscordKingsListener:
                 await self.send_telegram(text_alert, None, channel_type=channel)
             except Exception as exc:  # noqa: BLE001 - an alert must never block
                 logger.warning("kings listener: exit alert failed (%s): %s", channel, exc)
+        _discord_whale_exit(signal, str(msg.get("id") or "") or None)
         try:
             self.logger.log_signal(
                 signal,
@@ -1320,6 +1388,9 @@ class DiscordKingsListener:
                 )
                 pre_buttons = royal_buttons(display_ticker, signal.url) if ticker else None
                 pre_message_id = await self._send_and_capture(pre_text, pre_buttons)
+                # Discord primary-calls mirror at pre-alert speed (non-blocking).
+                _discord_whale_call(signal, display_ticker, spot, mid, pre_message_id,
+                                    status=DISCORD_STATUS_LIVE, call_tier=call_tier)
             except Exception as exc:  # noqa: BLE001 - a pre-alert must never break a call
                 logger.warning("kings listener: pre-alert failed: %s", exc)
                 pre_message_id = None
@@ -1565,6 +1636,19 @@ class DiscordKingsListener:
                 logger.warning("kings listener: pre-alert edit failed: %s", exc)
         if message_id is None:
             message_id = await self._send_and_capture(text_alert, buttons, parse_mode="HTML")
+
+        # Discord primary-calls mirror (non-blocking queue). Same event key as the
+        # pre-alert, so a live call is posted once and only edited if it changed.
+        if hourly_whale_blocked:
+            _dstatus = DISCORD_STATUS_1H_OFF
+        elif ambiguous_held:
+            _dstatus = DISCORD_STATUS_HELD
+        elif live_allowed:
+            _dstatus = DISCORD_STATUS_LIVE
+        else:
+            _dstatus = DISCORD_STATUS_SHADOW
+        _discord_whale_call(signal, display_ticker, spot, mid, message_id,
+                            status=_dstatus, call_tier=call_tier)
 
         # Phase 2: fire-and-forget Ollama tactical upgrade. Never blocks this path.
         # A held selector card is NOT upgraded: it is an operator prompt, not a

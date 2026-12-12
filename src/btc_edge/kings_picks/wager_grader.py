@@ -1411,6 +1411,19 @@ class WagerGrader:
             legs=legs,
             entry_price_cents=entry_price_cents,
         )
+        # Discord 🏆 pnl-scorecards (non-blocking queue; real crew net, no
+        # per-wallet names/balances). PUSH = nobody held the pick -> no PnL card.
+        if verdict != VERDICT_PUSH:
+            try:
+                from btc_edge.discord_cards import score_facts_from_legs, scorecard_embed
+                from btc_edge.discord_streams import STREAM_SCORECARDS, publish
+
+                publish(STREAM_SCORECARDS, f"whale:{batch}", scorecard_embed(score_facts_from_legs(
+                    legs=legs, ticker=tick, side=side_lower, close_type=close_type,
+                    market_result=resolved,
+                )))
+            except Exception as exc:  # noqa: BLE001 - Discord must never block grading
+                logger.debug("wager grader: discord scorecard failed: %s", exc)
         logger.info(
             "wager grader: %s %s via %s | crew=%s | ledger_rows=%s | sent=%s",
             tick,

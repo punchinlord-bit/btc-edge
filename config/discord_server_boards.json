@@ -1,0 +1,155 @@
+{
+  "_doc": "Black Pearl server boards. Published/edited in place by scripts/sync_discord_boards.py. Placeholders: {{ch:<key>}} -> channel mention, {{busiest}} -> computed busiest-hours sentence, {{n_entries}}/{{span}} -> chart stats. An embed {\"dynamic\": \"example_dispatch\"} is generated from wager_grades.db.",
+  "guild_id": "1579198784179536097",
+  "colors": {"gold": 13938487, "obsidian": 1120295},
+  "website": "https://blackpearlbtc.com",
+  "channels": {
+    "welcome": "1579268037088116847",
+    "rules": "1579268042259697795",
+    "faq": "1579268051231186944",
+    "primary_calls": "1579416062250844234",
+    "kraken_live": "1579834875865858188",
+    "pnl_scorecards": "1579416099714367569",
+    "dispatches": "1579416029065646173",
+    "support_desk": "1579416154513080390",
+    "support_tickets": "1579268244290805801"
+  },
+  "boards": [
+    {
+      "key": "welcome",
+      "channel": "welcome",
+      "messages": [
+        {
+          "key": "welcome-main",
+          "embeds": [
+            {
+              "color": "gold",
+              "title": "🏴‍☠️ THE BLACK PEARL — SKIN IN THE GAME",
+              "description": "Welcome aboard, sailor. This ship runs on six pillars:\n\n**I. Real Skin in the Game**\nPrimary calls are traded by real crew wallets. Every Whale scorecard shows the real crew net, after fees.\n\n**II. Only Real Mispricings**\nNo calls on a timer. A call fires only when our models flag a Kalshi price we believe is wrong.\n\n**III. Engineered Strategies**\nEntry caps, payout tiers and exits are set by tested rules, not gut feel.\n\n**IV. Sub-Second Execution**\nAutomation is built to fire the instant a call lands, so the crew isn't racing the book by hand.\n\n**V. Wins and Losses Alike**\nEvery settled crew position is posted to {{ch:pnl_scorecards}}: green and red, nothing hidden.\n\n**VI. Live Terminal & Ledger**\nLive calls in {{ch:primary_calls}} and {{ch:kraken_live}}, settled results in the ledger."
+            },
+            {
+              "color": "obsidian",
+              "title": "🧭 HOW IT WORKS",
+              "description": "**1. Claim Your Berth** — pick a crew rank at **blackpearlbtc.com**.\n\n**2. Turn On Bridge Alerts** — set {{ch:primary_calls}} and {{ch:kraken_live}} to *All Messages* so you hear every call the moment it fires.\n\n**3. Sail Manual or Hands-Free** — tap the Kalshi link on a call and match the rate yourself, or let Full Automation place it for you.\n\nQuestions first? Read the {{ch:faq}} board, then ask in {{ch:support_desk}}."
+            },
+            {"dynamic": "example_dispatch"},
+            {
+              "color": "gold",
+              "title": "⚓ CREW RANKS",
+              "fields": [
+                {"name": "🗡️ Signals Crew — $50/mo", "value": "Primary Black Pearl 15M / 1H calls\nKraken live calls & flips\nSettled PnL scorecards\nCrew Lounge access", "inline": false},
+                {"name": "⚙️ Full Automation Crew — $150/mo", "value": "Everything in Signals, plus:\nSub-second automated Kalshi execution (Whale-Shark, Shark, Kraken)\nQuartermaster trailing stops & bailouts\nRisk personalities: Turtle · Deckhand · Hunter · Blood\nTelegram / Discord wallet controls", "inline": false},
+                {"name": "👑 Lifetime Quartermaster — $498 one-time", "value": "Everything in Full Automation, permanently.\nOne payment, zero recurring renewals.", "inline": false},
+                {"name": "💳 Payment", "value": "Zelle · Apple Pay · PayPal · Crypto (BTC, ETH, SOL)", "inline": false}
+              ],
+              "footer": "The Black Pearl · blackpearlbtc.com"
+            }
+          ],
+          "buttons": [{"label": "Claim Your Berth — blackpearlbtc.com", "url": "https://blackpearlbtc.com"}]
+        }
+      ]
+    },
+    {
+      "key": "rules",
+      "channel": "rules",
+      "messages": [
+        {
+          "key": "rules-code",
+          "embeds": [
+            {
+              "color": "gold",
+              "title": "⚖️ THE BLACK PEARL — SHIP CODE",
+              "description": "**1. The Bridge never DMs for secrets.** No officer will ever ask for your password, API key, seed phrase or bank details. Anyone who does is a pirate of the wrong kind: report them.\n\n**2. No selling, shilling or outside invites.** No promos, referral links or recruiting to other groups.\n\n**3. What's posted aboard stays aboard.** Members-only calls and posts are not to be copied or resold off the ship.\n\n**4. Respect the crew.** No harassment, slurs or personal attacks. Disagree with the trade, not the sailor.\n\n**5. Guard your own chest.** Never post API keys, wallet details or balances, here or anywhere.\n\n**6. No rogue calls.** Don't post your own trade calls in chat; only the Bridge issues calls.\n\n**7. Calls fire on real edge only.** Please don't spam \"next call?\" — no edge, no call.\n\n**8. Keep it on course.** BTC, Kalshi and Black Pearl topics only.\n\n**9. The Quartermaster is watching.** Automated moderation is active. For a human review, open a ticket in {{ch:support_desk}}."
+            },
+            {
+              "color": "obsidian",
+              "title": "📜 WHAT THE BLACK PEARL IS — AND IS NOT",
+              "description": "**Information & software only.** The Black Pearl publishes trade ideas and provides trading software. Nothing here is financial, investment, tax or legal advice, and nothing is a recommendation for your personal situation.\n\n**How results are shown.** Whale (primary) scorecards show the **real crew net PnL after fees**. Kraken scorecards use **model sizing** and are marked **(theo)**: they are not the dollar amounts actually traded.\n\n**Tags are not promises.** Conviction and tier tags describe a call; they don't guarantee it. **Longshot** calls are cheap because they usually lose. Size them small.\n\n**No personal sizing advice.** We never tell you how much to bet. Only risk money you can afford to lose completely.\n\n**Chat conduct vs. access.** Breaking the Ship Code can cost you chat privileges. Membership access is handled separately through blackpearlbtc.com.\n\n**You can lose 100%.** Kalshi contracts are binary event contracts: a losing contract settles at $0. Slippage, partial fills, early exits and flips mean your results can differ from any card or scorecard.\n\n**Independent.** The Black Pearl is not affiliated with or endorsed by Kalshi, and is not registered with the CFTC or any regulator as an advisor.",
+              "footer": "By staying aboard you accept the Ship Code and this disclosure."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "key": "faq",
+      "channel": "faq",
+      "messages": [
+        {
+          "key": "faq-1",
+          "embeds": [
+            {
+              "color": "gold",
+              "title": "❓ THE BLACK PEARL — FAQ",
+              "description": "Quick answers for new crew. Still stuck? Ask in {{ch:support_desk}}."
+            },
+            {
+              "color": "obsidian",
+              "title": "⏳ When is the next call?",
+              "description": "There's no schedule. A call fires only when the models find a price worth taking, which can be several in an hour or none for a while. Turn on *All Messages* alerts for {{ch:primary_calls}} and {{ch:kraken_live}} so you never miss one."
+            },
+            {
+              "color": "obsidian",
+              "title": "📊 What hours are busiest?",
+              "description": "{{busiest}}\n\nChart: crew entries by hour of day (ET) from the settled ledger, {{span}} (n = {{n_entries}}). Past activity, not a promise of future calls.",
+              "image": "attachment://entries_by_hour_et.png"
+            },
+            {
+              "color": "obsidian",
+              "title": "🌊 Why has the bridge been quiet?",
+              "description": "Quiet means no edge, not a broken ship. Flat or choppy markets, weekends and thin Kalshi books all mean fewer calls, and we won't force one. Real outages or maintenance are announced in {{ch:dispatches}}."
+            }
+          ],
+          "attachment": "entries_by_hour_et.png"
+        },
+        {
+          "key": "faq-2",
+          "embeds": [
+            {
+              "color": "obsidian",
+              "title": "🗺️ Which markets do we trade?",
+              "description": "Mainly Kalshi Bitcoin markets:\n• **KXBTC15M**: 15-minute BTC up/down\n• **KXBTCD**: hourly BTC above/below a strike\n\nOther crypto markets (such as ETH or SOL) appear occasionally. Every call names the exact ticker and links straight to it."
+            },
+            {
+              "color": "obsidian",
+              "title": "⚔️ Primary Calls vs. 🐙 Kraken Calls",
+              "description": "**Primary Calls** ({{ch:primary_calls}}) are Black Pearl calls traded by real crew wallets. Their scorecards show the **real crew net PnL** after fees.\n\n**Kraken Calls** ({{ch:kraken_live}}) mirror the captain's own Kalshi trades live, including flips. Their wager size comes from a **model sizing tier**, so Kraken scorecards are marked **(theo)**: they are not the dollars actually traded."
+            },
+            {
+              "color": "obsidian",
+              "title": "🏆 Is every trade posted to scorecards?",
+              "description": "Every settled position the crew held is posted to {{ch:pnl_scorecards}}, **win or loss**. Two things are left out on purpose:\n• **PUSH**: a pick the crew didn't enter has no PnL, so there's no card.\n• **Paper / experimental tests** run in an isolated lane and never appear in member scorecards."
+            },
+            {
+              "color": "obsidian",
+              "title": "🏷️ What do Risk / Conviction / Longshot tags mean?",
+              "description": "**Tier** comes from the entry price:\n• 🥶 **Low Earning** (70¢+): smaller payout per contract\n• 💰 **High Earning** (40–69¢)\n• 🎲 **Risky / Longshot** (under 40¢): cheap with a big payout, and loses most often\n\n**Conviction** (Bronze → Platinum) is how strongly a call is rated. It is not a guarantee. Size Longshots small."
+            },
+            {
+              "color": "obsidian",
+              "title": "💱 Why is my fill price different from the card?",
+              "description": "The card's **Buy Rate** is the *maximum* entry, not a guaranteed price. Kalshi books move in seconds, so you may fill better, worse, partially or not at all. Never chase above the listed max."
+            }
+          ]
+        },
+        {
+          "key": "faq-3",
+          "embeds": [
+            {
+              "color": "gold",
+              "title": "🧭 How do I join, upgrade or connect automation?",
+              "description": "Go to **blackpearlbtc.com** and pick a rank:\n• **Signals Crew**: $50/mo\n• **Full Automation Crew**: $150/mo\n• **Lifetime Quartermaster**: $498 one-time\n\nPay with Zelle, Apple Pay, PayPal or crypto (BTC, ETH, SOL). Automation members connect their own Kalshi API key through the **private** sync flow after joining. Never post keys in chat, and remember the Bridge will never DM you asking for them."
+            },
+            {
+              "color": "obsidian",
+              "title": "🎁 What is free here?",
+              "description": "Without a rank you can read the Gangplank boards (welcome, {{ch:rules}}, this FAQ), {{ch:dispatches}} and the settled ledger in {{ch:pnl_scorecards}}, and ask questions in {{ch:support_desk}}. Live calls and automation come with a crew rank.",
+              "footer": "The Black Pearl · Not financial advice · Any call can lose."
+            }
+          ],
+          "buttons": [{"label": "Join the Crew — blackpearlbtc.com", "url": "https://blackpearlbtc.com"}]
+        }
+      ]
+    }
+  ]
+}
