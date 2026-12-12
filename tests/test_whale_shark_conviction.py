@@ -75,7 +75,7 @@ def _loop(tmp_path, cfg: WhaleSharkConfig, side: str | None = "yes"):
 
 
 def _row(conviction=None, whale_side="yes"):
-    return {"window_id": 1, "asset": "BTC", "ts": 1.0, "market_mid": 0.45,
+    return {"window_id": 1, "asset": "BTC", "ts": 1.0, "market_mid": 0.45, "yes_bid": 0.44, "yes_ask": 0.46,
             "outcome": 0, "ticker": "KXBTC15M-T", "whale_side": whale_side,
             "whale_n": 1, "conviction": conviction}
 
