@@ -90,7 +90,11 @@ def sync_profile(
         changes: dict[str, Any] = {}
         if plan and node.tier != tier:
             changes["tier"] = tier
-        if node.expires_at != expires_at:
+        # A vault row with NO plan data (blank tier AND no expiry, e.g. a row
+        # just seeded by a credential sync) says nothing about billing: it must
+        # never erase the tree's paid expiry and turn a 30-day plan into "never".
+        has_plan_data = bool(plan) or raw_exp > 0
+        if has_plan_data and node.expires_at != expires_at:
             changes["expires_at"] = expires_at
             renewed = expires_at is None or expires_at > time.time()
             if renewed and node.status == STATUS_EXPIRED:

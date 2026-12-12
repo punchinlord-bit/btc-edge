@@ -504,10 +504,13 @@ class TenantTreeStore:
             node = _row_to_node(row)
             now = time.time()
             if ok:
-                can_trade = node.capabilities.can_auto_trade
                 status = node.status
                 if status == STATUS_PENDING_SETUP:
                     status = STATUS_ACTIVE
+                # A verified key never re-enables trading for a revoked, paused
+                # or expired member: only a node that is ACTIVE afterwards trades.
+                can_trade = node.capabilities.can_auto_trade and status == STATUS_ACTIVE \
+                    and not node.is_expired(now)
                 conn.execute(
                     "UPDATE tenant_nodes SET wallet_auth_ok = 1, wallet_auth_checked_at = ?, "
                     "trading_enabled = ?, status = ?, updated_at = ? WHERE tenant_id = ?",
