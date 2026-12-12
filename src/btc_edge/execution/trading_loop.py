@@ -17,6 +17,7 @@ import contextlib
 import hashlib
 import logging
 import math
+import os
 import time
 from collections import deque
 from typing import TYPE_CHECKING, Any
@@ -79,6 +80,11 @@ if TYPE_CHECKING:  # type-hint-only imports — avoid the heavy web.app -> trial
     from btc_edge.web.live_feed import LiveMarketFeed
 
 logger = logging.getLogger(__name__)
+
+
+def polymarket_entries_enabled() -> bool:
+    """Polymarket BUY entries need a wired CLOB book; off unless explicitly enabled."""
+    return os.getenv("POLYMARKET_ENTRIES_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on")
 
 #: The PHYSICAL wallet the baseline Shark engine trades (``wallet_store``'s
 #: ``ADMIN_ACCOUNT_KEY``). The shared directional lease is keyed by the physical
@@ -3649,6 +3655,25 @@ class TradingLoop:
         """Record one rejection at a specific gate/reason for the Supervisor."""
         self._gate_rejects[reason] = self._gate_rejects.get(reason, 0) + 1
 
+    def _drop_unbookable_polymarket_entries(self, decisions: list[Any], ctx: Any, venue: str) -> list[Any]:
+        """Polymarket BUY entries are disabled until a real CLOB book is wired.
+
+        ``_build_context`` only fetches a live book for Kalshi venues, so every
+        Polymarket context carries bid 0 / ask 1 and every BUY dies as
+        ``stale_or_missing_orderbook`` - except under gusto mode, which bypasses
+        ``_filter_entries`` for Polymarket entirely (a latent ask=1.0 order path).
+        Exits/sells and the shadow strategies are untouched.
+        """
+        if venue != "polymarket" or polymarket_entries_enabled():
+            return decisions
+        kept = []
+        for d in decisions:
+            if getattr(d, "action", None) == "buy":
+                self._record_filter_drop(ctx, d, "polymarket_entries_disabled")
+                continue
+            kept.append(d)
+        return kept
+
     def _record_filter_drop(self, ctx: Any, d: Any, reason: str) -> None:
         """One ``_filter_entries`` drop: Supervisor counter + persisted funnel row."""
         self._record_gate_reject(reason)
@@ -4491,7 +4516,15 @@ class TradingLoop:
             # Throttled diagnostic: log model prob vs book + edge side-by-side so a
             # scale mismatch (0-1 vs 0-100) or a None/0 book is visible in the logs.
             # Throttle is per-venue so BOTH kalshi and polymarket show up.
-            if time.time() - self._last_edge_diag_ts.get(venue, 0.0) > 15.0:
+            if venue == "polymarket" and not polymarket_entries_enabled():
+                # No Polymarket CLOB book is wired (book_quote is Kalshi-only), so a
+                # diag line here is always ``REJECT:stale_or_missing_orderbook``
+                # (5,137/day). One status line per hour instead.
+                if time.time() - self._last_edge_diag_ts.get(venue, 0.0) > 3600.0:
+                    self._last_edge_diag_ts[venue] = time.time()
+                    logger.info("edge-diag polymarket: entries disabled (no CLOB book wired; "
+                                "set POLYMARKET_ENTRIES_ENABLED=1 once one is) - shadow data only")
+            elif time.time() - self._last_edge_diag_ts.get(venue, 0.0) > 15.0:
                 self._last_edge_diag_ts[venue] = time.time()
                 # BOTH sides: an up-only sample can never show a tradeable DOWN
                 # (NO) edge, which made the funnel look dead. ``ticks`` is the
@@ -4537,6 +4570,7 @@ class TradingLoop:
             self._take_profit(ctx, venue, tf, decisions)
             self._manage_positions(ctx, venue, tf, decisions)
             self._flip_reversals(ctx, venue, decisions)
+            decisions = self._drop_unbookable_polymarket_entries(decisions, ctx, venue)
             decisions = self._filter_entries(decisions, ctx, tf)
             # Calibrated-edge gate (logit shrinkage + anti-longshot/spread/price
             # guards + fee-adjusted EV + consecutive-tick confirmation + spot

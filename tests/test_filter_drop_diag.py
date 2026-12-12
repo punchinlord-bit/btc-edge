@@ -47,3 +47,19 @@ def test_trading_loop_records_drop_on_both_counters(tmp_path):
                                     SimpleNamespace(side="down"), "btc_lead_lag:5m misaligned")
     assert fake._gate_rejects == {"btc_lead_lag:5m misaligned": 1}
     assert fake._filter_drops.take_recent("kalshi_sol") == "btc_lead_lag:#m misaligned:1"
+
+
+def test_polymarket_buys_dropped_until_book_wired(tmp_path, monkeypatch):
+    from btc_edge.execution.trading_loop import polymarket_entries_enabled
+
+    monkeypatch.delenv("POLYMARKET_ENTRIES_ENABLED", raising=False)
+    fake = SimpleNamespace(_gate_rejects={}, _filter_drops=FilterDropLedger(tmp_path / "d.db"))
+    fake._record_gate_reject = lambda r: TradingLoop._record_gate_reject(fake, r)
+    fake._record_filter_drop = lambda c, d, r: TradingLoop._record_filter_drop(fake, c, d, r)
+    buy, sell = SimpleNamespace(action="buy", side="up"), SimpleNamespace(action="sell", side="up")
+    ctx = SimpleNamespace(venue="polymarket")
+    assert not polymarket_entries_enabled()
+    assert TradingLoop._drop_unbookable_polymarket_entries(fake, [buy, sell], ctx, "polymarket") == [sell]
+    assert TradingLoop._drop_unbookable_polymarket_entries(fake, [buy], ctx, "kalshi") == [buy]
+    monkeypatch.setenv("POLYMARKET_ENTRIES_ENABLED", "1")
+    assert TradingLoop._drop_unbookable_polymarket_entries(fake, [buy], ctx, "polymarket") == [buy]
