@@ -2458,6 +2458,47 @@ def apply_natural_language(
     return applied, receipt
 
 
+ACTIVATION_FAILED_TEXT = (
+    "⛔ This activation link is invalid, expired or already used. "
+    "If you just paid, contact support from the checkout page."
+)
+
+
+async def handle_portal_activation(
+    user_id: Any, username: Any, chat_id: Any, token: str
+) -> bool:
+    """``/start <token>``: bind the AUTHENTICATED Telegram id to a paid account."""
+    from btc_edge.accounts import provisioning
+
+    uid = _as_int(user_id)
+    target = chat_id or user_id
+    if uid is None or rbac.is_admin_user(uid):
+        await send_message(target, ACTIVATION_FAILED_TEXT)
+        return True
+    try:
+        node = provisioning.activate_with_token(token, uid, str(username or ""))
+    except provisioning.ActivationFailed as exc:
+        logger.info("portal activation refused (%s)", exc)
+        await send_message(target, ACTIVATION_FAILED_TEXT)
+        return True
+    set_dm_reachable(uid, True)
+    if node.capabilities.can_auto_trade:
+        nxt = ("Next: send /register to connect your Kalshi API key. "
+               "Auto-trading stays OFF until your wallet verifies.")
+    else:
+        nxt = "Your signal alerts are live. Upgrade any time at blackpearlbtc.com."
+    tier = node.tier.replace("_", " ")
+    await send_message(target, f"✅ Welcome aboard! Your {tier} membership is active.\n{nxt}")
+    try:
+        await send_message(
+            admin_chat_id(),
+            f"🔑 Portal activation: {node.tenant_id} bound ({node.tier}).",
+        )
+    except Exception as exc:  # noqa: BLE001 - the admin alert is best-effort
+        logger.warning("activation admin alert failed: %s", exc)
+    return True
+
+
 async def handle_message(
     user_id: Any,
     username: Any = None,
@@ -2506,6 +2547,21 @@ async def handle_message(
                         )
                         return True
             return False
+
+    # 1.4) 🌳 Account tree (ADMIN only). Any other caller gets the generic
+    #      denial plus a security log line; nothing about the tree leaks.
+    if cmd == "tree":
+        if rbac.is_admin_user(_as_int(user_id)):
+            from btc_edge.accounts.provisioning import tree_overview_text
+
+            await send_message(chat_id or admin_chat_id(), tree_overview_text(), parse_mode="HTML")
+        else:
+            logging.getLogger("btc_edge.security").warning(
+                "SECURITY admin-only /tree denied: caller=%s",
+                f"…{str(user_id)[-3:]}" if user_id else "anonymous",
+            )
+            await send_message(chat_id or str(user_id), "⛔ Access denied.")
+        return True
 
     # 1.5) Self-serve member registration. ``/register`` starts the guided flow;
     #      any message from a user mid-flow is treated as their next step

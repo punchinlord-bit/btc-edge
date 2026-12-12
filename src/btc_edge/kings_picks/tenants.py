@@ -750,13 +750,13 @@ class TenantVault:
 # ---------------------------------------------------------------------------
 
 
-def _sync_tree(profile: "TenantProfile | None") -> None:
+def _sync_tree(profile: "TenantProfile | None", *, paid_plan_write: bool = False) -> None:
     """Mirror a vault mutation into the unified tenant tree (logs, never raises)."""
     if profile is None:
         return
     from btc_edge.accounts.vault_sync import sync_profile
 
-    sync_profile(profile)
+    sync_profile(profile, paid_plan_write=paid_plan_write)
 
 
 class TenantRegistry:
@@ -835,7 +835,7 @@ class TenantRegistry:
         self._vault.set_plan(int(user_id), str(tier), int(price_cents), int(expires_at))
         self.reload_cache()
         profile = self.get(int(user_id))
-        _sync_tree(profile)
+        _sync_tree(profile, paid_plan_write=True)
         return profile
 
     def close(self) -> None:

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import math
 import os
 import time
@@ -21,6 +23,8 @@ from btc_edge.execution.ops_monitor import OpsMonitor, run_preflight
 from btc_edge.ml.ai_assistant import AIAssistant, build_assistant
 from btc_edge.ml.strategy_registry import Registry
 from btc_edge.web import market_data
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="BTC-Edge Dashboard")
 
@@ -515,6 +519,46 @@ def overall_health_status(
     if down_for > grace_s:
         return "degraded", [f"tunnel_down_{int(down_for)}s"]
     return "ok", []
+
+
+@app.post("/api/portal/webhook")
+async def portal_webhook(request: Request) -> JSONResponse:
+    """Paid-member lifecycle events from the checkout portal (Cloudflare Worker).
+
+    Authenticated ONLY by ``X-BlackPearl-Signature`` = ``v1=<hex HMAC-SHA256>``
+    over ``f"{X-BlackPearl-Timestamp}.{raw_body}"`` with
+    ``BLACKPEARL_PORTAL_WEBHOOK_SECRET``; the timestamp must be within 300s. An
+    unset secret fails CLOSED (503). Replays return the original outcome. Error
+    bodies are generic: no hint about which check failed.
+    """
+    from btc_edge.accounts import provisioning
+
+    raw = await request.body()
+    try:
+        provisioning.verify_webhook(
+            raw,
+            request.headers.get(provisioning.TIMESTAMP_HEADER),
+            request.headers.get(provisioning.SIGNATURE_HEADER),
+        )
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise provisioning.WebhookRejected(400, "bad_json") from None
+        result = provisioning.process_event(payload, secret=provisioning.webhook_secret())
+    except provisioning.WebhookRejected as exc:
+        generic = {401: "unauthorized", 503: "unavailable"}.get(exc.status_code, "rejected")
+        return JSONResponse({"error": generic}, status_code=exc.status_code)
+    except Exception:  # noqa: BLE001 - never leak internals to the caller
+        logger.exception("portal webhook failed")
+        return JSONResponse({"error": "internal"}, status_code=500)
+    if result.status != "duplicate" and result.admin_alert:
+        try:
+            from btc_edge.kings_picks.personal_dm_console import admin_chat_id, send_message
+
+            await send_message(admin_chat_id(), result.admin_alert)
+        except Exception as exc:  # noqa: BLE001 - the alert is best-effort
+            logger.warning("portal admin alert failed: %s", exc)
+    return JSONResponse(result.response(), status_code=200)
 
 
 @app.get("/api/health")

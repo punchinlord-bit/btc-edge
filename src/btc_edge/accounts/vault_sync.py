@@ -42,8 +42,16 @@ def _key_for(profile: Any) -> str:
     return key or f"USER_{int(profile.user_id)}"
 
 
-def sync_profile(profile: Any, *, store: TenantTreeStore | None = None) -> TenantNode | None:
-    """Create or update the tree node for one vault ``TenantProfile``."""
+def sync_profile(
+    profile: Any, *, store: TenantTreeStore | None = None, paid_plan_write: bool = False
+) -> TenantNode | None:
+    """Create or update the tree node for one vault ``TenantProfile``.
+
+    A ``revoked`` node is STICKY: re-registering, re-sending keys or any other
+    vault edit never revives it. Only a paid plan write (``paid_plan_write``:
+    the paybot/portal ``set_plan`` with a live expiry or lifetime) or an admin
+    resume brings a revoked member back, and then only to ``pending_setup``.
+    """
     if profile is None:
         return None
     tree = store or get_tenant_tree()
@@ -69,9 +77,16 @@ def sync_profile(profile: Any, *, store: TenantTreeStore | None = None) -> Tenan
                 event="vault_registered",
             )
         elif node.status == STATUS_REVOKED:
-            # A revoked member re-registering is an explicit reactivation.
+            paid_live = expires_at is None or expires_at > time.time()
+            if not (paid_plan_write and plan and paid_live):
+                # Keep the credential state honest (exits) but never revive.
+                if not verified and node.wallet_auth_ok:
+                    tree.record_wallet_auth(key, False, detail="vault credential state")
+                return tree.get(key) or node
             node = tree.update(key, event="vault_reactivated", status=STATUS_PENDING_SETUP,
                                trading_enabled=False) or node
+            if verified and node.wallet_auth_ok:
+                node = tree.record_wallet_auth(key, True, detail="paid reactivation") or node
         changes: dict[str, Any] = {}
         if plan and node.tier != tier:
             changes["tier"] = tier

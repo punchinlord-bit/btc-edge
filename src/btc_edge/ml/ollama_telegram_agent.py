@@ -1535,6 +1535,12 @@ class AutonomousDeskAgent:
                         continue
                     msg = upd.get("message") or {}
                     chat_id = str((msg.get("chat") or {}).get("id") or "")
+                    # A paid buyer's FIRST contact is ``/start <signed token>``
+                    # from an id nobody knows yet. Only that exact private-chat
+                    # shape passes ahead of the sender filter; the token is
+                    # HMAC-verified and single-use, and from.id is what binds.
+                    if await self._maybe_portal_activation(msg):
+                        continue
                     # Accept messages from the broadcast group OR the admin DM,
                     # plus shipmate, kaidonno and registered tenant DMs
                     # (including full-access tenants like @skubycx).
@@ -2408,6 +2414,32 @@ class AutonomousDeskAgent:
             wallet_ui.wallet_scope_text(reply or fallback),
             recipient_chat_id=recipient,
         )
+
+    async def _maybe_portal_activation(self, msg: Any) -> bool:
+        """Redeem ``/start <activation token>`` in a private chat. True if consumed."""
+        try:
+            chat = (msg or {}).get("chat") or {}
+            text = str((msg or {}).get("text") or "").strip()
+            if str(chat.get("type") or "") != "private" or not text.startswith("/start"):
+                return False
+            parts = text.split(maxsplit=1)
+            token = parts[1].strip() if len(parts) == 2 else ""
+            from btc_edge.accounts import provisioning
+
+            if not provisioning.looks_like_activation_token(token):
+                return False
+            from btc_edge.kings_picks import personal_dm_console as console
+
+            await console.handle_portal_activation(
+                (msg.get("from") or {}).get("id"),
+                (msg.get("from") or {}).get("username"),
+                chat.get("id"),
+                token,
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001 - never break the poll loop
+            logger.warning("portal activation dispatch failed: %s", exc)
+            return False
 
     async def _handle_personal_console(self, text: str, msg: Any = None) -> bool:
         """Route a message to the Personal Whale Control Center console.
