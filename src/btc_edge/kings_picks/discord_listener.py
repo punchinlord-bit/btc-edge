@@ -40,6 +40,7 @@ from typing import Any
 import aiohttp
 import aiohttp.web
 
+from btc_edge.bridge_guard import BridgeGuard, GuardConfig
 from btc_edge.kings_picks.audit import WhaleAlphaLogger
 from btc_edge.kings_picks.bomb import experimental_bomb_banner
 from btc_edge.kings_picks.bridge_seen import SeenIdStore
@@ -543,6 +544,17 @@ class DiscordKingsListener:
 
     # -- HTTP bridge server ----------------------------------------------------
 
+    @property
+    def bridge_guard(self) -> BridgeGuard:
+        """Fail-closed ingress guard (guild/channel/mention/whale-card checks)."""
+        guard = getattr(self, "_bridge_guard", None)
+        if guard is None:
+            guard = self._bridge_guard = BridgeGuard(GuardConfig.from_env(
+                guild_id=getattr(self.config, "guild_id", None),
+                channel_ids=getattr(self.config, "allowed_channel_ids", None),
+            ))
+        return guard
+
     def _bridge_verdict(
         self, payload: dict[str, Any], now_epoch: float | None = None
     ) -> dict[str, Any]:
@@ -622,6 +634,12 @@ class DiscordKingsListener:
         except Exception as exc:  # noqa: BLE001
             logger.error("http signal handler error: %s", exc)
             return aiohttp.web.json_response({"status": "error", "error": str(exc)}, status=400)
+
+        # Fail-closed ingress guard: only whale cards from the allow-listed
+        # guild/channel, with no user mentions, may reach the parser.
+        guard = self.bridge_guard.check(data if isinstance(data, dict) else {})
+        if not guard.admit:
+            return aiohttp.web.json_response({"status": "rejected", "reason": guard.reason})
 
         verdict = self._bridge_verdict(data)
         action = verdict["action"]
@@ -2097,7 +2115,9 @@ class DiscordKingsListener:
                     self.status = "CONNECTED"
                     self._heartbeat_ns = time.monotonic_ns()
                     for m in reversed(msgs):
-                        await self._dedup_handle(m)
+                        # REST messages carry no guild_id; they come from the configured channel.
+                        if self.bridge_guard.check(m, assumed_guild_id=str(self.config.guild_id)).admit:
+                            await self._dedup_handle(m)
             except Exception as exc:  # noqa: BLE001 - poller never dies
                 logger.debug("kings REST poll loop error: %s", exc)
             await asyncio.sleep(REST_POLL_SECONDS)
@@ -2160,7 +2180,8 @@ class DiscordKingsListener:
                                 continue
                             if payload.get("op") == 0 and payload.get("t") == "MESSAGE_CREATE":
                                 d = payload.get("d") or {}
-                                if int(d.get("channel_id", 0) or 0) == self.config.channel_id:
+                                if (int(d.get("channel_id", 0) or 0) == self.config.channel_id
+                                        and self.bridge_guard.check(d).admit):
                                     await self._dedup_handle(d)
                     finally:
                         hb.cancel()

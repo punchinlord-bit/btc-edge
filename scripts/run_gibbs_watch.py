@@ -29,9 +29,16 @@ from btc_edge.gibbs_watch import DeckWebhook, GibbsWatch, GibbsWriter, Inputs  #
 
 STATE = ROOT / "data" / "gibbs_watch_state.json"
 LOCK = ROOT / "data" / "gibbs_watch.lock"
+PID_FILE = ROOT / "data" / "gibbs_watch.pid"
 
 
 def _single_instance():
+    """Hold an exclusive OS lock on data/gibbs_watch.lock and record our PID in it.
+
+    The OS lock (not the PID text) is what prevents a second copy, so a crashed or
+    killed process never leaves a stale lock behind: the OS releases it on exit.
+    A refused launch names the PID that holds the lock.
+    """
     LOCK.parent.mkdir(parents=True, exist_ok=True)
     fh = open(LOCK, "a+")  # noqa: SIM115 - held for the process lifetime
     try:
@@ -45,7 +52,9 @@ def _single_instance():
 
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        raise SystemExit("Mr. Gibbs' Watch is already running") from None
+        holder = PID_FILE.read_text(encoding="utf-8").strip() if PID_FILE.exists() else "unknown"
+        raise SystemExit(f"Mr. Gibbs' Watch is already running (PID {holder})") from None
+    PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
     return fh
 
 
