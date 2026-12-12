@@ -1920,7 +1920,14 @@ class AutonomousDeskAgent:
             store = get_kaidonno_state_store()
             state = store.get()
             if state.user_id is not None:
-                return uid == state.user_id and chat_id == state.chat_id
+                if uid != int(state.user_id):
+                    return False
+                if state.chat_id is None:
+                    # Id pinned but the private chat never was (the production
+                    # state): every DM was being dropped. The pinned id itself is
+                    # the proof, so pin the private chat now (chat id == user id).
+                    return store.pin_identity(uid, chat_id)
+                return chat_id == state.chat_id
             if state.chat_id is not None and chat_id != state.chat_id:
                 return False
             if not _rbac.is_kaidonno_user(uid, self._sender_username(msg)):

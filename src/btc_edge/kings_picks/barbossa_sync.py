@@ -800,8 +800,10 @@ def persist_verified(node: TenantNode, key_id: str, pem: str, *,
         if saved is None:
             raise RuntimeError("vault row missing after registration")
         if first_sync:
-            # Same arming the onboarding engine applies to automation tiers.
-            registry.set_flags(uid, armed=True, shark_15m=True, shark_1h=True)
+            # Arm the Kings auto-wager (vault ``auto_exec_armed`` is what the
+            # tenant executors read). The Shark lane is the member's own choice
+            # (``/shark on`` -> wallet_configs), so it is NOT flipped here.
+            registry.set_flags(uid, armed=True)
         invalidate_tenant_client(uid)
         tree.update(node.tenant_id, event="barbossa_credential_source",
                     credential_source=CRED_TENANT_VAULT)
@@ -815,42 +817,42 @@ def persist_verified(node: TenantNode, key_id: str, pem: str, *,
     return updated or node
 
 
-def _personality_and_allocation(node: TenantNode) -> tuple[str, str]:
-    """What execution ACTUALLY uses (vault personality + Shark scale)."""
-    personality = "Deckhand"
-    alloc = "25% Shark scale"
+def _lane_settings(node: TenantNode) -> tuple[str, str, bool]:
+    """``(personality, allocation, shark_on)`` from the store execution READS.
+
+    ``wallet_configs`` is canonical for the Shark lane toggle, personality and
+    scale for EVERY account (``shark_fanout`` reads it); the vault's own shark
+    fields are not consulted by any lane, so they are never shown here.
+    """
+    personality, scale, shark_on = "deckhand", 25, False
     try:
-        if node.tenant_id.startswith("USER_"):
-            from btc_edge.kings_picks.tenants import get_tenant_registry
+        from btc_edge.kings_picks.wallet_store import get_wallet_config_store
 
-            profile = get_tenant_registry().get(int(node.tenant_id.split("_", 1)[1]))
-            if profile is not None:
-                personality = str(profile.shark.personality or "deckhand").title()
-                alloc = f"{int(profile.shark.scale_pct)}% Shark scale"
-        else:
-            from btc_edge.kings_picks.wallet_store import get_wallet_config_store
-
-            cfg = get_wallet_config_store().get(node.tenant_id)
-            if cfg is not None:
-                personality = str(getattr(cfg, "shark_personality", "") or personality).title()
-                alloc = f"{int(getattr(cfg, 'shark_scale_pct', 25) or 25)}% Shark scale"
+        cfg = get_wallet_config_store().get(node.tenant_id)
+        if cfg is not None:
+            personality = str(getattr(cfg, "shark_personality", "") or personality)
+            scale = int(getattr(cfg, "shark_scale_pct", scale) or scale)
+            shark_on = bool(getattr(cfg, "shark_bot_enabled", False))
     except Exception as exc:  # noqa: BLE001 - display only
         logger.debug("barbossa sync: settings lookup failed: %s", exc)
-    return personality, alloc
+    return personality.title(), f"{scale}% Shark scale", shark_on
 
 
 def success_text(node: TenantNode, balance_cents: int | None) -> str:
-    personality, alloc = _personality_and_allocation(node)
+    personality, alloc, shark_on = _lane_settings(node)
     bal = f"${(balance_cents or 0) / 100:,.2f}"
     trading = ("🟢 Auto-trading is <b>ON</b>. Ye're in on the very next signal, no restart needed."
                if node.trading_enabled else
                "🟡 Wallet verified. Auto-trading switches on once yer membership is active.")
+    shark = ("🦈 Shark bot: <b>ON</b>" if shark_on else
+             "🦈 Shark bot: <b>OFF</b> (send /shark on whenever ye want it)")
     name = _esc(node.handle) if node.handle else "matey"
     return (
         f"✅ <b>Wallet synced, {name}!</b>\n\n"
         f"💰 Kalshi balance: <b>{bal}</b>\n"
-        f"🦈 Shark personality: <b>{_esc(personality)}</b>\n"
-        f"📊 Allocation: <b>{_esc(alloc)}</b>\n\n"
+        f"🎭 Personality: <b>{_esc(personality)}</b>\n"
+        f"📊 Allocation: <b>{_esc(alloc)}</b>\n"
+        f"{shark}\n\n"
         f"{trading}\n"
         "Use /wallet any time to adjust yer settings."
     )
