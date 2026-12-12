@@ -192,10 +192,23 @@ class WhaleSharkExecutionAdapter:
             self.wallet_id, order.ticker, owner, resp=resp, path=self._lease_path
         )
         acked = (resp.get("order") or resp) if isinstance(resp, dict) else {}
-        order_id = str(acked.get("order_id") or "")
-        from btc_edge.connectors.kalshi_client import _order_count
+        # Shared V2 fill helpers (1f65ac6): fill_count_fp-aware count and the
+        # ACTUAL average fill price, never the limit we asked for.
+        from btc_edge.connectors.kalshi_client import kalshi_taker_fee_cents, order_fill_snapshot
 
-        filled = _order_count(acked) or int(acked.get("filled_contracts") or 0)
+        snap = order_fill_snapshot(resp)
+        order_id = str(snap.get("order_id") or acked.get("order_id") or "")
+        filled = int(snap.get("filled") or 0) or int(acked.get("filled_contracts") or 0)
+        avg = snap.get("avg_price")
+        entry_cents = (
+            int(round(float(avg) * 100)) if avg is not None and 0.0 < float(avg) < 1.0
+            else int(order.limit_price_cents)
+        )
+        # Post-only fills rest as maker (no taker fee); otherwise the exact
+        # $0.0001-rounded quadratic Kalshi taker fee (1febaae).
+        fee_cents = 0 if order.post_only or filled <= 0 else int(
+            kalshi_taker_fee_cents(filled, entry_cents / 100.0)
+        )
         fill_id = -1
         if filled > 0:
             fill_id = self.ledger.record_fill(
@@ -203,8 +216,8 @@ class WhaleSharkExecutionAdapter:
                 asset=order.asset,
                 side=order.side,
                 contracts=filled,
-                entry_price_cents=order.limit_price_cents,
-                fee_cents=0,
+                entry_price_cents=entry_cents,
+                fee_cents=fee_cents,
                 is_paper=False,
                 edge_name=order.edge_name,
                 order_id=order_id,

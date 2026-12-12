@@ -413,3 +413,40 @@ def test_read_kings_signals_missing_required_column_is_feed_down(tmp_path):
     conn.commit()
     conn.close()
     assert read_kings_signals(db) is None
+
+
+# --- live fill booking uses the shared V2 fill snapshot (avg price + exact fee)
+
+
+def test_live_fill_books_avg_fill_price_and_exact_taker_fee(tmp_path):
+    import asyncio
+
+    from btc_edge.connectors.kalshi_client import kalshi_taker_fee_cents
+    from btc_edge.lanes.whale_shark.config import WhaleSharkConfig
+    from btc_edge.lanes.whale_shark.execution_adapter import (
+        WhaleSharkExecutionAdapter,
+        WhaleSharkOrder,
+    )
+    from btc_edge.lanes.whale_shark.ledger import WhaleSharkLedger
+
+    cfg = WhaleSharkConfig.from_dict({"lane_status": "LIVE", "paper_mode": False})
+
+    class _Client:
+        async def place_order(self, **kw):
+            # V2 ack: fixed-point count + fill cost (avg 0.52 vs limit 0.55).
+            return {"order": {"order_id": "o1", "status": "executed",
+                              "fill_count_fp": "10.00", "remaining_count_fp": "0.00",
+                              "taker_fill_cost_dollars": "5.2000"}}
+
+    ledger = WhaleSharkLedger(tmp_path / "ws.db")
+    adapter = WhaleSharkExecutionAdapter(cfg, ledger=ledger, kalshi_client=_Client(),
+                                         wallet_id="ADMIN", lease_path=tmp_path / "locks.db")
+    order = WhaleSharkOrder(ticker="KXBTC15M-T", asset="BTC", side="yes", contracts=10,
+                            limit_price_cents=55, post_only=False)
+    out = asyncio.run(adapter.submit(order))
+    assert out["filled_contracts"] == 10 and out["order_id"] == "o1"
+    import sqlite3
+
+    row = sqlite3.connect(tmp_path / "ws.db").execute(
+        "SELECT entry_price_cents, fee_cents FROM whale_shark_fills").fetchone()
+    assert row == (52, kalshi_taker_fee_cents(10, 0.52))
