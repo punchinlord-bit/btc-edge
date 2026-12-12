@@ -139,6 +139,10 @@ class KaidonnoStateStore:
                     json.dump(data, fh, indent=2)
                     tmp_name = fh.name
                 Path(tmp_name).replace(self.path)
+                # Refresh the cache to what is now on disk. Without this every
+                # ``update`` / ``clear_chat_id`` left ``get()`` returning the
+                # stale pre-write state (a panel toggle looked unapplied).
+                self._state = replace(state)
             except Exception as exc:
                 logger.error("Failed to save kaidonno state: %s", exc)
                 raise KaidonnoStateError(f"Failed to save kaidonno state: {exc}") from exc
