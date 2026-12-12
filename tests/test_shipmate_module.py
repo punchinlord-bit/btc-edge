@@ -341,7 +341,10 @@ class _FakeClient:
         raise RuntimeError("unexpected behaviour")
 
 
-def test_fault_isolated_fan_out(temp_db, monkeypatch):
+def test_fault_isolated_fan_out(temp_db, monkeypatch, enroll_tenants):
+    # Tier-3 pool members are also ACTIVE nodes in the unified tenant tree.
+    enroll_tenants("POOL_101", "POOL_202", "POOL_303",
+                   telegram_ids={"POOL_101": 101, "POOL_202": 202, "POOL_303": 303})
     vault = _open_vault(temp_db)
     registry = ShipmateRegistry(vault)
     rows = ((101, "Dave", "ok"), (202, "Mike", "auth"), (303, "Ghost", "timeout"))
@@ -391,7 +394,8 @@ def test_fault_isolated_fan_out(temp_db, monkeypatch):
     assert "🚢 Shipmates:" in fanout.summary_line()
 
 
-def test_fanout_skips_low_balance(temp_db, monkeypatch):
+def test_fanout_skips_low_balance(temp_db, monkeypatch, enroll_tenants):
+    enroll_tenants("POOL_55", telegram_ids={"POOL_55": 55})
     vault = _open_vault(temp_db)
     registry = ShipmateRegistry(vault)
     registry.add_member(55, "@broke")

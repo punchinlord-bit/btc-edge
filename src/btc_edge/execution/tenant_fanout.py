@@ -285,6 +285,17 @@ def get_tenant_fanout_store() -> TenantFanoutStore:
 
 
 # --- submit dispatcher ------------------------------------------------------
+def _tenant_tree_entry_gate(account: str, owner_lane: str) -> tuple[bool, str]:
+    """``(allowed, reason)`` from the unified tenant tree for one tenant BUY."""
+    try:
+        from btc_edge.accounts.tenant_tree import LANE_KRAKEN, LANE_SHARK, may_open_new_entry
+    except Exception as exc:  # noqa: BLE001 - fail closed
+        logger.error("tenant tree unavailable; blocking tenant entry: %s", exc)
+        return False, "tenant_tree_unavailable"
+    lane = LANE_KRAKEN if str(owner_lane).lower() == "kraken" else LANE_SHARK
+    return may_open_new_entry(account, lane)
+
+
 async def tenant_submit(
     account_key: Any,
     ticker: str,
@@ -321,6 +332,14 @@ async def tenant_submit(
     user_id = tenant_user_id(account)
     if user_id is None:
         return {"status": "skipped", "reason": "not_tenant", "account": account}
+
+    # Unified tenant tree: a NEW entry needs an active, auto-trade tier entitled
+    # to this lane with verified wallet auth. Fails CLOSED (an unreadable tree or
+    # a tenant missing from it never buys). ``tenant_exit`` is never gated.
+    tree_ok, tree_reason = _tenant_tree_entry_gate(account, owner_lane)
+    if not tree_ok:
+        logger.info("tenant submit blocked by tenant tree: %s %s (%s)", account, owner_lane, tree_reason)
+        return {"status": "skipped", "reason": tree_reason, "account": account, "tenant_id": user_id}
 
     client, reason = tenant_client(user_id)
     if client is None:

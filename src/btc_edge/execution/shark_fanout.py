@@ -34,6 +34,27 @@ logger = logging.getLogger(__name__)
 SubmitFn = Callable[..., Awaitable[dict[str, Any]]]
 
 
+def _filter_allowed_by_tenant_tree(
+    allowed: dict[str, dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+    """Drop accounts the unified tenant tree does not entitle to a Shark entry."""
+    try:
+        from btc_edge.accounts.tenant_tree import LANE_SHARK, may_open_new_entry
+    except Exception as exc:  # noqa: BLE001 - fail closed for members
+        logger.error("shark fanout: tenant tree unavailable (%s); ADMIN only", exc)
+        kept = {k: v for k, v in allowed.items() if str(k).upper() == "ADMIN"}
+        return kept, {k: "tenant_tree_unavailable" for k in allowed if k not in kept}
+    kept: dict[str, dict[str, Any]] = {}
+    rejected: dict[str, str] = {}
+    for key, verdict in allowed.items():
+        ok, reason = may_open_new_entry(key, LANE_SHARK)
+        if ok:
+            kept[key] = verdict
+        else:
+            rejected[key] = reason
+    return kept, rejected
+
+
 async def submit_shark_fanout(
     *,
     store: WalletConfigStore,
@@ -78,6 +99,12 @@ async def submit_shark_fanout(
         cash_by_account=cash_by_account,
     )
     allowed = {key: v for key, v in verdicts.items() if v.get("status") == "allowed"}
+    # 2b) Unified tenant tree: only accounts entitled to the Shark lane (active,
+    #     auto-trade tier, wallet auth verified) may open a NEW Shark entry. ADMIN
+    #     always passes; an account missing from the tree fails CLOSED.
+    allowed, rejected_by_tree = _filter_allowed_by_tenant_tree(allowed)
+    for key, reason in rejected_by_tree.items():
+        verdicts[key] = {**verdicts.get(key, {}), "status": "blocked", "reason": reason}
     # Per-account personality risk: each armed account applies ITS OWN thresholds
     # (edge floor, longshot floor) before submission. A Turtle account and a Blood
     # account therefore receive DIFFERENT approvals for the same opportunity — one

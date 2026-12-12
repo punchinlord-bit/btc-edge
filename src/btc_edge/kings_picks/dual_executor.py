@@ -521,6 +521,41 @@ def _static_lane_placeholders(
     return out
 
 
+def _partition_by_tenant_tree(
+    lanes: list[tuple[str, str, Any]], lane: str = "kings"
+) -> tuple[list[tuple[str, str, Any]], list[tuple[str, str, dict[str, Any]]]]:
+    """Split member lanes into ``(allowed, blocked)`` by the unified tenant tree.
+
+    The tree is the ONE eligibility authority for NEW entries: a paused,
+    expired, revoked, pending or Tier-1 (signals-only) account never opens a
+    position, and an account missing from the tree fails CLOSED. Blocked lanes
+    keep an explicit skip outcome so the receipt never hides a wallet. Exits
+    never pass through here (``tenant_tree.may_exit`` is unconditional).
+    """
+    try:
+        from btc_edge.accounts.tenant_tree import may_open_new_entry
+    except Exception as exc:  # noqa: BLE001 - fail closed, never fail open
+        logger.error("tenant tree unavailable; blocking every member entry: %s", exc)
+        return [], [
+            (key, account, {"status": "disabled", "reason": "tenant_tree_unavailable",
+                            "account": account})
+            for key, account, _ex in lanes
+        ]
+    allowed: list[tuple[str, str, Any]] = []
+    blocked: list[tuple[str, str, dict[str, Any]]] = []
+    for result_key, account_key, executor in lanes:
+        ok, reason = may_open_new_entry(account_key, lane)
+        if ok:
+            allowed.append((result_key, account_key, executor))
+        else:
+            logger.info("member %s blocked by tenant tree: %s", account_key, reason)
+            blocked.append(
+                (result_key, account_key,
+                 {"status": "disabled", "reason": reason, "account": account_key})
+            )
+    return allowed, blocked
+
+
 @dataclass(slots=True)
 class ShipmateConfig:
     """SHIPMATE (Wallet 3, @l1lmanss) configuration from the environment.
@@ -1811,8 +1846,16 @@ class DualKalshiExecutor:
         #    lanes (static .env wallets + every live-ready vault tenant), so no
         #    wallet is special-cased in the fan-out below.
         whale = _is_whale_signal(signal)
-        lanes = self._mirror_lanes() if whale else []
+        lanes, tree_blocked = _partition_by_tenant_tree(
+            self._mirror_lanes() if whale else []
+        )
         result.update(_static_lane_placeholders(lanes, whale))
+        blocked_tenants: dict[str, Any] = {}
+        for result_key, account_key, outcome in tree_blocked:
+            if result_key == LANE_TENANT:
+                blocked_tenants[account_key] = outcome
+            else:
+                result[result_key] = outcome
         ceiling = _ceiling_cents_for(signal, plan)
         member_tasks: list[tuple[str, str, Any]] = [
             (
@@ -1840,7 +1883,7 @@ class DualKalshiExecutor:
         #    before any member lane is scheduled. One wallet's exception can never
         #    change another's status.
         if not member_tasks:
-            result["tenants"] = {}
+            result["tenants"] = dict(blocked_tenants)
             if primary_blocked:
                 return result
             primary_res: Any = await self._submit_primary(primary_plan)
@@ -1877,7 +1920,7 @@ class DualKalshiExecutor:
             result["primary"] = {"status": "error", "error": str(primary_res)[:160]}
         else:
             result["primary"] = primary_res
-        tenant_outcomes: dict[str, Any] = {}
+        tenant_outcomes: dict[str, Any] = dict(blocked_tenants)
         for (result_key, account_key, _coro), item in zip(member_tasks, gathered, strict=True):
             if isinstance(item, BaseException):
                 logger.error("%s execution failed (fault-isolated): %s", account_key, item)
@@ -1901,7 +1944,7 @@ class DualKalshiExecutor:
         shipmate_res: Any = result.get("shipmate")
         kaidonno_res: Any = result.get("kaidonno")
         # 7) TIER-3 SHIPMATE POOL FAN-OUT (dynamic multi-tenant members). Runs only
-        #    AFTER the Admin, Partner and static Shipmate lanes
+        #    AFTER the Admin and every member lane
         #    have been transmitted and acknowledged, so a slow, dead or broke
         #    Shipmate can never delay or corrupt the trusted wallets. Every leg is
         #    fault-isolated and the whole block is wrapped so Tier-3 can never
@@ -2733,7 +2776,13 @@ class DualKalshiExecutor:
         if not ticker or price is None:
             result["members"] = {"status": "skipped", "reason": "unresolved_contract"}
             return result
-        for result_key, account_key, executor in self._mirror_lanes():
+        allowed_lanes, tree_blocked = _partition_by_tenant_tree(self._mirror_lanes())
+        for result_key, account_key, outcome in tree_blocked:
+            if result_key == LANE_TENANT:
+                result["tenants"][account_key] = outcome
+            else:
+                result[result_key] = outcome
+        for result_key, account_key, executor in allowed_lanes:
             planner = getattr(executor, "plan_dunecalls_signal", None)
             if planner is None:
                 continue

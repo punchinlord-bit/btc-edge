@@ -52,6 +52,9 @@ def _hard_test_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     # --- Reset process-wide singletons so they rebuild against tmp_path. ------
     _reset_singletons()
 
+    # --- Seed the tmp tenant tree with the static wallets tests configure. ----
+    _seed_tenant_tree()
+
     yield
 
 
@@ -104,6 +107,7 @@ def _redirect_db_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
         ("btc_edge.execution.exposure_lock", "DEFAULT_LOCK_DB"),
         ("btc_edge.kings_picks.audit", "DEFAULT_DB_PATH"),
         ("btc_edge.kings_picks.bridge_seen", "DEFAULT_DB_PATH"),
+        ("btc_edge.accounts.tenant_tree", "DEFAULT_TREE_DB"),
     }
     for module_name, attr in redirects:
         try:
@@ -113,6 +117,60 @@ def _redirect_db_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
             continue
 
 
+def _seed_tenant_tree() -> None:
+    """Mirror the production migration for the static ``.env`` wallets.
+
+    Tests that wire SHIPMATE / KAIDONNO clients model a deployment where those
+    wallets' credentials are configured and verified, i.e. ACTIVE tier-2 nodes
+    in the unified tree. Vault tenants are NOT seeded: they enter the tree
+    through the real registry sync (register -> verified credentials).
+    """
+    from btc_edge.accounts import tenant_tree as tt
+
+    store = tt.get_tenant_tree()
+    store.insert_if_absent(
+        tenant_id=tt.ADMIN_TENANT_ID, role=tt.ROLE_ADMIN, tier=tt.TIER_ADMIN_ROOT,
+        status=tt.STATUS_ACTIVE, telegram_user_id=tt.ADMIN_TELEGRAM_ID,
+        parent_account_id=None, trading_enabled=True, wallet_auth_ok=True,
+        credential_source=tt.CRED_ENV_STATIC,
+    )
+    for key in ("SHIPMATE", "KAIDONNO"):
+        store.insert_if_absent(
+            tenant_id=key, role=tt.ROLE_PARTNER, tier=tt.TIER_2_AUTOMATION,
+            status=tt.STATUS_ACTIVE, trading_enabled=True, wallet_auth_ok=True,
+            credential_source=tt.CRED_ENV_STATIC,
+        )
+
+
+@pytest.fixture()
+def enroll_tenants():
+    """Enroll synthetic accounts as ACTIVE, auto-trading nodes in the tenant tree.
+
+    ``enroll_tenants("USER_111", "USER_222", tier="tier_2_automation")`` models
+    paying members whose wallet auth passed, so fan-out tests exercise the real
+    tree gate instead of bypassing it. ``USER_<id>`` keys bind that Telegram id;
+    pass ``telegram_ids={key: id}`` for any other key (e.g. a Tier-3 pool member).
+    """
+    from btc_edge.accounts import tenant_tree as tt
+
+    def _enroll(*keys: str, tier: str = tt.TIER_3_LIFETIME,
+                telegram_ids: dict[str, int] | None = None) -> None:
+        store = tt.get_tenant_tree()
+        for key in keys:
+            tid = (telegram_ids or {}).get(key)
+            if tid is None and str(key).upper().startswith("USER_"):
+                suffix = str(key).split("_", 1)[1]
+                tid = int(suffix) if suffix.isdigit() else None
+            store.insert_if_absent(
+                tenant_id=key, role=tt.ROLE_PARTNER, tier=tier,
+                status=tt.STATUS_ACTIVE, telegram_user_id=tid,
+                parent_account_id=tt.ADMIN_TENANT_ID, trading_enabled=True,
+                wallet_auth_ok=True, credential_source=tt.CRED_TENANT_VAULT,
+            )
+
+    return _enroll
+
+
 def _reset_singletons() -> None:
     for module_name, reset in (
         ("btc_edge.kings_picks.wager_grader", "reset_wager_grader"),
@@ -120,6 +178,7 @@ def _reset_singletons() -> None:
         ("btc_edge.anchor15.digests", "reset_digest_store"),
         ("btc_edge.grader_scorecard", "reset_grader_scorecard_dedup"),
         ("btc_edge.kings_picks.wallet_store", "reset_wallet_stores"),
+        ("btc_edge.accounts.tenant_tree", "reset_tenant_tree"),
     ):
         try:
             module = __import__(module_name, fromlist=[reset])

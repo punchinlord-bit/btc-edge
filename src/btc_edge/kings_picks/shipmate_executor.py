@@ -193,6 +193,49 @@ async def _execute_one(
     return outcome
 
 
+def _filter_by_tenant_tree(
+    targets: list[Any], *, is_whale: bool, result: FanoutResult
+) -> list[Any]:
+    """Keep only pool members the unified tenant tree entitles to a NEW entry.
+
+    Fails CLOSED: an unreadable tree or a member absent from it never trades.
+    Each skip is appended to ``result`` so the receipt shows the reason.
+    """
+    lane = "kings" if is_whale else "shark"
+    try:
+        from btc_edge.accounts.tenant_tree import get_tenant_tree
+
+        tree = get_tenant_tree()
+    except Exception as exc:  # noqa: BLE001 - fail closed
+        logger.error("shipmate fanout: tenant tree unavailable (%s); skipping all", exc)
+        tree = None
+    allowed: list[Any] = []
+    for mate in targets:
+        reason = "tenant_tree_unavailable"
+        if tree is not None:
+            try:
+                node = tree.get_by_telegram(mate.telegram_id)
+            except Exception as exc:  # noqa: BLE001 - fail closed
+                logger.error("shipmate fanout: tree lookup failed: %s", exc)
+                node = None
+            if node is None:
+                reason = "tenant_not_in_tree"
+            else:
+                ok, reason = node.may_open_new_entry(lane)
+                if ok:
+                    allowed.append(mate)
+                    continue
+        result.outcomes.append(
+            ShipmateOutcome(
+                telegram_id=mate.telegram_id,
+                handle=mate.handle or str(mate.telegram_id),
+                status="skipped",
+                error=reason,
+            )
+        )
+    return allowed
+
+
 async def fanout_shipmates(
     base_plan: dict[str, Any],
     *,
@@ -203,9 +246,13 @@ async def fanout_shipmates(
 ) -> FanoutResult:
     """Execute the call across every eligible Shipmate concurrently.
 
-    ``base_plan`` is the PARTNER plan (ticker/side/price/contracts). Each
+    ``base_plan`` is the shared member plan (ticker/side/price/contracts). Each
     Shipmate's size is ``contracts * scale_pct``, clamped by their own cash.
-    A failure in one member NEVER affects another, Admin or Partner.
+    A failure in one member NEVER affects another or the Admin.
+
+    Every target must ALSO be entitled in the unified tenant tree (looked up by
+    its Telegram id): a pool member missing from the tree, or paused / expired /
+    revoked / Tier-1 there, is reported as skipped and never transmits.
     """
     result = FanoutResult()
     try:
@@ -213,6 +260,9 @@ async def fanout_shipmates(
     except Exception as exc:  # noqa: BLE001 - a broken registry = no Shipmates
         logger.error("shipmate fanout: registry unavailable (%s); skipping", exc)
         return result
+    if not targets:
+        return result
+    targets = _filter_by_tenant_tree(targets, is_whale=is_whale, result=result)
     if not targets:
         return result
 

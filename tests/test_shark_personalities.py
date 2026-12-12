@@ -179,7 +179,8 @@ def test_personality_change_without_restart(tmp_path):
     assert d2.approved is True
 
 
-def test_submit_shark_fanout_personality_gate(tmp_path):
+def test_submit_shark_fanout_personality_gate(tmp_path, enroll_tenants):
+    enroll_tenants("TURTLE_USER", "BLOOD_USER", tier="tier_2_automation")
     import asyncio
     from btc_edge.execution.shark_fanout import submit_shark_fanout
 

@@ -109,8 +109,10 @@ def test_shark_test_mode_off_allows_multiple_contracts(monkeypatch):
 
 
 # --- per-tenant personality divergence through the fanout -------------------
-def test_shark_fanout_personality_divergence(tmp_path, monkeypatch):
+def test_shark_fanout_personality_divergence(tmp_path, monkeypatch, enroll_tenants):
     import asyncio
+
+    enroll_tenants("USER_111", "USER_222")
 
     from btc_edge.execution.risk_gate import RiskController
     from btc_edge.execution.shark_fanout import submit_shark_fanout

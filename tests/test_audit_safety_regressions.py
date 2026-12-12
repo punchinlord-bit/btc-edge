@@ -304,8 +304,12 @@ def test_whale_alert_reaches_main_group_via_button_url(monkeypatch):
     assert str(captured[0]["json"]["chat_id"]) == "8462870321"
 
 
-def test_dual_executor_fires_every_member_lane_on_standard_whale_call(monkeypatch):
-    """A plain STANDARD whale call fires the primary AND every eligible member lane."""
+def test_dual_executor_fires_every_member_lane_on_standard_whale_call(monkeypatch, enroll_tenants):
+    """A plain STANDARD whale call fires the primary AND every ELIGIBLE member lane.
+
+    Eligibility is the unified tenant tree: an enrolled member fires, a member
+    absent from the tree is reported as disabled and never transmits.
+    """
     from btc_edge.kings_picks.dual_executor import (
         LANE_TENANT,
         DualKalshiExecutor,
@@ -343,18 +347,25 @@ def test_dual_executor_fires_every_member_lane_on_standard_whale_call(monkeypatc
     assert call_tier_of(signal) == "STANDARD"
     assert _is_whale_signal(signal)
 
+    enroll_tenants("USER_42")
     primary = Primary()
-    shipmate, tenant = Member("SHIPMATE"), Member("USER_42")
+    shipmate, tenant, stranger = Member("SHIPMATE"), Member("USER_42"), Member("USER_43")
     dual = DualKalshiExecutor(primary_client=primary)
     monkeypatch.setattr(dual, "_mirror_lanes", lambda: [
         ("shipmate", "SHIPMATE", shipmate),
         (LANE_TENANT, "USER_42", tenant),
+        (LANE_TENANT, "USER_43", stranger),
     ])
 
     combo = asyncio.run(dual.execute_whale_signal(signal))
     assert combo["primary"]["status"] == "executed"
     assert combo["shipmate"]["status"] == "filled"
     assert combo["tenants"]["USER_42"]["status"] == "filled"
+    # Not in the tenant tree -> fails CLOSED with an explicit reason, no order.
+    assert combo["tenants"]["USER_43"] == {
+        "status": "disabled", "reason": "tenant_not_in_tree", "account": "USER_43",
+    }
+    assert stranger.calls == []
     assert "partner" not in combo
     assert len(primary.submitted) == 1
     for member in (shipmate, tenant):

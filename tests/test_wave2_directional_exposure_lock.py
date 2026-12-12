@@ -40,6 +40,13 @@ T15 = "KXBTC15M-26DEC111215-15"
 T1H = "KXBTCD-26DEC1112-T95000"
 
 
+@pytest.fixture(autouse=True)
+def _tenants_enrolled_in_tree(enroll_tenants):
+    """``USER_42`` / ``USER_43`` model active, wallet-verified paying members, so
+    these lease tests exercise the lease logic behind the tenant-tree gate."""
+    enroll_tenants("USER_42", "USER_43", tier="tier_2_automation")
+
+
 @pytest.fixture()
 def lockdb(tmp_path, monkeypatch):
     """Every default ``StateCoordinator()`` resolves to ``tmp/data/state_locks.db``."""

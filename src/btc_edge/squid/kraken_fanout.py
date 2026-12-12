@@ -96,22 +96,34 @@ def format_barbossa_receipt(
 
 #: Static wallets (besides ADMIN) that may be Kraken copy-bot TARGETS. ADMIN is the
 #: SOURCE of the manual pick, so it is never a copy target (copying to itself).
-_COPYBOT_TARGET_KEYS = ("PARTNER", "SHIPMATE", "KAIDONNO")
+_COPYBOT_TARGET_KEYS = ("SHIPMATE", "KAIDONNO")
 
 
 def enabled_tenant_accounts(store: Any) -> list[Any]:
     """Return wallet configs with Kraken copy-bot ON (tenants + static wallets).
 
-    Includes ``USER_<id>`` full-tier tenants AND the static ``PARTNER`` /
-    ``SHIPMATE`` / ``KAIDONNO`` wallets (never ``ADMIN``, which is the pick source).
+    Includes ``USER_<id>`` full-tier tenants AND the static ``SHIPMATE`` /
+    ``KAIDONNO`` wallets (never ``ADMIN``, which is the pick source). Every target
+    must also be entitled to the Kraken lane in the unified tenant tree (active,
+    auto-trade tier, wallet auth verified); anything else fails CLOSED.
     """
+    try:
+        from btc_edge.accounts.tenant_tree import LANE_KRAKEN, may_open_new_entry
+    except Exception as exc:  # noqa: BLE001 - fail closed
+        logger.error("kraken fanout: tenant tree unavailable (%s); no copy targets", exc)
+        return []
     out: list[Any] = []
     for cfg in store.list_all():
         key = str(getattr(cfg, "account_key", "") or "").strip().upper()
         if not getattr(cfg, "kraken_enabled", False):
             continue
-        if key.startswith("USER_") or key in _COPYBOT_TARGET_KEYS:
-            out.append(cfg)
+        if not (key.startswith("USER_") or key in _COPYBOT_TARGET_KEYS):
+            continue
+        ok, reason = may_open_new_entry(key, LANE_KRAKEN)
+        if not ok:
+            logger.info("kraken fanout: %s blocked by tenant tree: %s", key, reason)
+            continue
+        out.append(cfg)
     return out
 
 

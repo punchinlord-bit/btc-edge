@@ -87,7 +87,8 @@ def test_consecutive_windows_personality_decisions(tmp_path):
     assert scorecard.rejected_by_personality["TURTLE_USER"] == 3
 
 
-def test_fanout_no_duplicate_orders_across_windows(tmp_path):
+def test_fanout_no_duplicate_orders_across_windows(tmp_path, enroll_tenants):
+    enroll_tenants("TURTLE_USER", "HUNTER_USER", "BLOOD_USER", tier="tier_2_automation")
     store = _armed_store(tmp_path)
     gate = _gate()
     submitted: list[str] = []

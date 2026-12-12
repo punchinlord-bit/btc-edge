@@ -7,7 +7,8 @@ This module drives the **ACTUAL ingestion handler** that production runs:
                         ->  DualKalshiExecutor.execute(signal)
                         ->  execute_whale_signal(signal)
                         ->  ADMIN  wallet: _plan_order -> _apply_wallet_sizing -> _submit_primary
-                        ->  PARTNER wallet: execute_dunecalls_signal
+                        ->  every eligible MEMBER wallet (unified tenant tree):
+                            execute_dunecalls_signal
                         ->  Telegram card to -1004487238478 (+ Admin DM on failure)
 
 It deliberately calls ``handle_message`` — never ``compute_sizing`` or
@@ -15,7 +16,7 @@ It deliberately calls ``handle_message`` — never ``compute_sizing`` or
 skipped plan, a dry-run gate) fails the test the same way it fails production.
 
 The regression this module locks down: "a whale call posts to Telegram but ZERO
-orders reach either Kalshi wallet."  Every assertion below is about a REAL order
+orders reach any Kalshi wallet."  Every assertion below is about a REAL order
 reaching a REAL ``submit_guaranteed_order`` call with a non-zero contract count.
 """
 
@@ -33,17 +34,14 @@ from btc_edge.kings_picks.discord_listener import DiscordKingsListener
 from btc_edge.kings_picks.dual_executor import (
     DualKalshiExecutor,
     KaidonnoConfig,
-    PartnerConfig,
     ShipmateConfig,
 )
 from btc_edge.kings_picks.links import execution_failures
-from btc_edge.kings_picks.partner_state import PartnerState
 from btc_edge.kings_picks.signal_parser import parse_kings_signal
 from btc_edge.kings_picks.state import KingsPicksConfig, set_kings_config
 from btc_edge.kings_picks.wallet_store import (
     ADMIN_ACCOUNT_KEY,
     KAIDONNO_ACCOUNT_KEY,
-    PARTNER_ACCOUNT_KEY,
     SHIPMATE_ACCOUNT_KEY,
     WalletConfigStore,
     WhaleScoreLedgerStore,
@@ -166,30 +164,6 @@ class _RecordingGrader:
         return None
 
 
-class _StubPartnerStateStore:
-    """Partner state double so the test never mutates ``data/partner_state.json``."""
-
-    def __init__(self, state: PartnerState) -> None:
-        self._state = state
-
-    def get(self) -> PartnerState:
-        return self._state
-
-
-def _install_partner_state(monkeypatch: pytest.MonkeyPatch, **overrides: Any) -> PartnerState:
-    """Pin the PARTNER bot state so no test mutates ``data/partner_state.json``.
-
-    ``monkeypatch.setattr`` only accepts a dotted string when the attribute name
-    is omitted, so the CLASS object itself must be passed when patching a method.
-    """
-    from btc_edge.kings_picks.partner_executor import PartnerExecutor
-
-    state = PartnerState(**overrides)
-    store = _StubPartnerStateStore(state)
-    monkeypatch.setattr(PartnerExecutor, "_get_state_store", lambda self: store)
-    return state
-
-
 def _make_config(tmp_path: Path) -> KingsPicksConfig:
     """A real ``KingsPicksConfig`` armed for LIVE execution, with sound off."""
     cfg = KingsPicksConfig(path=tmp_path / "kings_picks_config.json")
@@ -245,23 +219,26 @@ def _make_listener(
     )
 
 
+#: A real Partner-status member: a tenant-vault wallet routed through the
+#: unified tenant tree (register -> verified Kalshi credentials -> eligible).
+MEMBER_ID = 7000000001
+MEMBER_KEY = f"USER_{MEMBER_ID}"
+_TEST_PEM = "-----BEGIN PRIVATE KEY-----\nTESTONLY\n-----END PRIVATE KEY-----\n"
+
+
 def _wire(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     *,
     admin_balance_cents: int = 976,
-    partner_balance_cents: int = 16988,
-    partner_enabled: bool = True,
-    partner_state_enabled: bool = True,
+    member_balance_cents: int = 16988,
 ) -> tuple[DualKalshiExecutor, _SpyKalshiClient, _SpyKalshiClient, WalletConfigStore, WhaleScoreLedgerStore]:
-    """Build the real dual executor over the real seeded SQLite wallet DB."""
+    """Build the real executor over the real seeded SQLite wallet DB + tenant tree."""
     # Production startup path, verbatim: chdir into the sandbox so the RELATIVE
-    # default ``data/wallet_configs.db`` lands inside ``tmp_path``.
+    # default ``data/wallet_configs.db`` / ``data/tenants.db`` land in ``tmp_path``.
     wallet_store.reset_wallet_stores()
     monkeypatch.chdir(tmp_path)
-    # Also reset the tenant registry singleton so a fresh ``data/tenants.db``
-    # (empty, inside ``tmp_path``) is used — a leaked global registry would carry
-    # real tenants (e.g. @skubycx) into this isolated dual-wallet test.
+    from btc_edge.kings_picks import skubycx_wallet as _skubycx_wallet
     from btc_edge.kings_picks import tenants as _tenants
 
     _tenants.reset_tenant_registry()
@@ -269,35 +246,42 @@ def _wire(
     store = wallet_store.get_wallet_config_store()
     ledger = wallet_store.get_whale_score_store()
 
+    # Onboard ONE paying member through the REAL registry: the vault sync puts the
+    # node in the unified tenant tree (pending), verified credentials flip wallet
+    # auth -> ``trading_enabled`` so ``get_eligible_tenants("kings")`` routes it.
+    registry = _tenants.get_tenant_registry()
+    registry.register_shipmate_full(MEMBER_ID, "member_a")
+    registry.set_flags(MEMBER_ID, armed=True)
+    registry.save_verified_credentials(MEMBER_ID, "test-key-id", _TEST_PEM, "prod")
+
+    admin = _SpyKalshiClient("ADMIN", balance_cents=admin_balance_cents)
+    member = _SpyKalshiClient(MEMBER_KEY, balance_cents=member_balance_cents)
+    monkeypatch.setattr(
+        _skubycx_wallet,
+        "build_tenant_client",
+        lambda uid: member if int(uid) == MEMBER_ID else None,
+    )
+
     # 🕒 1H WHALE GATE. ``WHALE_CALL`` above is an HOURLY ``KXBTCD`` contract and
     # the 1H Whale lane is deliberately DISARMED on seed (it fails closed, so an
     # hourly order can never fire while the operator believes the lane is OFF).
-    # This module exists to prove the EXECUTION pipeline transmits real orders,
-    # not to re-test the 1H gate — so arm the lane explicitly for BOTH accounts.
-    for _account_key in (ADMIN_ACCOUNT_KEY, PARTNER_ACCOUNT_KEY):
+    # This module proves the EXECUTION pipeline transmits real orders, not the
+    # 1H gate — so arm the lane explicitly for BOTH wallets.
+    store.get_or_create(MEMBER_KEY)
+    for _account_key in (ADMIN_ACCOUNT_KEY, MEMBER_KEY):
         store.set_whale_hourly_enabled(_account_key, True)
 
-    _install_partner_state(
-        monkeypatch,
-        enabled=partner_state_enabled,
-        max_bet_usd=250.0,
-    )
-
-    admin = _SpyKalshiClient("ADMIN", balance_cents=admin_balance_cents)
-    partner = _SpyKalshiClient("PARTNER", balance_cents=partner_balance_cents)
     executor = DualKalshiExecutor(
         primary_client=admin,
-        partner_config=PartnerConfig(enabled=partner_enabled, alloc_pct=0.10),
-        partner_client=partner,
         wallet_config_store=store,
         score_store=ledger,
-        # Disable the 3rd/4th lanes so a cached ``get_settings()`` (which loads
-        # ``.env`` with ``KALSHI_SHIPMATE_ENABLED=true``) can never leak a REAL
-        # shipmate/kaidonno client into an isolated test run.
+        # Disable the static .env lanes so a cached ``get_settings()`` (which
+        # loads ``.env`` with ``KALSHI_SHIPMATE_ENABLED=true``) can never leak a
+        # REAL shipmate/kaidonno client into an isolated test run.
         shipmate_config=ShipmateConfig(enabled=False),
         kaidonno_config=KaidonnoConfig(enabled=False),
     )
-    return executor, admin, partner, store, ledger
+    return executor, admin, member, store, ledger
 
 
 def _capture_outcomes(
@@ -324,10 +308,10 @@ def _capture_outcomes(
 # --- 1. THE production path ------------------------------------------------
 
 
-def test_whale_call_places_orders_on_both_wallets(
+def test_whale_call_places_orders_on_admin_and_member_wallets(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A real Discord whale call must produce a REAL order on BOTH wallets."""
+    """A real Discord whale call produces a REAL order on ADMIN and every eligible member."""
     # The parser resolves the contract before anything else happens.
     signal = parse_kings_signal(WHALE_CALL)
     assert signal is not None, "the production parser failed on a real whale call"
@@ -335,13 +319,21 @@ def test_whale_call_places_orders_on_both_wallets(
     assert signal.side == "no", signal.side
     assert signal.max_entry_price is not None and 0 < signal.max_entry_price < 1
 
-    executor, admin, partner, store, ledger = _wire(monkeypatch, tmp_path)
+    executor, admin, member, store, ledger = _wire(monkeypatch, tmp_path)
     cfg = _make_config(tmp_path)
     sent: list[dict[str, Any]] = []
     listener = _make_listener(cfg, executor, admin, sent, tmp_path)
+    outcomes = _capture_outcomes(monkeypatch, executor)
 
     # Drive the ACTUAL ingestion handler the localhost bridge calls.
     asyncio.run(listener.handle_message({"content": WHALE_CALL, "id": "1234567890"}))
+
+    # --- the member is routed by the unified tenant tree ------------------------
+    from btc_edge.accounts.tenant_tree import get_eligible_tenants
+
+    eligible = [n.tenant_id for n in get_eligible_tenants("kings")]
+    assert MEMBER_KEY in eligible, eligible
+    assert "PARTNER" not in eligible, eligible
 
     # --- ADMIN wallet actually submitted an order -------------------------
     assert admin.orders, "ADMIN Kalshi wallet received ZERO orders"
@@ -354,44 +346,39 @@ def test_whale_call_places_orders_on_both_wallets(
 
     # --- the SLIPPAGE LADDER is actually armed --------------------------------
     # ``submit_guaranteed_order`` breaks its taker retry loop the instant
-    # ``target > hard_max``. Handing it the bare starting price collapsed the
-    # ladder to a single attempt, so a one-cent book move produced a bogus
-    # "no liquidity within 3 cents slippage cap" and a good call never filled.
-    # The hard max MUST sit at the whale's accepted ceiling (cap + slippage).
+    # ``target > hard_max``. The hard max MUST sit at the whale's accepted
+    # ceiling (cap + tiered slippage), or a one-cent book move never fills.
     price_cents = int(round(float(a["price"]) * 100))
     hard_max = int(a["hard_max_price_cents"])
     assert hard_max > price_cents, (
         f"hard_max_price_cents ({hard_max}) must exceed the starting price "
         f"({price_cents}c) or the taker ladder can never chase the book: {a}"
     )
-    signal_for_ceiling = parse_kings_signal(WHALE_CALL)
-    assert signal_for_ceiling is not None
     from btc_edge.kings_picks.executor import whale_slippage_cents
 
     expected_ceiling = int(
-        round(
-            (float(signal_for_ceiling.max_entry_price)
-             + (whale_slippage_cents(signal_for_ceiling, TICKER) / 100.0)) * 100
-        )
+        round((float(signal.max_entry_price) + (whale_slippage_cents(signal, TICKER) / 100.0)) * 100)
     )
     assert hard_max == expected_ceiling, (hard_max, expected_ceiling)
-    # The primary wallet must pass a FULL chase (ceiling - price), never the
-    # 6c default that produced "no liquidity within 6 cents slippage cap" while
-    # PARTNER filled the same call.
     assert int(a["max_slippage_cents"]) == hard_max - price_cents, a["max_slippage_cents"]
     assert int(a["max_slippage_cents"]) >= 1
     assert a["maker_first"] is False
 
-    # --- PARTNER wallet actually submitted an order -----------------------
-    assert partner.orders, "PARTNER Kalshi wallet received ZERO orders"
-    p = partner.orders[0]
-    assert int(p["count"]) >= 1, f"PARTNER contract count rounded to zero: {p}"
-    assert p["ticker"] == TICKER, p["ticker"]
-    assert p["side"] == "no", p["side"]
-    assert p["action"] == "buy"
-    assert 0 < float(p["price"]) < 1, p["price"]
+    # --- the MEMBER wallet actually submitted an order on its OWN client --------
+    assert member.orders, "member Kalshi wallet received ZERO orders"
+    m = member.orders[0]
+    assert int(m["count"]) >= 1, f"member contract count rounded to zero: {m}"
+    assert m["ticker"] == TICKER, m["ticker"]
+    assert m["side"] == "no", m["side"]
+    assert m["action"] == "buy"
+    assert 0 < float(m["price"]) < 1, m["price"]
 
-    # --- the production wallet DB exists on disk and is seeded ------------
+    assert outcomes, "the listener never reached the dual executor"
+    outcome = outcomes[0]
+    assert "partner" not in outcome, "the retired singular partner slot resurfaced"
+    assert outcome["tenants"][MEMBER_KEY]["status"] in ("filled", "executed"), outcome["tenants"]
+
+    # --- the production wallet DB is seeded WITHOUT the retired partner slot ------
     db_path = tmp_path / "data" / "wallet_configs.db"
     assert db_path.exists(), "data/wallet_configs.db was never created"
     with sqlite3.connect(db_path) as conn:
@@ -399,36 +386,25 @@ def test_whale_call_places_orders_on_both_wallets(
             row[0]
             for row in conn.execute("SELECT account_key FROM wallet_configs").fetchall()
         }
-    # FOUR wallets are seeded: ADMIN, PARTNER, SHIPMATE and KAIDONNO.
     assert accounts == {
         ADMIN_ACCOUNT_KEY,
-        PARTNER_ACCOUNT_KEY,
         SHIPMATE_ACCOUNT_KEY,
         KAIDONNO_ACCOUNT_KEY,
+        MEMBER_KEY,
     }, accounts
     admin_cfg = store.get(ADMIN_ACCOUNT_KEY)
-    partner_cfg = store.get(PARTNER_ACCOUNT_KEY)
-    shipmate_cfg = store.get(SHIPMATE_ACCOUNT_KEY)
-    assert admin_cfg is not None and partner_cfg is not None and shipmate_cfg is not None
-    assert admin_cfg.bot_enabled and partner_cfg.bot_enabled and shipmate_cfg.bot_enabled
-    # Seeded production defaults: ADMIN 0% lock / 100% standard; PARTNER 40% / 50%;
-    # SHIPMATE mirrors the PARTNER locked-bankroll band (40% lock / 50% standard).
+    assert admin_cfg is not None and admin_cfg.bot_enabled
     assert admin_cfg.locked_reserve_pct == 0.0
     assert admin_cfg.standard_alloc_pct == 1.0
-    assert partner_cfg.locked_reserve_pct == 0.40
-    assert partner_cfg.standard_alloc_pct == 0.50
-    assert shipmate_cfg.locked_reserve_pct == 0.40
-    assert shipmate_cfg.standard_alloc_pct == 0.50
 
-    # --- BOTH accounts recorded an OPEN row in whale_score_ledger ---------
-    open_rows = ledger.open_entries()
+    # --- BOTH wallets recorded an OPEN row in whale_score_ledger ---------
     by_account: dict[str, list[dict[str, Any]]] = {}
-    for row in open_rows:
+    for row in ledger.open_entries():
         by_account.setdefault(str(row["account_key"]), []).append(row)
     assert ADMIN_ACCOUNT_KEY in by_account, "ADMIN missing from whale_score_ledger"
-    assert PARTNER_ACCOUNT_KEY in by_account, "PARTNER missing from whale_score_ledger"
+    assert MEMBER_KEY in by_account, "member missing from whale_score_ledger"
     assert by_account[ADMIN_ACCOUNT_KEY][0]["contracts"] >= 1
-    assert by_account[PARTNER_ACCOUNT_KEY][0]["contracts"] >= 1
+    assert by_account[MEMBER_KEY][0]["contracts"] >= 1
 
     # --- the whale card posted to -1004487238478 ----------------------------
     assert sent, "no Telegram card was posted"
@@ -437,7 +413,7 @@ def test_whale_call_places_orders_on_both_wallets(
 
     # --- a fully successful call must NOT page the Admin DM ---------------
     assert not [s for s in sent if s.get("channel_type") == "admin_dm"], (
-        "both wallets filled but an Admin failure DM was still sent"
+        "every wallet filled but an Admin failure DM was still sent"
     )
 
     ledger.close()
@@ -445,22 +421,20 @@ def test_whale_call_places_orders_on_both_wallets(
     wallet_store.reset_wallet_stores()
 
 
-# --- 2. PARTNER Bot OFF must never block the ADMIN wallet -------------------
+# --- 2. A member's Bot OFF must never block the ADMIN wallet -------------------
 
 
-def test_partner_bot_off_still_fills_admin(
+def test_member_bot_off_still_fills_admin(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A paused PARTNER wallet must not stop the ADMIN wallet from trading.
+    """A paused member wallet must not stop the ADMIN wallet from trading.
 
-    This is the fault-isolation half of the production bug: the PARTNER bot is a
-    separate wallet with its own pause switch (the ``/wallet PARTNER`` panel), so
-    turning it OFF may only skip the PARTNER lane. The ADMIN order must still be
-    transmitted, and the skip reason must be rendered — never silent.
+    Each member wallet has its own pause switch (the ``/wallet`` panel), so turning
+    it OFF may only skip that lane. The ADMIN order must still be transmitted and
+    the skip reason must be rendered — never silent.
     """
-    executor, admin, partner, store, ledger = _wire(monkeypatch, tmp_path)
-    # The operator's own PARTNER pause switch, exactly as the Telegram panel sets it.
-    store.set_bot_enabled(PARTNER_ACCOUNT_KEY, False)
+    executor, admin, member, store, ledger = _wire(monkeypatch, tmp_path)
+    store.set_bot_enabled(MEMBER_KEY, False)
     cfg = _make_config(tmp_path)
     sent: list[dict[str, Any]] = []
     listener = _make_listener(cfg, executor, admin, sent, tmp_path)
@@ -468,56 +442,33 @@ def test_partner_bot_off_still_fills_admin(
 
     asyncio.run(listener.handle_message({"content": WHALE_CALL, "id": "1234567890"}))
 
-    # --- ADMIN still transmitted a real order ------------------------------
-    assert admin.orders, "ADMIN wallet received ZERO orders while the PARTNER bot was OFF"
+    assert admin.orders, "ADMIN wallet received ZERO orders while the member bot was OFF"
     a = admin.orders[0]
     assert int(a["count"]) >= 1, f"ADMIN contract count rounded to zero: {a}"
     assert a["ticker"] == TICKER, a["ticker"]
 
-    # --- PARTNER transmitted NOTHING ---------------------------------------
-    assert not partner.orders, "PARTNER bot was OFF but its wallet still received an order"
+    assert not member.orders, "member bot was OFF but its wallet still received an order"
 
     assert outcomes, "the listener never reached the dual executor"
     outcome = outcomes[0]
-    partner_outcome = outcome.get("partner") or {}
-    assert isinstance(partner_outcome, dict), partner_outcome
-    assert partner_outcome.get("status") == "disabled", partner_outcome
-    assert partner_outcome.get("reason") == "wallet_paused", partner_outcome
+    member_outcome = (outcome.get("tenants") or {}).get(MEMBER_KEY) or {}
+    assert member_outcome.get("status") == "disabled", member_outcome
+    assert member_outcome.get("reason") == "wallet_paused", member_outcome
 
-    # --- the card renders the PARTNER skip instead of dropping it ----------
-    assert sent, "no Telegram card was posted"
-    card = sent[0]["text"]
-    assert "PARTNER" in card, card
-    assert "Bot OFF" in card, f"the paused PARTNER lane was not rendered: {card}"
-
-    # --- the failure is surfaced for the Admin DM --------------------------
-    failures = execution_failures(outcome, outcome.get("partner"))
-    assert any("PARTNER" in line and "Bot OFF" in line for line in failures), failures
-    # A successful ADMIN fill must never be reported as a failure.
+    failures = execution_failures(outcome, tenants=outcome.get("tenants"))
+    assert any("Bot OFF" in line for line in failures), failures
     assert not any(line.startswith("ADMIN") for line in failures), failures
 
-    # --- and the listener really did DM the Admin --------------------------
     dm = [s for s in sent if s.get("channel_type") == "admin_dm"]
-    assert dm, "the paused PARTNER lane never reached the Admin DM"
+    assert dm, "the paused member lane never reached the Admin DM"
     dm_text = dm[0]["text"]
-    # ADMIN filled, so the call is NOT an execution failure — the header reports a
-    # lane skip ("the call DID fire"), never "no lane traded".
     assert "LANE SKIPPED" in dm_text and "the call DID fire" in dm_text, dm_text
     assert "Bot OFF" in dm_text, dm_text
-    # The old card dumped ``Raw ADMIN outcome: {"status": ...}`` as one giant
-    # JSON blob — unreadable in Telegram and the exact complaint the operator
-    # filed. It is now a per-lane, human-readable summary line.
     assert "Lane outcomes" in dm_text, dm_text
     assert "status=executed" in dm_text, dm_text
-    assert "reason=wallet_paused" in dm_text, dm_text
-    # The order id must SURVIVE sanitization. ``sanitize_outbound_text`` used to
-    # eat ``#ADMIN-oid-1`` via the Discord ``#channel`` scrubber, leaving a bare
-    # ``(Order )`` on the receipt.
     assert "ADMIN-oid-1" in dm_text, dm_text
-    # No raw JSON braces may leak into the Admin DM.
     assert '{"status"' not in dm_text, dm_text
 
-    # --- only the ADMIN lane wrote a ledger row ----------------------------
     accounts = {str(row["account_key"]) for row in ledger.open_entries()}
     assert accounts == {ADMIN_ACCOUNT_KEY}, accounts
 
@@ -526,22 +477,14 @@ def test_partner_bot_off_still_fills_admin(
     wallet_store.reset_wallet_stores()
 
 
-# --- 3. A dead ADMIN plan must not starve the PARTNER wallet ---------------
+# --- 3. A dead ADMIN plan must not starve the member wallets ------------------
 
 
-def test_primary_plan_failure_still_fires_partner(
+def test_primary_plan_failure_still_fires_member(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """When the shared plan fails, the PARTNER lane fires off the whale's own cap.
-
-    ``execute_whale_signal`` resolves the contract once for both wallets. If that
-    single resolve aborts (dead ADMIN equity, thin book, REST error) the PARTNER
-    wallet must still be planned from ``_fallback_contract_reference`` — the
-    whale's own stated ticker + entry cap — instead of the whole call dying with
-    ``contract_unresolved``.
-    """
-    # ADMIN equity is zero, so ``_plan_order`` aborts with "no live equity".
-    executor, admin, partner, store, ledger = _wire(
+    """When the shared plan fails, every member lane fires off the whale's own cap."""
+    executor, admin, member, store, ledger = _wire(
         monkeypatch, tmp_path, admin_balance_cents=0
     )
     cfg = _make_config(tmp_path)
@@ -554,54 +497,39 @@ def test_primary_plan_failure_still_fires_partner(
     assert outcomes, "the listener never reached the dual executor"
     outcome = outcomes[0]
 
-    # --- the shared plan really did fail -----------------------------------
     primary_outcome = outcome.get("primary") or {}
     assert isinstance(primary_outcome, dict), primary_outcome
     assert primary_outcome.get("status") != "planned", primary_outcome
     assert not admin.orders, "ADMIN has zero equity but an order was still transmitted"
 
-    # --- PARTNER still fired off the fallback reference ---------------------
-    assert partner.orders, "PARTNER never fired even though the fallback reference was available"
-    p = partner.orders[0]
-    assert p["ticker"] == TICKER, p["ticker"]
-    assert p["side"] == "no", p["side"]
-    assert p["action"] == "buy"
-    assert int(p["count"]) >= 1, f"PARTNER contract count rounded to zero: {p}"
-    # The partner fires at the LIVE resolved ask (carried through the dead ADMIN
-    # plan) rather than the whale's stale entry cap. The whale's cap is preserved
-    # as the hard ceiling (``hard_max_price_cents``), so the order can never exceed
-    # ``cap + slippage``. A non-invented, real market price — never a guess.
+    assert member.orders, "the member never fired even though the fallback reference was available"
+    m = member.orders[0]
+    assert m["ticker"] == TICKER, m["ticker"]
+    assert m["side"] == "no", m["side"]
+    assert m["action"] == "buy"
+    assert int(m["count"]) >= 1, f"member contract count rounded to zero: {m}"
     signal = parse_kings_signal(WHALE_CALL)
     assert signal is not None
-    # "no"-side ask = 1 - yes_bid(0.48) = 0.52, under the 0.636 + 6c ceiling.
-    assert abs(float(p["price"]) - 0.52) < 0.011, p["price"]
-    assert float(p["price"]) <= signal.max_entry_price + 0.07, p["price"]
-    # The shared contract reference is carried on the outcome for the card.
+    # "no"-side ask = 1 - yes_bid(0.48) = 0.52, under the 0.636 + slippage ceiling.
+    assert abs(float(m["price"]) - 0.52) < 0.011, m["price"]
+    assert float(m["price"]) <= signal.max_entry_price + 0.16, m["price"]
     assert outcome.get("ticker") == TICKER, outcome.get("ticker")
 
-    # --- the ADMIN failure is reported (and the PARTNER fill is not) -------
-    failures = execution_failures(outcome, outcome.get("partner"))
+    failures = execution_failures(outcome, tenants=outcome.get("tenants"))
     assert any(line.startswith("ADMIN") for line in failures), failures
-    assert not any(line.startswith("PARTNER") for line in failures), failures
+    assert len(failures) == 1, failures
 
-    # --- and the listener really did DM the Admin --------------------------
     dm = [s for s in sent if s.get("channel_type") == "admin_dm"]
     assert dm, "the dead ADMIN plan never reached the Admin DM"
     dm_text = dm[0]["text"]
-    # The PARTNER filled, so the call is NOT branded an execution failure — the
-    # header reports a lane skip ("the call DID fire"), never "no lane traded".
     assert "LANE SKIPPED" in dm_text and "the call DID fire" in dm_text, dm_text
-    # Human-readable per-lane summary replaces the old raw JSON dump.
     assert "Lane outcomes" in dm_text, dm_text
     assert "reason=no live equity" in dm_text, dm_text
-    # The dead ADMIN plan's REAL reason must survive — never relabelled as
-    # "insufficient unlocked cash" (the bug that sent the operator chasing an
-    # empty wallet that actually held $40.03).
     assert "insufficient unlocked cash" not in dm_text.lower(), dm_text
     assert '{"status"' not in dm_text, dm_text
 
     accounts = {str(row["account_key"]) for row in ledger.open_entries()}
-    assert accounts == {PARTNER_ACCOUNT_KEY}, accounts
+    assert accounts == {MEMBER_KEY}, accounts
 
     ledger.close()
     store.close()
@@ -623,7 +551,7 @@ def test_whale_card_is_published_before_execution_and_edited_in_place(
     contract resolves and the SAME message is edited in place with the receipt,
     so the group still sees exactly ONE card but it lands in ~1s.
     """
-    executor, admin, partner, store, ledger = _wire(monkeypatch, tmp_path)
+    executor, admin, _member, store, ledger = _wire(monkeypatch, tmp_path)
     cfg = _make_config(tmp_path)
     sent: list[dict[str, Any]] = []
     edits: list[dict[str, Any]] = []

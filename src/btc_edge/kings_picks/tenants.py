@@ -623,7 +623,10 @@ class TenantVault:
                 (int(time.time()), int(user_id)),
             )
             self._conn.commit()
-        return cur.rowcount > 0
+        wiped = cur.rowcount > 0
+        if wiped:
+            _sync_tree(self.get(int(user_id)))
+        return wiped
 
     def delete(self, user_id: int) -> bool:
         """Permanently remove a tenant row (offboard a discontinued / non-paying user)."""
@@ -747,6 +750,15 @@ class TenantVault:
 # ---------------------------------------------------------------------------
 
 
+def _sync_tree(profile: "TenantProfile | None") -> None:
+    """Mirror a vault mutation into the unified tenant tree (logs, never raises)."""
+    if profile is None:
+        return
+    from btc_edge.accounts.vault_sync import sync_profile
+
+    sync_profile(profile)
+
+
 class TenantRegistry:
     """In-memory, hot-reloadable view of all tenant profiles."""
 
@@ -779,6 +791,7 @@ class TenantRegistry:
     def register_shipmate_full(self, user_id: int, username: str) -> TenantProfile:
         profile = self._vault.upsert(int(user_id), username, KAIDONNO_PARITY_DEFAULTS)
         self.reload_cache()
+        _sync_tree(profile)
         return profile
 
     def save_verified_credentials(
@@ -788,7 +801,9 @@ class TenantRegistry:
             int(user_id), key_id, private_key_pem, environment
         )
         self.reload_cache()
-        return self.get(int(user_id)) if saved is not None else None
+        profile = self.get(int(user_id)) if saved is not None else None
+        _sync_tree(profile)
+        return profile
 
     def set_flags(self, user_id: int, **flags: Any) -> TenantProfile | None:
         self._vault.patch(int(user_id), **flags)
@@ -799,13 +814,19 @@ class TenantRegistry:
         """Offboard a tenant: delete their profile row and reload the cache."""
         removed = self._vault.delete(int(user_id))
         self.reload_cache()
+        if removed:
+            from btc_edge.accounts.vault_sync import revoke_user
+
+            revoke_user(int(user_id), reason="offboarded from tenant vault")
         return removed
 
     def set_membership_expiry(self, user_id: int, expires_at: int) -> TenantProfile | None:
         """Set the tenant's paid-subscription expiry (epoch seconds)."""
         self._vault.set_membership_expiry(int(user_id), int(expires_at))
         self.reload_cache()
-        return self.get(int(user_id))
+        profile = self.get(int(user_id))
+        _sync_tree(profile)
+        return profile
 
     def set_plan(
         self, user_id: int, tier: str, price_cents: int, expires_at: int
@@ -813,7 +834,9 @@ class TenantRegistry:
         """Set the tenant's paybot tier + price + expiry, then reload the cache."""
         self._vault.set_plan(int(user_id), str(tier), int(price_cents), int(expires_at))
         self.reload_cache()
-        return self.get(int(user_id))
+        profile = self.get(int(user_id))
+        _sync_tree(profile)
+        return profile
 
     def close(self) -> None:
         with contextlib.suppress(Exception):

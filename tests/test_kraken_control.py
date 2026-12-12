@@ -528,7 +528,8 @@ def _run_fanout(store, submit, send_dm, get_balance, play=None, notify_admin=Non
     ))
 
 
-def test_fanout_kraken_play_submits_and_dms():
+def test_fanout_kraken_play_submits_and_dms(enroll_tenants):
+    enroll_tenants("USER_111", "USER_222", "USER_333")
     store = _FanoutStore([
         _FanoutCfg("USER_111", 111, True, 0.10),
         _FanoutCfg("USER_222", 222, True, 0.25),
@@ -564,7 +565,8 @@ def test_fanout_kraken_play_submits_and_dms():
     assert "BARBOSSA" in dms[0][1]
 
 
-def test_fanout_kraken_play_fault_isolation():
+def test_fanout_kraken_play_fault_isolation(enroll_tenants):
+    enroll_tenants("USER_111", "USER_222")
     store = _FanoutStore([
         _FanoutCfg("USER_111", 111, True, 0.10),
         _FanoutCfg("USER_222", 222, True, 0.10),
@@ -598,7 +600,8 @@ def test_fanout_kraken_play_fault_isolation():
     assert summary["results"][0]["dm_status"] == "sent"
 
 
-def test_fanout_kraken_play_insufficient_balance():
+def test_fanout_kraken_play_insufficient_balance(enroll_tenants):
+    enroll_tenants("USER_111")
     store = _FanoutStore([
         _FanoutCfg("USER_111", 111, True, 0.10),
     ])
@@ -626,9 +629,10 @@ def test_fanout_kraken_play_insufficient_balance():
     assert summary["results"][0]["dm_status"] == "sent"
 
 
-def test_fanout_kraken_play_mirrors_receipts_to_admin():
+def test_fanout_kraken_play_mirrors_receipts_to_admin(enroll_tenants):
+    enroll_tenants("USER_444")
     store = _FanoutStore([
-        _FanoutCfg("PARTNER", 8267716397, True, 0.50),
+        _FanoutCfg("USER_444", 444, True, 0.50),
         _FanoutCfg("SHIPMATE", 6277884935, True, 0.10),
         _FanoutCfg("KAIDONNO", None, True, 0.10),  # no DM id -> still mirrors
     ])
@@ -644,7 +648,7 @@ def test_fanout_kraken_play_mirrors_receipts_to_admin():
         dms.append((uid, text))
 
     async def get_balance(account):
-        return {"PARTNER": 100.0, "SHIPMATE": 50.0, "KAIDONNO": 200.0}[account]
+        return {"USER_444": 100.0, "SHIPMATE": 50.0, "KAIDONNO": 200.0}[account]
 
     async def notify_admin(text):
         mirrors.append(text)
@@ -653,29 +657,31 @@ def test_fanout_kraken_play_mirrors_receipts_to_admin():
 
     assert summary["succeeded"] == 3
     # Every wallet got its personalized DM (KAIDONNO has no DM id -> skipped send).
-    assert [d[0] for d in dms] == [8267716397, 6277884935]
+    assert [d[0] for d in dms] == [444, 6277884935]
     # Every wallet's personalized receipt was mirrored to the admin.
     assert len(mirrors) == 3
-    assert "PARTNER" in mirrors[0]
+    assert "444" in mirrors[0]
     assert "SHIPMATE" in mirrors[1]
     assert "KAIDONNO" in mirrors[2]
     assert "BARBOSSA" in mirrors[0]
     assert "dm_status" in summary["results"][0]
 
 
-def test_enabled_tenant_accounts_includes_static_wallets():
+def test_enabled_tenant_accounts_includes_static_wallets(enroll_tenants):
     from btc_edge.squid.kraken_fanout import enabled_tenant_accounts
 
+    enroll_tenants("USER_111", "USER_222")
     store = _FanoutStore([
         _FanoutCfg("USER_111", 111, True, 0.10),
-        _FanoutCfg("PARTNER", 8267716397, True, 0.50),
+        _FanoutCfg("PARTNER", 8267716397, True, 0.50),  # retired slot -> never a target
+        _FanoutCfg("USER_555", 555, True, 0.10),  # not in the tenant tree -> fails closed
         _FanoutCfg("SHIPMATE", 6277884935, True, 0.10),
         _FanoutCfg("KAIDONNO", None, True, 0.10),
         _FanoutCfg("ADMIN", None, True, 0.25),   # source -> never a target
         _FanoutCfg("USER_222", 222, False, 0.10),  # disabled -> skipped
     ])
     keys = sorted(cfg.account_key for cfg in enabled_tenant_accounts(store))
-    assert keys == ["KAIDONNO", "PARTNER", "SHIPMATE", "USER_111"]
+    assert keys == ["KAIDONNO", "SHIPMATE", "USER_111"]
 
 
 def test_apply_wallet_action_kraken_alloc():
@@ -697,13 +703,13 @@ def test_apply_wallet_action_kraken_alloc_rejects_invalid():
 def test_keyboard_has_kraken_copy_bot():
     from btc_edge.kings_picks import personal_dm_console as console
 
-    kb = console.console_keyboard("PARTNER")
+    kb = console.console_keyboard("KAIDONNO")
     payloads = [b["callback_data"] for row in kb["inline_keyboard"] for b in row]
     # Toggle renders — payload is "on"/"off" depending on current state.
     assert any(
-        p in ("w_cfg:kraken:PARTNER:on", "w_cfg:kraken:PARTNER:off") for p in payloads
+        p in ("w_cfg:kraken:KAIDONNO:on", "w_cfg:kraken:KAIDONNO:off") for p in payloads
     )
-    assert "w_cfg:kraken_alloc:PARTNER:25" in payloads
+    assert "w_cfg:kraken_alloc:KAIDONNO:25" in payloads
 
 
 def test_duplicate_manual_pick_broadcasts_once():

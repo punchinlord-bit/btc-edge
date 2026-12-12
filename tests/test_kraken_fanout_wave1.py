@@ -29,6 +29,12 @@ class _Store:
         return self._cfgs
 
 
+@pytest.fixture(autouse=True)
+def _members_enrolled_in_tenant_tree(enroll_tenants):
+    """Every synthetic ``USER_<n>`` here models an active, wallet-verified member."""
+    enroll_tenants(*(f"USER_{i}" for i in range(1, 11)))
+
+
 def _play(price_cents=90):
     return {"ticker": "KXBTC15M-T", "side": "yes", "price_cents": price_cents, "fill_id": "f1"}
 
