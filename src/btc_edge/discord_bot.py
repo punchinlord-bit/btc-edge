@@ -36,6 +36,18 @@ ROLE_QUARTERMASTER = "Quartermaster"
 ROLE_VIP = "Black Pearl VIP"
 ROLE_DECKHAND = "Deckhand"
 ROLE_DUNE = "Dune Bettor"
+# Paid tiers (blackpearlbtc.com). Signals Crew sees calls but gets no wallet controls.
+ROLE_SIGNALS_CREW = "\u2693 Signals Crew"
+ROLE_FULL_AUTOMATION = "\u2694\ufe0f Full Automation"
+ROLE_LIFETIME_QM = "\U0001f451 Lifetime Quartermaster"
+# Roles that unlock the VIP wallet-automation commands (legacy VIP kept during transition).
+AUTOMATION_ROLES: tuple[str, ...] = (
+    ROLE_VIP,
+    ROLE_FULL_AUTOMATION,
+    ROLE_LIFETIME_QM,
+    ROLE_CAPTAIN,
+    ROLE_QUARTERMASTER,
+)
 
 VERIFY_VIEW_ID = "blackpearl:board-ship"
 
@@ -157,8 +169,10 @@ class BlackPearlBot(commands.Bot):
         """Require VIP role + a verified Telegram link; returns telegram_user_id."""
         if not isinstance(interaction.user, discord.Member):
             return None
-        if not _has_role(interaction.user, ROLE_VIP, ROLE_CAPTAIN, ROLE_QUARTERMASTER):
-            await interaction.followup.send("Black Pearl VIP role required.", ephemeral=True)
+        if not _has_role(interaction.user, *AUTOMATION_ROLES):
+            await interaction.followup.send(
+                "Full Automation, Lifetime Quartermaster or Black Pearl VIP role required.", ephemeral=True
+            )
             return None
         row = self.link_store.get_by_discord(str(interaction.user.id))
         if not row or not row.get("telegram_user_id"):
