@@ -18,6 +18,7 @@ own (see :func:`can_set_live`).
 from __future__ import annotations
 
 import contextlib
+import logging
 import sqlite3
 import threading
 import time
@@ -26,6 +27,8 @@ from pathlib import Path
 from typing import Any
 
 from btc_edge.lanes.whale_shark.config import WhaleSharkConfig
+
+logger = logging.getLogger(__name__)
 
 TENANT_SETTINGS_DB_PATH = "data/whale_shark_tenants.db"
 
@@ -218,6 +221,38 @@ class WhaleSharkTenantStore:
             self._conn.close()
 
 
+def is_entitled(user_id: Any) -> tuple[bool, str]:
+    """``(entitled, reason)``: may ``user_id`` opt into the Whale Shark lane?
+
+    Entitlement comes from the unified tenant tree, never from this store: the
+    admin always is; a member must be ACTIVE on a tier whose capabilities carry
+    ``has_whale_shark`` (Tier-3 lifetime). Fails CLOSED on any lookup error.
+    """
+    if is_admin(user_id):
+        return True, ""
+    try:
+        from btc_edge.accounts.tenant_tree import STATUS_ACTIVE, get_tenant_tree
+
+        node = get_tenant_tree().get_by_telegram(int(user_id))
+    except Exception as exc:  # noqa: BLE001 - fail closed
+        logger.error("whale_shark: tenant tree unavailable for entitlement: %s", exc)
+        return False, "tenant_tree_unavailable"
+    if node is None:
+        return False, "tenant_not_in_tree"
+    if not node.capabilities.has_whale_shark:
+        return False, "tier_not_entitled"
+    status = node.effective_status()
+    if status != STATUS_ACTIVE:
+        return False, f"tenant_{status}"
+    return True, ""
+
+
+def eligible_opted_in(store: WhaleSharkTenantStore | None = None) -> list[WhaleSharkUserSettings]:
+    """Opted-in users whose tree entitlement is CURRENT (re-checked on every call)."""
+    rows = (store or get_tenant_store()).all_enabled()
+    return [row for row in rows if is_entitled(row.user_id)[0]]
+
+
 _STORE: WhaleSharkTenantStore | None = None
 _STORE_LOCK = threading.Lock()
 
@@ -247,7 +282,9 @@ __all__ = [
     "WhaleSharkTenantStore",
     "WhaleSharkUserSettings",
     "can_set_live",
+    "eligible_opted_in",
     "get_tenant_store",
+    "is_entitled",
     "is_admin",
     "reset_tenant_store",
 ]

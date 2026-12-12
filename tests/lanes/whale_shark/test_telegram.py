@@ -83,7 +83,9 @@ def test_me_command_is_scoped_to_caller_only(tmp_path):
     assert UNDER_DEVELOPMENT_BADGE in text
 
 
-def test_enable_and_risk_commands_update_own_settings_only(tmp_path):
+def test_enable_and_risk_commands_update_own_settings_only(tmp_path, enroll_tenants):
+    # Opting in needs a CURRENT Tier-3 entitlement in the unified tenant tree.
+    enroll_tenants(f"USER_{NON_ADMIN_USER}", tier="tier_3_lifetime")
     tg, sent = _telegram(tmp_path)
     asyncio.run(tg.handle_enable_command("chat-1", user_id=NON_ADMIN_USER, enabled=True))
     asyncio.run(tg.handle_risk_command("chat-1", user_id=NON_ADMIN_USER, wallet_risk_pct=4.5))

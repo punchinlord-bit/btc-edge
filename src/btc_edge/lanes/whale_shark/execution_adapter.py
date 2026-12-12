@@ -132,6 +132,18 @@ class WhaleSharkExecutionAdapter:
             raise LiveExecutionBlocked(
                 "Whale Shark live submit blocked: no kalshi_client bound"
             )
+        # Unified tenant tree: the bound wallet must be entitled to the Whale
+        # Shark lane (ADMIN, or an active Tier-3 lifetime member with verified
+        # wallet auth). Fails CLOSED — an unreadable tree never trades live.
+        from btc_edge.accounts.tenant_tree import LANE_WHALE_SHARK as _TREE_LANE
+        from btc_edge.accounts.tenant_tree import may_open_new_entry
+
+        entitled, tree_reason = may_open_new_entry(self.wallet_id, _TREE_LANE)
+        if not entitled:
+            raise LiveExecutionBlocked(
+                f"Whale Shark live submit blocked: wallet {self.wallet_id} not entitled "
+                f"({tree_reason})"
+            )
         # Shared cross-lane DIRECTIONAL lease (LIVE path only — the paper path
         # never reaches here, so paper fills can't block or be blocked by live
         # wallets). Whale Shark may never take the opposite side of another lane's

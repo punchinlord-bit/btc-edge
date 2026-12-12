@@ -24,9 +24,16 @@ from btc_edge.lanes.whale_shark.tenant_settings import (
     WhaleSharkTenantStore,
     can_set_live,
     get_tenant_store,
+    is_entitled,
 )
 
 logger = logging.getLogger(__name__)
+
+#: Shown when a member without a current Tier-3 entitlement tries to opt in.
+WHALE_SHARK_UPGRADE_PROMPT = (
+    "🦈 Whale Shark is included with the Tier 3 Lifetime membership.\n"
+    "Upgrade at blackpearlbtc.com to unlock it."
+)
 
 SendFn = Callable[..., Awaitable[Any]]
 
@@ -123,6 +130,13 @@ class WhaleSharkTelegram:
 
     # -- commands: per-user toggles (self-scoped; no admin needed) -------------
     async def handle_enable_command(self, chat_id: Any, *, user_id: Any, enabled: bool) -> bool:
+        """Opt in/out. Opting OUT is always allowed; opting IN needs a current
+        unified-tree entitlement (admin, or an active Tier-3 lifetime member)."""
+        if enabled:
+            entitled, reason = is_entitled(user_id)
+            if not entitled:
+                logger.info("whale_shark opt-in denied for user (reason=%s)", reason)
+                return await self._dispatch(chat_id, WHALE_SHARK_UPGRADE_PROMPT)
         self.tenant_store.set_enabled(user_id, enabled)
         return await self.send_menu_card(chat_id, user_id=user_id)
 
